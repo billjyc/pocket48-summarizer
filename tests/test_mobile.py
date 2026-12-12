@@ -1,0 +1,434 @@
+import asyncio
+import json
+from contextlib import closing
+from pathlib import Path
+
+import httpx
+import pytest
+
+from pocket48_summarizer.app import create_app
+from pocket48_summarizer.auth import AuthRepository, hash_password
+from pocket48_summarizer.mobile.api import MobileService
+from pocket48_summarizer.mobile.repository import DAY, HOUR
+from pocket48_summarizer.mobile.schemas import Provenance
+from pocket48_summarizer.mobile.store import MobileOSS
+from pocket48_summarizer.mobile.worker import MobileWorker, StageFailure
+from pocket48_summarizer.services import ApplicationServices
+
+DOCS = Path(__file__).parents[1] / "docs/phase-11.1"
+SAMPLE = json.loads((DOCS / "examples.json").read_text())
+BASE = "https://testserver/api/mobile/v1/"
+KEY = {"Idempotency-Key": "same"}
+PASSWORD = "test-password-only"
+
+
+class Store:
+    def __init__(self):
+        self.headers = {}
+        self.objects = {}
+        self.heads = 0
+        self.delete_error = False
+
+    def sign(self, key, headers, seconds):
+        assert 0 < seconds <= 900
+        self.headers[key] = {k.lower(): v for k, v in headers.items()}
+        return "https://example.invalid/" + key + "?signature=sensitive"
+
+    def put(self, key, size=12000000):
+        self.objects[key] = {**self.headers[key], "content-length": str(size)}
+
+    async def head(self, key):
+        self.heads += 1
+        return self.objects.get(key)
+
+    async def delete(self, key):
+        if self.delete_error:
+            raise OSError("sensitive")
+        self.objects.pop(key, None)
+
+
+class Adapter:
+    provenance = Provenance.model_validate(SAMPLE["Result"]["provenance"])
+    sample_rates = (44100,)
+    channels = (2,)
+    highlights = True
+
+    def __init__(self):
+        self.calls = []
+        self.fail = None
+        self.wait = None
+
+    async def execute(self, stage, operation_id, inputs):
+        self.calls.append(stage)
+        if self.wait:
+            await self.wait.wait()
+        if self.fail == stage:
+            raise StageFailure(True)
+        if stage == "transcribing":
+            assert inputs["object_key"].startswith("mobile/v1/audio/")
+            return {"private": "raw transcript"}
+        if stage == "normalizing":
+            return {"segment_ids": ["s1"]}
+        if stage == "summarizing":
+            return SAMPLE["Result"]["summary"]
+        assert inputs["danmaku"][0]["video_ms"] == 12000
+        return {"highlights": []}
+
+
+async def login(client, name="alice"):
+    response = await client.post(
+        "auth/login", json={"username": name, "password": PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    client.headers["Authorization"] = "Bearer " + response.json()["access_token"]
+
+
+@pytest.fixture
+async def mobile(settings, repository):
+    settings.mobile_api_enabled = True
+    settings.auth_required = True
+    settings.mobile_oss_verified = False
+    auth = AuthRepository(repository.database)
+    for name in ("alice", "bob"):
+        auth.create_user(name, name, hash_password(PASSWORD), is_admin=name == "bob")
+    service = MobileService(settings, repository.database, Store(), Adapter())
+    app = create_app(
+        settings, ApplicationServices(repository=repository, mobile=service)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=BASE
+    ) as client:
+        await login(client)
+        yield client, service
+
+
+async def reserve(client):
+    grant = await client.post("uploads/audio", headers=KEY, json=SAMPLE["Declare"])
+    assert grant.status_code == 200, grant.text
+    return grant.json()
+
+
+async def verified(client, service):
+    grant = await reserve(client)
+    service.store.put(grant["object_key"])
+    complete = await client.post(f"uploads/audio/{grant['upload_id']}/complete")
+    assert complete.status_code == 200, complete.text
+    return {**SAMPLE["Create"], "upload_id": grant["upload_id"]}
+
+
+async def create(client, service):
+    payload = await verified(client, service)
+    created = await client.post("analysis-jobs", headers=KEY, json=payload)
+    assert created.status_code == 202, created.text
+    return "analysis-jobs/" + created.json()["job_id"]
+
+
+async def test_auth_and_request_guards(mobile):
+    client, service = mobile
+    assert (await client.get("capabilities")).json() == SAMPLE["Capabilities"]
+    assert (
+        await client.get(BASE.replace("https:", "http:") + "capabilities")
+    ).status_code == 403
+    headers = {"Content-Type": "application/json"}
+    assert (
+        await client.post("auth/login", content=b" " * 4097, headers=headers)
+    ).status_code == 413
+    invalid = await client.post(
+        "auth/login", content='{"password":"sensitive","password":"x"}', headers=headers
+    )
+    assert invalid.status_code == 422 and "sensitive" not in invalid.text
+    assert (await client.post("auth/logout")).status_code == 204
+    assert (await client.get("capabilities")).status_code == 401
+    await login(client)
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + DAY
+    assert (await client.get("capabilities")).status_code == 401
+    await login(client)
+    auth = AuthRepository(service.repo.db)
+    user = auth.get_user_by_username("alice")
+    auth.update_password(user.id, hash_password(PASSWORD))
+    assert (await client.get("capabilities")).status_code == 401
+    await login(client)
+    auth.set_active(user.id, False)
+    assert (await client.get("capabilities")).status_code == 401
+
+
+async def test_missing_corrupt_or_unowned(mobile):
+    client, service = mobile
+    grant = await reserve(client)
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    assert (await client.post(path)).status_code == 409
+    assert (await client.post("uploads/audio/bad/complete")).status_code == 404
+    original = client.headers["Authorization"]
+    await login(client, "bob")
+    assert (await client.post(path)).status_code == 404
+    assert service.store.heads == 1
+    client.headers["Authorization"] = original
+    service.store.put(grant["object_key"], 123)
+    assert (await client.post(path)).status_code == 422
+    assert (await client.post(path)).status_code == 410
+    assert (
+        await client.post(
+            "uploads/audio",
+            headers=KEY,
+            json={**SAMPLE["Declare"], "url": "https://example.invalid"},
+        )
+    ).status_code == 422
+
+
+async def test_concurrent_submit_cancel_admin(mobile, repository):
+    client, service = mobile
+    payload = await verified(client, service)
+    responses = await asyncio.gather(
+        *(client.post("analysis-jobs", headers=KEY, json=payload) for _ in range(20))
+    )
+    assert {x.status_code for x in responses} == {202}
+    assert len({x.json()["job_id"] for x in responses}) == 1
+    path = "analysis-jobs/" + responses[0].json()["job_id"]
+    assert repository.claim_next_job("web", 120) is None
+    assert (
+        await client.post(
+            "analysis-jobs", headers=KEY, json={**payload, "danmaku": {"mode": "none"}}
+        )
+    ).status_code == 409
+    assert (await client.get(path + "/result")).status_code == 409
+    assert (await client.post(path + "/cancel", headers=KEY)).json()[
+        "status"
+    ] == "cancelled"
+    assert not await service.worker.run_one()
+    await login(client, "bob")
+    for suffix in ("", "/result"):
+        assert (await client.get(path + suffix)).status_code == 404
+    for suffix in ("/cancel", "/retry"):
+        assert (await client.post(path + suffix, headers=KEY)).status_code == 404
+
+
+async def test_partial_failure_retry_and_cleanup(mobile, caplog):
+    client, service = mobile
+    path = await create(client, service)
+    service.adapter.fail = "highlighting"
+    for _ in range(4):
+        assert await service.worker.run_one()
+    assert (await client.get(path)).json()["status"] == "partial_failed"
+    result = await client.get(path + "/result")
+    assert result.json()["summary"] == SAMPLE["Result"]["summary"]
+    assert "raw transcript" not in result.text
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + HOUR
+    service.store.delete_error = True
+    await service.worker.cleanup()
+    assert service.store.objects
+    service.store.delete_error = False
+    service.repo.clock = lambda: now + 2 * HOUR
+    await service.worker.cleanup()
+    assert not service.store.objects
+    assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
+    service.adapter.fail = None
+    assert await service.worker.run_one()
+    assert (await client.get(path)).json()["status"] == "completed"
+    updated = (await client.get(path + "/result")).json()
+    assert updated["result_version"] > result.json()["result_version"]
+    assert service.adapter.calls.count("transcribing") == 1
+    assert service.adapter.calls.count("summarizing") == 1
+    assert "sensitive" not in caplog.text
+
+
+async def test_lease_loss_and_late_cancel(mobile, settings):
+    client, service = mobile
+    path = await create(client, service)
+    worker = service.worker
+    other = MobileWorker(settings, service.repo, service.store, service.adapter)
+    old = worker.claim()
+    assert other.claim() is None
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + 91000
+    current = other.claim()
+    assert old[-1] == current[-1] and old[2] < current[2]
+    worker.finish(old, {}, {"late": True}, None)
+    assert (await client.post(path + "/cancel", headers=KEY)).json()[
+        "status"
+    ] == "cancelling"
+    other.finish(current, {}, {"late": True}, None)
+    assert (await client.get(path)).json()["status"] == "cancelled"
+    with closing(service.repo.db.connect()) as c:
+        assert not c.execute("SELECT * FROM mobile_artifacts").fetchall()
+
+
+async def test_closed_until_ready(mobile):
+    client, service = mobile
+    service.adapter = None
+    assert not (await client.get("capabilities")).json()["analysis_enabled"]
+    assert (
+        await client.post("uploads/audio", headers=KEY, json=SAMPLE["Declare"])
+    ).status_code == 503
+
+
+def test_v4_offline(settings):
+    settings.mobile_oss_verified = True
+    settings.mobile_oss_region = "cn-beijing"
+    store = MobileOSS(settings)
+    headers = SAMPLE["Grant"]["headers"]
+    url = store.sign("mobile/v1/audio/random", headers, 900)
+    assert url.startswith("https://") and "OSS4-HMAC-SHA256" in url
+    with pytest.raises(ValueError):
+        store.sign("other/key", headers, 900)
+
+
+async def test_actual_openapi_matches_client_contract(mobile):
+    client, _ = mobile
+    response = await client.get("openapi.json")
+    assert response.status_code == 200
+    assert response.json() == json.loads((DOCS / "mobile-v1.openapi.json").read_text())
+
+
+async def test_expired_grant_reissued_and_orphan_removed(mobile):
+    client, service = mobile
+    now = service.repo.clock()
+    first = await reserve(client)
+    service.repo.clock = lambda: now + HOUR
+    second = await reserve(client)
+    assert first["upload_id"] == second["upload_id"]
+    assert second["expires_at_ms"] > first["expires_at_ms"]
+    service.store.put(second["object_key"])
+    service.repo.clock = lambda: now + 3 * HOUR
+    assert (
+        await client.post("uploads/audio", headers=KEY, json=SAMPLE["Declare"])
+    ).status_code == 410
+    await service.worker.cleanup()
+    assert not service.store.objects
+
+
+async def test_retry_missing_audio_requires_reupload(mobile):
+    client, service = mobile
+    path = await create(client, service)
+    service.adapter.fail = "transcribing"
+    await service.worker.run_one()
+    assert (await client.get(path)).json()["status"] == "failed"
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + DAY
+    await login(client)
+    response = await client.post(path + "/retry", headers=KEY)
+    assert response.status_code == 410
+    assert response.json()["error"]["code"] == "reupload_required"
+
+
+async def test_running_cancel_does_not_publish(mobile):
+    client, service = mobile
+    path = await create(client, service)
+    service.adapter.wait = asyncio.Event()
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(service.worker.run_one())
+        try:
+            while not service.adapter.calls:
+                await asyncio.sleep(0.01)
+            assert (await client.post(path + "/cancel", headers=KEY)).json()[
+                "status"
+            ] == "cancelling"
+        finally:
+            service.adapter.wait.set()
+            await task
+    assert (await client.get(path)).json()["status"] == "cancelled"
+    assert not await service.worker.run_one()
+    assert service.adapter.calls == ["transcribing"]
+
+
+async def test_long_replay_through_api(mobile):
+    client, service = mobile
+    duration = 14615557
+    declaration = {**SAMPLE["Declare"], "duration_ms": duration}
+    response = await client.post("uploads/audio", headers=KEY, json=declaration)
+    grant = response.json()
+    service.store.put(grant["object_key"])
+    assert (
+        await client.post(f"uploads/audio/{grant['upload_id']}/complete")
+    ).status_code == 200
+    items = [
+        {"id": str(i), "time_ms": i * 8000, "nickname": "测试", "text": "好听"}
+        for i in range(1732)
+    ]
+    items[-1]["time_ms"] = 14624790
+    payload = {
+        **SAMPLE["Create"],
+        "upload_id": grant["upload_id"],
+        "audio": {
+            **SAMPLE["Create"]["audio"],
+            "duration_ms": duration,
+            "audio_offset_ms": 0,
+        },
+        "source": {**SAMPLE["Create"]["source"], "duration_ms": duration},
+        "danmaku": {"mode": "inline", "offset_ms": 0, "items": items},
+    }
+    response = await client.post("analysis-jobs", headers=KEY, json=payload)
+    assert response.status_code == 202
+    job = response.json()
+    assert job["warnings"] == ["danmaku_outside:1"]
+    mapped = service.worker.inputs(job["job_id"], "highlighting")["danmaku"]
+    assert len(mapped) == 1731
+    assert mapped[1]["video_ms"] == 8000
+    assert (
+        await client.post(
+            "analysis-jobs",
+            headers={**KEY, "Content-Type": "application/json"},
+            content=b" " * (262144 + 1),
+        )
+    ).status_code == 413
+
+
+async def test_default_disabled_and_local_rejected(settings, repository):
+    settings.mobile_api_enabled = False
+    app = create_app(settings, ApplicationServices(repository=repository))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=BASE
+    ) as client:
+        assert (await client.get("capabilities")).status_code == 404
+    with pytest.raises(ValueError, match="AUTH_REQUIRED"):
+        type(settings)(_env_file=None, auth_required=False, mobile_api_enabled=True)
+
+
+async def test_safe_retry_budget_and_retention(mobile):
+    client, service = mobile
+    path = await create(client, service)
+    now = service.repo.clock()
+    service.repo.clock = lambda: now
+    original = service.adapter.execute
+
+    async def temporary_failure(stage, operation_id, inputs):
+        raise StageFailure(True, safe_to_repeat=True)
+
+    service.adapter.execute = temporary_failure
+    for delay in (6000, 31000):
+        assert await service.worker.run_one()
+        assert (await client.get(path)).json()["status"] == "queued"
+        assert not await service.worker.run_one()
+        now += delay
+    assert await service.worker.run_one()
+    assert (await client.get(path)).json()["status"] == "failed"
+    service.adapter.execute = original
+    assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
+    for _ in range(4):
+        assert await service.worker.run_one()
+    assert (await client.get(path)).json()["status"] == "completed"
+    now += 31 * DAY
+    await service.worker.cleanup()
+    with closing(service.repo.db.connect()) as c:
+        assert not c.execute("SELECT * FROM mobile_artifacts").fetchall()
+        assert not c.execute("SELECT * FROM mobile_danmaku").fetchall()
+        assert c.execute("SELECT count(*) FROM mobile_results").fetchone()[0] == 2
+    now += 60 * DAY
+    await service.worker.cleanup()
+    with closing(service.repo.db.connect()) as c:
+        assert not c.execute("SELECT * FROM mobile_results").fetchall()
+
+
+async def test_background_worker_starts_and_stops(mobile):
+    client, service = mobile
+    path = await create(client, service)
+    await service.worker.start()
+    tasks = list(service.worker.tasks)
+    try:
+        async with asyncio.timeout(5):
+            while (await client.get(path)).json()["status"] != "completed":
+                await asyncio.sleep(0.025)
+    finally:
+        await service.worker.stop()
+    assert all(t.done() for t in tasks)

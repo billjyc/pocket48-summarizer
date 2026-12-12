@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import time
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+
+from ..auth import token_digest
+from ..db import Database
+from ..errors import AppError
+from .schemas import Create, Declare, Inline
+from .store import PREFIX
+
+HOUR = 3_600_000
+DAY = 24 * HOUR
+GRANT = 900_000
+ACTIVE = (
+    "queued",
+    "transcribing",
+    "normalizing",
+    "summarizing",
+    "highlighting",
+    "cancelling",
+)
+
+
+class Problem(AppError):
+    def __init__(self, status: int, code: str, message: str, retryable=False):
+        super().__init__(code, message, retryable)
+        self.status = status
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def encode(data):
+    return json.dumps(
+        data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+
+
+def digest(data):
+    return hashlib.sha256(encode(data).encode()).hexdigest()
+
+
+def required(row):
+    if row is None:
+        raise Problem(404, "not_found", "资源不存在")
+    return row
+
+
+def status(row):
+    return {
+        "schema_version": 1,
+        "job_id": row["id"],
+        "status": row["state"],
+        "revision": row["revision"],
+        "result_version": row["result_version"],
+        "progress": None,
+        "modules": json.loads(row["modules_json"]),
+        "warnings": json.loads(row["warnings_json"]),
+        "error": json.loads(row["error_json"]) if row["error_json"] else None,
+    }
+
+
+def action(c, owner, op, key, payload, resource_id, now):
+    fingerprint = digest(payload)
+    old = c.execute(
+        """SELECT request_digest,resource_id FROM mobile_actions
+        WHERE owner_id=? AND operation=? AND key=?""",
+        (owner, op, key),
+    ).fetchone()
+    if old:
+        if fingerprint != old["request_digest"]:
+            raise Problem(409, "idempotency_conflict", "请求内容已改变")
+        return old["resource_id"]
+    c.execute(
+        "INSERT INTO mobile_actions VALUES (?,?,?,?,?,?,?)",
+        (owner, op, key, fingerprint, resource_id, now, now + 91 * DAY),
+    )
+    return None
+
+
+def limit(c, scope, now, window, count):
+    n = c.execute(
+        "SELECT count(*) FROM mobile_limits WHERE scope=? AND at_ms>?",
+        (scope, now - window),
+    ).fetchone()[0]
+    if n >= count:
+        raise Problem(429, "rate_limited", "请求过于频繁", True)
+    c.execute("INSERT INTO mobile_limits VALUES (?,?)", (scope, now))
+
+
+def check_queue(c, owner):
+    total, own = c.execute(
+        """SELECT count(*),sum(owner_id=?) FROM mobile_jobs
+        WHERE state IN (?,?,?,?,?,?)""",
+        (owner, *ACTIVE),
+    ).fetchone()
+    if total >= 10 or (own or 0) >= 2:
+        raise Problem(429, "queue_full", "任务队列已满", True)
+
+
+class MobileRepository:
+    def __init__(self, db: Database, clock=now_ms):
+        self.db = db
+        self.clock = clock
+
+    @contextmanager
+    def transaction(self):
+        with closing(self.db.connect()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            yield c
+
+    def login(self, auth, username, password, address):
+        with self.transaction() as c:
+            now = self.clock()
+            c.execute("DELETE FROM mobile_limits WHERE at_ms<=?", (now - HOUR,))
+            for kind, name in (
+                ("ip", address),
+                ("account", username.strip().casefold()),
+            ):
+                limit(c, kind + digest(name), now, 60_000, 5)
+        try:
+            user = auth.verify_credentials(username, password)
+        except AppError as exc:
+            if exc.code == "login_locked":
+                raise Problem(429, "login_locked", "请稍后登录", True) from exc
+            raise Problem(401, "invalid_credentials", "用户名或密码错误") from exc
+        token = secrets.token_urlsafe(32)
+        with self.transaction() as c:
+            now = self.clock()
+            c.execute("DELETE FROM mobile_tokens WHERE expires_ms<=?", (now,))
+            issued = c.execute(
+                """INSERT INTO mobile_tokens(token_digest,owner_id,created_ms,expires_ms)
+                SELECT ?,id,?,? FROM users WHERE id=? AND id!='local' AND is_active=1 AND password_hash=?""",
+                (token_digest(token), now, now + DAY, user.id, user.password_hash),
+            )
+            if not issued.rowcount:
+                raise Problem(401, "invalid_credentials", "用户名或密码错误")
+        return {
+            "access_token": token,
+            "token_type": "Bearer",
+            "expires_at_ms": now + DAY,
+        }
+
+    def authenticate(self, token):
+        with closing(self.db.connect()) as c:
+            row = c.execute(
+                """SELECT owner_id FROM mobile_tokens JOIN users ON users.id=owner_id
+                WHERE token_digest=? AND revoked_ms IS NULL AND expires_ms>? AND users.is_active=1""",
+                (token_digest(token), self.clock()),
+            ).fetchone()
+            if not row:
+                raise Problem(401, "authentication_required", "请重新登录")
+            return row[0]
+
+    def logout(self, token):
+        with self.transaction() as c:
+            c.execute(
+                "DELETE FROM mobile_tokens WHERE token_digest=?", (token_digest(token),)
+            )
+
+    @staticmethod
+    def upload(c, owner, uid):
+        return required(
+            c.execute(
+                "SELECT * FROM mobile_uploads WHERE owner_id=? AND id=?", (owner, uid)
+            ).fetchone()
+        )
+
+    def reserve(self, owner, key, data: Declare):
+        uid = "up_" + secrets.token_hex(16)
+        with self.transaction() as c:
+            now = self.clock()
+            old = action(c, owner, "grant", key, data.model_dump(), uid, now)
+            limit(c, "grant:" + owner, now, HOUR, 6)
+            if old:
+                row = self.upload(c, owner, old)
+                if row["state"] in ("verified", "bound"):
+                    raise Problem(409, "already_verified", "音频已核验")
+                if row["state"] != "issued" or row["reserve_until_ms"] - now < 1000:
+                    raise Problem(410, "upload_expired", "请重新申请上传")
+                c.execute(
+                    """UPDATE mobile_uploads SET grant_until_ms=min(?,reserve_until_ms),
+                    grant_count=grant_count+1,revision=revision+1 WHERE id=?""",
+                    (now + GRANT, old),
+                )
+                return self.upload(c, owner, old)
+            # UTC+8 midnight, using the same clock as reservations.
+            start = ((now + 8 * HOUR) // DAY) * DAY - 8 * HOUR
+            used, pending = c.execute(
+                """SELECT sum(CASE WHEN created_ms>=? THEN size_bytes ELSE 0 END),
+                sum(state IN ('issued','verified') AND cleanup_after_ms>?)
+                FROM mobile_uploads WHERE owner_id=?""",
+                (start, now, owner),
+            ).fetchone()
+            if (used or 0) + data.size_bytes > 1024**3 or (pending or 0) >= 2:
+                raise Problem(429, "upload_quota", "上传额度不足", True)
+            date = datetime.fromtimestamp(now / 1000, UTC).strftime("%Y%m%d")
+            object_key = f"{PREFIX}{date}/{secrets.token_hex(16)}"
+            c.execute(
+                """INSERT INTO mobile_uploads(id,owner_id,object_key,declaration_json,size_bytes,
+                state,created_ms,grant_until_ms,reserve_until_ms,cleanup_after_ms)
+                VALUES(?,?,?,?,?,'issued',?,?,?,?)""",
+                (
+                    uid,
+                    owner,
+                    object_key,
+                    encode(data.model_dump()),
+                    data.size_bytes,
+                    now,
+                    now + GRANT,
+                    now + 2 * HOUR,
+                    now + 2 * HOUR,
+                ),
+            )
+            return self.upload(c, owner, uid)
+
+    def receipt(self, owner, uid, headers=None):
+        with self.transaction() as c:
+            row = self.upload(c, owner, uid)
+            now = self.clock()
+            if row["state"] == "bound" or (
+                row["state"] == "verified" and row["cleanup_after_ms"] > now
+            ):
+                return row
+            if row["state"] != "issued" or now >= row["reserve_until_ms"]:
+                raise Problem(410, "upload_expired", "请重新申请上传")
+            if headers is None:
+                return row
+            data = json.loads(row["declaration_json"])
+            size = headers.get("content-length", "")
+            valid = (
+                size == str(row["size_bytes"])
+                and headers.get("content-type") == data["mime"]
+                and headers.get("x-oss-meta-upload-id") == uid
+                and headers.get("x-oss-meta-sha256") == data["audio_sha256"]
+                and headers.get("content-md5", data["content_md5"])
+                == data["content_md5"]
+            )
+            c.execute(
+                """UPDATE mobile_uploads SET state=?,revision=revision+1,actual_bytes=?,etag=?,
+                crc64=?,verified_ms=?,cleanup_after_ms=? WHERE id=?""",
+                (
+                    "verified" if valid else "rejected",
+                    int(size) if size.isdigit() and len(size) < 19 else None,
+                    headers.get("etag"),
+                    headers.get("x-oss-hash-crc64ecma"),
+                    now if valid else None,
+                    now + DAY if valid else now,
+                    uid,
+                ),
+            )
+            if valid:
+                return self.upload(c, owner, uid)
+        raise Problem(422, "object_mismatch", "对象与声明不一致")
+
+    @staticmethod
+    def job(c, owner, jid):
+        return required(
+            c.execute(
+                "SELECT * FROM mobile_jobs WHERE owner_id=? AND id=?", (owner, jid)
+            ).fetchone()
+        )
+
+    def create(self, owner, key, data: Create):
+        jid = "job_" + secrets.token_hex(16)
+        items = data.danmaku.items if isinstance(data.danmaku, Inline) else []
+        offset = getattr(data.danmaku, "offset_ms", 0)
+        outside = sum(
+            not 0 <= x.time_ms + offset < data.source.duration_ms for x in items
+        )
+        payload = data.model_dump()
+        with self.transaction() as c:
+            now = self.clock()
+            old = action(c, owner, "create", key, payload, jid, now)
+            if old:
+                return status(self.job(c, owner, old))
+            row = self.upload(c, owner, data.upload_id)
+            if row["state"] == "bound":
+                raise Problem(409, "upload_bound", "音频已绑定")
+            if row["state"] != "verified" or row["cleanup_after_ms"] <= now:
+                raise Problem(409, "upload_not_ready", "请先核验音频")
+            declared = json.loads(row["declaration_json"])
+            if any(
+                declared[k] != payload["audio"][k]
+                for k in ("format", "duration_ms", "audio_sha256")
+            ):
+                raise Problem(422, "audio_mismatch", "音频声明不一致")
+            check_queue(c, owner)
+            modules = {
+                "transcript": "pending",
+                "summary": "pending",
+                "highlights": "pending" if data.options.highlights else "skipped",
+            }
+            c.execute(
+                """UPDATE mobile_uploads SET state='bound',cleanup_after_ms=NULL,
+                revision=revision+1 WHERE id=?""",
+                (data.upload_id,),
+            )
+            c.execute(
+                """INSERT INTO mobile_jobs(id,owner_id,upload_id,source_json,audio_json,
+                options_json,danmaku_offset_ms,state,modules_json,warnings_json,created_ms,updated_ms,next_run_ms)
+                VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
+                (
+                    jid,
+                    owner,
+                    data.upload_id,
+                    encode(payload["source"]),
+                    encode(payload["audio"]),
+                    encode(payload["options"]),
+                    offset,
+                    encode(modules),
+                    encode([f"danmaku_outside:{outside}"] if outside else []),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            c.executemany(
+                "INSERT INTO mobile_danmaku VALUES(?,?,?,?,?,?)",
+                (
+                    (jid, i, x.id, x.time_ms, x.nickname, x.text)
+                    for i, x in enumerate(items)
+                ),
+            )
+            return status(self.job(c, owner, jid))
+
+    def get(self, owner, jid, result=False):
+        with closing(self.db.connect()) as c:
+            row = self.job(c, owner, jid)
+            if not result:
+                return status(row)
+            snapshot = c.execute(
+                """SELECT payload_json FROM mobile_results
+                WHERE job_id=? AND result_version=?""",
+                (jid, row["result_version"]),
+            ).fetchone()
+            if not snapshot:
+                raise Problem(409, "result_not_ready", "结果尚未发布", True)
+            return json.loads(snapshot[0])
+
+    def change(self, owner, jid, key, op):
+        with self.transaction() as c:
+            row = self.job(c, owner, jid)
+            now = self.clock()
+            state = row["state"]
+            if action(c, owner, op, key, jid, jid, now):
+                return status(row)
+            if op == "cancel":
+                if state in ("cancelled", "cancelling"):
+                    return status(row)
+                if state not in ACTIVE:
+                    raise Problem(409, "terminal_state", "任务已结束")
+                if state == "queued":
+                    cancel_job(c, row, now)
+                else:
+                    warnings = json.loads(row["warnings_json"]) + ["remote_may_bill"]
+                    c.execute(
+                        """UPDATE mobile_jobs SET state='cancelling',warnings_json=?,
+                        revision=revision+1,updated_ms=? WHERE id=?""",
+                        (encode(warnings), now, jid),
+                    )
+            else:
+                if (
+                    state not in ("failed", "partial_failed")
+                    or not json.loads(row["error_json"])["retryable"]
+                ):
+                    raise Problem(409, "not_retryable", "任务不可重试")
+                if now - row["updated_ms"] >= 30 * DAY:
+                    raise Problem(410, "reupload_required", "分析数据已过期")
+                if row["failed_stage"] == "transcribing":
+                    upload = self.upload(c, owner, row["upload_id"])
+                    if (
+                        upload["state"] != "bound"
+                        or (upload["cleanup_after_ms"] or 0) <= now
+                    ):
+                        raise Problem(410, "reupload_required", "请重新上传")
+                    c.execute(
+                        "UPDATE mobile_uploads SET cleanup_after_ms=NULL WHERE id=?",
+                        (upload["id"],),
+                    )
+                check_queue(c, owner)
+                modules = json.loads(row["modules_json"])
+                c.execute(
+                    """UPDATE mobile_jobs SET state='queued',error_json=NULL,revision=revision+1,
+                    updated_ms=?,next_run_ms=?,modules_json=? WHERE id=?""",
+                    (
+                        now,
+                        now,
+                        encode(
+                            {
+                                k: "pending" if v == "failed" else v
+                                for k, v in modules.items()
+                            }
+                        ),
+                        jid,
+                    ),
+                )
+            return status(self.job(c, owner, jid))
+
+
+def cancel_job(c, row, now):
+    modules = json.loads(row["modules_json"])
+    for k, v in modules.items():
+        if v in ("pending", "running"):
+            modules[k] = "cancelled"
+    c.execute(
+        """UPDATE mobile_jobs SET state='cancelled',revision=revision+1,updated_ms=?,
+        lease_owner=NULL,lease_until_ms=NULL,modules_json=? WHERE id=?""",
+        (now, encode(modules), row["id"]),
+    )
+    c.execute(
+        "UPDATE mobile_uploads SET cleanup_after_ms=? WHERE id=?",
+        (now, row["upload_id"]),
+    )

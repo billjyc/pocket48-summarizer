@@ -30,7 +30,9 @@ async def run_worker(settings: Settings | None = None) -> None:
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, stop_event.set)
 
+    services.configure_mobile(settings)
     await services.worker.start()
+    await services.start_mobile()
     if services.annual_report_worker is not None:
         await services.annual_report_worker.start()
     if services.flip_report_worker is not None:

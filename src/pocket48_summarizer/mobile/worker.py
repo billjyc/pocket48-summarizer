@@ -1,0 +1,522 @@
+"""Leased, single-slot execution for mobile analysis. No replay media dependencies."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+import sqlite3
+from contextlib import closing
+from typing import Protocol
+
+from pydantic import TypeAdapter, ValidationError
+
+from ..config import Settings
+from ..errors import AppError
+from ..runtime_lock import shared_runtime_lock
+from .repository import DAY, HOUR, MobileRepository, cancel_job, digest, encode
+from .schemas import MAX_BODY, Highlight, Provenance, Summary
+from .store import ObjectStore
+
+log = logging.getLogger(__name__)
+LEASE = 90_000
+MODULE = {
+    "transcribing": "transcript",
+    "normalizing": "transcript",
+    "summarizing": "summary",
+    "highlighting": "highlights",
+}
+
+
+class StageFailure(Exception):
+    """Adapter has confirmed the operation ended. Never include provider payloads."""
+
+    def __init__(self, retryable: bool, *, safe_to_repeat: bool = False):
+        self.retryable = retryable
+        self.safe_to_repeat = safe_to_repeat
+
+
+class AnalysisAdapter(Protocol):
+    # execute must resume the same operation after lease loss, never blindly resubmit.
+    provenance: Provenance
+    sample_rates: tuple[int, ...]
+    channels: tuple[int, ...]
+    highlights: bool
+
+    async def execute(self, stage: str, operation_id: str, inputs: dict) -> dict: ...
+
+
+def next_stage(c, row):
+    if row["state"] in MODULE:
+        return row["state"]
+    done = {
+        r[0]
+        for r in c.execute(
+            "SELECT kind FROM mobile_artifacts WHERE job_id=?", (row["id"],)
+        )
+    }
+    return next(name for name in MODULE if name not in done)
+
+
+def validate_output(stage, value, inputs):
+    if stage in ("transcribing", "normalizing"):
+        if not isinstance(value, dict) or len(encode(value).encode()) > MAX_BODY:
+            raise ValueError("Invalid checkpoint")
+        return value
+    if stage == "summarizing":
+        model = Summary.model_validate(value)
+        intervals = model.chapters
+        output = model.model_dump()
+    else:
+        intervals = TypeAdapter(list[Highlight]).validate_python(value["highlights"])
+        if len(intervals) > 100 or len({x.id for x in intervals}) != len(intervals):
+            raise ValueError("Invalid highlights")
+        segments = set(inputs["normalizing"].get("segment_ids", []))
+        comments = {item["item_id"] for item in inputs["danmaku"]}
+        for x in intervals:
+            if not segments.issuperset(
+                x.evidence_segment_ids
+            ) or not comments.issuperset(x.evidence_danmaku_ids):
+                raise ValueError("Unknown evidence")
+        output = {"highlights": [x.model_dump(exclude_none=True) for x in intervals]}
+    if any(
+        not x.start_ms < x.end_ms <= inputs["source"]["duration_ms"] for x in intervals
+    ):
+        raise ValueError("Invalid interval")
+    if len(encode(output).encode()) > MAX_BODY - 8192:
+        raise ValueError("Oversized module")
+    return output
+
+
+class MobileWorker:
+    def __init__(
+        self,
+        settings: Settings,
+        repo: MobileRepository,
+        store: ObjectStore,
+        adapter: AnalysisAdapter | None,
+    ):
+        self.settings = settings
+        self.repo = repo
+        self.store = store
+        self.adapter = adapter
+        self.owner = secrets.token_hex(16)
+        self.tasks = []
+
+    async def start(self):
+        if not self.tasks:
+            self.tasks = [asyncio.create_task(self._loop(self.cleanup, 600))]
+            if self.adapter:
+                self.tasks.append(asyncio.create_task(self._loop(self.run_one, 2)))
+
+    async def stop(self):
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.tasks.clear()
+
+    async def _loop(self, operation, idle):
+        while True:
+            try:
+                if (
+                    not self.settings.worker_maintenance_path.exists()
+                    and await operation()
+                ):
+                    continue
+            except (OSError, sqlite3.Error, AppError, RuntimeError, ValueError) as exc:
+                log.error(
+                    "Mobile %s failed: %s", operation.__name__, type(exc).__name__
+                )
+            await asyncio.sleep(idle)
+
+    def claim(self):
+        with (
+            shared_runtime_lock(self.settings.worker_operation_lock_path),
+            self.repo.transaction() as c,
+        ):
+            if self.settings.worker_maintenance_path.exists():
+                return None
+            now = self.repo.clock()
+            slot = c.execute("SELECT * FROM mobile_slots WHERE id=1").fetchone()
+            if slot["job_id"]:
+                if slot["lease_until_ms"] > now:
+                    return None
+                row = c.execute(
+                    "SELECT * FROM mobile_jobs WHERE id=?", (slot["job_id"],)
+                ).fetchone()
+                if row["state"] == "cancelling":
+                    # A lost runner may have submitted remotely before shutdown.
+                    c.execute(
+                        """UPDATE mobile_stages SET submit_state='unknown'
+                        WHERE job_id=? AND submit_state='submitting'""",
+                        (row["id"],),
+                    )
+                    cancel_job(c, row, now)
+                    self.release(c)
+                    return None
+            else:
+                row = c.execute(
+                    """SELECT * FROM mobile_jobs WHERE state='queued' AND next_run_ms<=?
+                    ORDER BY next_run_ms,created_ms,id LIMIT 1""",
+                    (now,),
+                ).fetchone()
+                if not row:
+                    return None
+            jid = row["id"]
+            stage = next_stage(c, row)
+            epoch = slot["epoch"] + 1
+            modules = json.loads(row["modules_json"])
+            modules[MODULE[stage]] = "running"
+            c.execute(
+                "UPDATE mobile_slots SET job_id=?,epoch=?,lease_until_ms=? WHERE id=1",
+                (jid, epoch, now + LEASE),
+            )
+            c.execute(
+                """UPDATE mobile_jobs SET state=?,modules_json=?,lease_owner=?,lease_until_ms=?,
+                epoch=?,revision=revision+1,updated_ms=? WHERE id=?""",
+                (stage, encode(modules), self.owner, now + LEASE, epoch, now, jid),
+            )
+            last = c.execute(
+                """SELECT attempt,submit_state FROM mobile_stages
+                WHERE job_id=? AND stage=? ORDER BY attempt DESC LIMIT 1""",
+                (jid, stage),
+            ).fetchone()
+            attempt = last["attempt"] if last else 1
+            if last and last["submit_state"] == "failed":
+                attempt += 1
+            op = f"{jid}/{stage}/{attempt}"
+            if not last or last["submit_state"] == "failed":
+                c.execute(
+                    """INSERT INTO mobile_stages(job_id,stage,attempt,input_digest,adapter_version,
+                    submit_state,started_ms) VALUES(?,?,?,?,?,'submitting',?)""",
+                    (
+                        jid,
+                        stage,
+                        attempt,
+                        digest(
+                            [row["audio_json"], row["options_json"], row["source_json"]]
+                        ),
+                        self.adapter.provenance.model_dump_json(),
+                        now,
+                    ),
+                )
+            return jid, stage, epoch, attempt, op
+
+    def inputs(self, jid, stage):
+        with closing(self.repo.db.connect()) as c:
+            job = c.execute("SELECT * FROM mobile_jobs WHERE id=?", (jid,)).fetchone()
+            data = {
+                k: json.loads(job[k + "_json"]) for k in ("source", "audio", "options")
+            }
+            if stage == "transcribing":
+                data["object_key"] = self.repo.upload(
+                    c, job["owner_id"], job["upload_id"]
+                )["object_key"]
+            for row in c.execute(
+                "SELECT kind,payload_json FROM mobile_artifacts WHERE job_id=?", (jid,)
+            ):
+                data[row["kind"]] = json.loads(row["payload_json"])
+            if stage == "highlighting":
+                data["danmaku"] = [
+                    dict(x)
+                    for x in c.execute(
+                        """SELECT item_id,nickname,text,
+                    time_ms+? AS video_ms FROM mobile_danmaku WHERE job_id=?
+                    AND time_ms+? >=0 AND time_ms+? <? ORDER BY time_ms,seq""",
+                        (
+                            job["danmaku_offset_ms"],
+                            jid,
+                            job["danmaku_offset_ms"],
+                            job["danmaku_offset_ms"],
+                            data["source"]["duration_ms"],
+                        ),
+                    )
+                ]
+            return data
+
+    @staticmethod
+    def release(c):
+        c.execute("UPDATE mobile_slots SET job_id=NULL,lease_until_ms=NULL WHERE id=1")
+
+    def owned(self, c, jid, epoch, now):
+        return c.execute(
+            """SELECT j.* FROM mobile_jobs j JOIN mobile_slots s
+            ON j.id=s.job_id AND j.epoch=s.epoch WHERE j.id=? AND j.lease_owner=? AND j.epoch=?
+            AND j.lease_until_ms>? AND s.lease_until_ms>?""",
+            (jid, self.owner, epoch, now, now),
+        ).fetchone()
+
+    def renew(self, jid, epoch):
+        with self.repo.transaction() as c:
+            now = self.repo.clock()
+            row = self.owned(c, jid, epoch, now)
+            if not row:
+                return False
+            c.execute(
+                "UPDATE mobile_slots SET lease_until_ms=? WHERE id=1", (now + LEASE,)
+            )
+            c.execute(
+                "UPDATE mobile_jobs SET lease_until_ms=? WHERE id=?", (now + LEASE, jid)
+            )
+            return row["state"] != "cancelling"
+
+    def finish(self, claim, inputs, output, failure):
+        jid, stage, epoch, attempt, _ = claim
+        with self.repo.transaction() as c:
+            now = self.repo.clock()
+            row = self.owned(c, jid, epoch, now)
+            if not row:
+                return
+            cancelled = row["state"] == "cancelling"
+            c.execute(
+                """UPDATE mobile_stages SET submit_state=?,ended_ms=?
+                WHERE job_id=? AND stage=? AND attempt=?""",
+                (
+                    "cancelled" if cancelled else "failed" if failure else "completed",
+                    now,
+                    jid,
+                    stage,
+                    attempt,
+                ),
+            )
+            self.release(c)
+            if cancelled:
+                cancel_job(c, row, now)
+                return
+            if row["state"] != stage:
+                raise RuntimeError("Unexpected stage")
+            modules = json.loads(row["modules_json"])
+            warnings = json.loads(row["warnings_json"])
+            error = None
+            if (
+                failure
+                and failure.retryable
+                and failure.safe_to_repeat
+                and attempt <= 2
+            ):
+                modules[MODULE[stage]] = "pending"
+                delay = (5000 if attempt == 1 else 30000) + secrets.randbelow(1000)
+                c.execute(
+                    """UPDATE mobile_jobs SET state='queued',modules_json=?,
+                    revision=revision+1,updated_ms=?,next_run_ms=?,lease_owner=NULL,lease_until_ms=NULL
+                    WHERE id=?""",
+                    (encode(modules), now, now + delay, jid),
+                )
+                return
+            if failure:
+                modules[MODULE[stage]] = "failed"
+                state = "partial_failed" if row["result_version"] else "failed"
+                error = {
+                    "code": stage + "_failed",
+                    "message": "分析阶段失败",
+                    "retryable": failure.retryable,
+                    "request_id": secrets.token_hex(16),
+                }
+            else:
+                c.execute(
+                    "INSERT INTO mobile_artifacts VALUES(?,?,1,0,?,?)",
+                    (jid, stage, encode(output), digest(output)),
+                )
+                modules[MODULE[stage]] = (
+                    "running" if stage == "transcribing" else "completed"
+                )
+                state = (
+                    "completed"
+                    if stage == "highlighting"
+                    or (stage == "summarizing" and modules["highlights"] == "skipped")
+                    else "queued"
+                )
+            if stage == "transcribing":
+                c.execute(
+                    "UPDATE mobile_uploads SET cleanup_after_ms=? WHERE id=?",
+                    (
+                        now + DAY if failure and failure.retryable else now,
+                        row["upload_id"],
+                    ),
+                )
+            version = row["result_version"]
+            if modules["summary"] == "completed":
+                version += 1
+                highlights = (
+                    output["highlights"]
+                    if stage == "highlighting" and not failure
+                    else []
+                )
+                if stage == "highlighting" and not failure and not highlights:
+                    warnings.append("no_candidates")
+                snapshot = dict(
+                    schema_version=1,
+                    job_id=jid,
+                    result_version=version,
+                    **inputs["source"],
+                    time_base="source_video_ms",
+                    summary=output if stage == "summarizing" else inputs["summarizing"],
+                    highlights=highlights,
+                    modules=modules,
+                    provenance=self.adapter.provenance.model_dump(),
+                    warnings=warnings,
+                )
+                if len(encode(snapshot).encode()) > MAX_BODY:
+                    warnings.append("highlights_truncated")
+                    while highlights and len(encode(snapshot).encode()) > MAX_BODY:
+                        highlights.pop()
+                c.execute(
+                    "INSERT INTO mobile_results VALUES(?,?,?,?)",
+                    (jid, version, encode(snapshot), now),
+                )
+            c.execute(
+                """UPDATE mobile_jobs SET state=?,modules_json=?,error_json=?,failed_stage=?,
+                revision=revision+1,updated_ms=?,next_run_ms=?,result_version=?,warnings_json=?,
+                lease_owner=NULL,lease_until_ms=NULL WHERE id=?""",
+                (
+                    state,
+                    encode(modules),
+                    encode(error) if error else None,
+                    stage if failure else None,
+                    now,
+                    now,
+                    version,
+                    encode(warnings),
+                    jid,
+                ),
+            )
+
+    async def run_one(self):
+        if not self.adapter:
+            return False
+        claim = await asyncio.to_thread(self.claim)
+        if not claim:
+            return False
+        jid, stage, epoch, _, op = claim
+        inputs = await asyncio.to_thread(self.inputs, jid, stage)
+        output = failure = None
+        if await asyncio.to_thread(self.renew, jid, epoch):
+            task = asyncio.create_task(self.adapter.execute(stage, op, inputs))
+            try:
+                deadline = (
+                    asyncio.get_running_loop().time()
+                    + self.settings.dashscope_timeout_seconds
+                )
+                while not task.done():
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        task.cancel()
+                        # Unknown outcome. Reclaim with the same operation id.
+                        log.warning("Mobile stage timed out: %s", stage)
+                        return False
+                    done, _ = await asyncio.wait([task], timeout=min(5, remaining))
+                    if not done and not await asyncio.to_thread(self.renew, jid, epoch):
+                        task.cancel()
+                        break
+                if task.done() and not task.cancelled():
+                    value = task.result()
+                    output = await asyncio.to_thread(
+                        validate_output, stage, value, inputs
+                    )
+                else:
+                    failure = StageFailure(True)
+            except StageFailure as exc:
+                failure = exc
+            except (
+                ValidationError,
+                ValueError,
+                TypeError,
+                KeyError,
+                RuntimeError,
+                OSError,
+            ) as exc:
+                log.error("Mobile adapter %s failed: %s", stage, type(exc).__name__)
+                failure = StageFailure(False)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        await asyncio.to_thread(self.finish, claim, inputs, output, failure)
+        return True
+
+    def due(self):
+        with self.repo.transaction() as c:
+            now = self.repo.clock()
+            rows = c.execute(
+                """SELECT id,object_key,delete_attempts FROM mobile_uploads
+                WHERE cleanup_after_ms<=? AND grant_until_ms+300000<=?
+                AND coalesce(retain_until_ms,0)<=?
+                AND NOT EXISTS(SELECT 1 FROM mobile_jobs j JOIN mobile_stages s ON j.id=s.job_id
+                  WHERE j.upload_id=mobile_uploads.id AND s.stage='transcribing'
+                  AND s.submit_state IN ('unknown','submitting','submitted'))
+                ORDER BY cleanup_after_ms LIMIT 20""",
+                (now, now, now),
+            ).fetchall()
+            c.executemany(
+                """UPDATE mobile_uploads SET state='deleting',cleanup_after_ms=?,
+                revision=revision+1 WHERE id=?""",
+                ((now + 600000, r["id"]) for r in rows),
+            )
+            return rows
+
+    def deleted(self, row, success):
+        with self.repo.transaction() as c:
+            now = self.repo.clock()
+            delay = min(HOUR, 60000 * 2 ** min(row["delete_attempts"], 6))
+            # A PUT accepted shortly before expiration can finish after the first DELETE.
+            recheck = now + DAY if row["delete_attempts"] == 0 else None
+            c.execute(
+                """UPDATE mobile_uploads SET state=?,delete_attempts=delete_attempts+1,
+                cleanup_after_ms=? WHERE id=? AND state='deleting'""",
+                (
+                    "deleted" if success else "deleting",
+                    recheck if success else now + delay,
+                    row["id"],
+                ),
+            )
+
+    def expire_data(self):
+        with self.repo.transaction() as c:
+            now = self.repo.clock()
+            c.execute("DELETE FROM mobile_tokens WHERE expires_ms<=?", (now,))
+            c.execute("DELETE FROM mobile_limits WHERE at_ms<=?", (now - HOUR,))
+            # Never remove idempotency records while a live resource still exists.
+            c.execute(
+                """DELETE FROM mobile_actions WHERE expires_ms<=?
+                AND NOT EXISTS (SELECT 1 FROM mobile_jobs WHERE id=resource_id)
+                AND NOT EXISTS (SELECT 1 FROM mobile_uploads WHERE id=resource_id)""",
+                (now,),
+            )
+            old = c.execute(
+                """SELECT id,updated_ms FROM mobile_jobs j
+                WHERE state IN ('completed','cancelled','failed','partial_failed')
+                AND updated_ms<=? AND NOT EXISTS (SELECT 1 FROM mobile_stages s
+                    WHERE s.job_id=j.id AND s.submit_state IN ('unknown','submitting','submitted'))
+                AND (updated_ms<=? OR EXISTS (SELECT 1 FROM mobile_artifacts WHERE job_id=j.id)
+                    OR EXISTS (SELECT 1 FROM mobile_danmaku WHERE job_id=j.id))
+                ORDER BY updated_ms LIMIT 20""",
+                (now - 30 * DAY, now - 90 * DAY),
+            ).fetchall()
+            for row in old:
+                if row["updated_ms"] <= now - 90 * DAY:
+                    c.execute("DELETE FROM mobile_jobs WHERE id=?", (row["id"],))
+                else:
+                    c.execute(
+                        "DELETE FROM mobile_artifacts WHERE job_id=?", (row["id"],)
+                    )
+                    c.execute("DELETE FROM mobile_danmaku WHERE job_id=?", (row["id"],))
+            c.execute(
+                """DELETE FROM mobile_uploads WHERE state='deleted' AND created_ms<=?
+                AND NOT EXISTS (SELECT 1 FROM mobile_jobs WHERE upload_id=mobile_uploads.id)""",
+                (now - 90 * DAY,),
+            )
+            return c.execute("""SELECT state,count(*),sum(coalesce(actual_bytes, size_bytes))
+                FROM mobile_uploads GROUP BY state""").fetchall()
+
+    async def cleanup(self):
+        for state, count, size in await asyncio.to_thread(self.expire_data):
+            log.info("Mobile objects state=%s count=%d bytes=%d", state, count, size)
+        for row in await asyncio.to_thread(self.due):
+            try:
+                await self.store.delete(row["object_key"])
+            except (OSError, AppError) as exc:
+                log.warning("Mobile cleanup failed: %s", type(exc).__name__)
+                await asyncio.to_thread(self.deleted, row, False)
+            else:
+                await asyncio.to_thread(self.deleted, row, True)

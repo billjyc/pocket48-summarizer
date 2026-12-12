@@ -22,6 +22,7 @@ from .glossary import MemberCatalogService
 from .media.clips import VideoClipService
 from .media.ai_covers import AICoverService
 from .media.hls import HLSInspector
+from .mobile.api import mobile_app
 from .repository import JobRepository
 from .room_voice_admin import RoomVoiceAdminService
 from .routes import router
@@ -78,6 +79,8 @@ def create_app(
             services.hls,
         )
 
+    services.configure_mobile(settings)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         if services.clipper:
@@ -90,8 +93,12 @@ def create_app(
             await services.annual_report_worker.start()
         if services.flip_report_worker:
             await services.flip_report_worker.start()
-        yield
-        await services.close()
+        try:
+            if settings.mobile_api_enabled and settings.enable_worker:
+                await services.start_mobile()
+            yield
+        finally:
+            await services.close()
 
     app = FastAPI(
         title="Pocket48 Replay Summarizer",
@@ -118,6 +125,8 @@ def create_app(
         StaticFiles(directory=f"{package_dir}/static"),
         name="static",
     )
+    if settings.mobile_api_enabled:
+        app.mount("/api/mobile/v1", mobile_app(services.mobile, services.auth))
     app.include_router(router)
 
     @app.exception_handler(AppError)

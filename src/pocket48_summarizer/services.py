@@ -18,6 +18,7 @@ from .media.clips import VideoClipService
 from .media.ai_covers import AICoverService
 from .media.ffmpeg import FFmpegRunner
 from .media.hls import HLSInspector
+from .mobile.api import MobileService
 from .pipeline import ReplayPipeline
 from .repository import JobRepository
 from .room_voice_processing import (
@@ -51,7 +52,19 @@ class ApplicationServices:
     annual_report_worker: AnnualReportWorker | None = None
     flip_report_worker: FlipReportWorker | None = None
 
+    mobile: MobileService | None = None
+
+    def configure_mobile(self, settings: Settings) -> None:
+        if settings.mobile_api_enabled and self.mobile is None:
+            self.mobile = MobileService(settings, self.repository.database)
+
+    async def start_mobile(self) -> None:
+        if self.mobile and self.mobile.worker:
+            await self.mobile.worker.start()
+
     async def close(self) -> None:
+        if self.mobile and self.mobile.worker:
+            await self.mobile.worker.stop()
         if self.worker:
             await self.worker.stop()
         if self.annual_report_worker:

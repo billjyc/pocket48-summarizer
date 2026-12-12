@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
     auth_required: bool = False
+    mobile_api_enabled: bool = False
+    mobile_oss_verified: bool = False
+    mobile_oss_region: str | None = None
     session_cookie_secure: bool = False
     session_ttl_days: int = Field(default=30, ge=1, le=365)
     daily_job_limit: int = Field(default=3, ge=1, le=100)
@@ -372,6 +375,8 @@ class Settings(BaseSettings):
                     "lowercase ASCII letters and digits and be at most "
                     "10 characters"
                 )
+        if self.mobile_api_enabled and not self.auth_required:
+            raise ValueError("MOBILE_API_ENABLED requires AUTH_REQUIRED")
         if self.auth_required and not self.session_cookie_secure:
             if self.app_host not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError(

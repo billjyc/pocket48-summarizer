@@ -12,6 +12,7 @@ from pocket48_summarizer.repository import JobRepository
 @pytest.fixture
 def settings(tmp_path):
     return Settings(
+        _env_file=None,
         data_dir=tmp_path,
         ffmpeg_path=sys.executable,
         enable_worker=False,

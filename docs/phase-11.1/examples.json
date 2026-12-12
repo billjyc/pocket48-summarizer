@@ -1,0 +1,150 @@
+{
+  "Declare": {
+    "format": "m4a",
+    "mime": "audio/mp4",
+    "codec": "aac",
+    "sample_rate_hz": 44100,
+    "channels": 2,
+    "size_bytes": 12000000,
+    "duration_ms": 900000,
+    "audio_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "content_md5": "AAAAAAAAAAAAAAAAAAAAAA=="
+  },
+  "Grant": {
+    "upload_id": "up_demo",
+    "object_key": "mobile/v1/audio/20261212/demo",
+    "method": "PUT",
+    "url": "https://oss.example.invalid/mobile/v1/audio/20261212/demo",
+    "headers": {
+      "Content-Type": "audio/mp4",
+      "Content-MD5": "AAAAAAAAAAAAAAAAAAAAAA==",
+      "x-oss-forbid-overwrite": "true",
+      "x-oss-meta-upload-id": "up_demo",
+      "x-oss-meta-sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "size_bytes": 12000000,
+    "expires_at_ms": 1800000000000
+  },
+  "Verified": {
+    "upload_id": "up_demo",
+    "status": "verified",
+    "size_bytes": 12000000,
+    "checksum_scope": "oss_content_md5"
+  },
+  "Create": {
+    "schema_version": 1,
+    "upload_id": "up_demo",
+    "source": {
+      "source_id": "local_demo",
+      "source_fingerprint": "demo-fingerprint",
+      "duration_ms": 901000
+    },
+    "audio": {
+      "audio_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "duration_ms": 900000,
+      "audio_offset_ms": 1000,
+      "format": "m4a"
+    },
+    "danmaku": {
+      "mode": "inline",
+      "offset_ms": -200,
+      "items": [
+        {
+          "id": "d1",
+          "time_ms": 12200,
+          "nickname": "示例",
+          "text": "好听"
+        }
+      ]
+    },
+    "options": {
+      "language": "zh",
+      "highlights": true
+    }
+  },
+  "Status": {
+    "schema_version": 1,
+    "job_id": "job_demo",
+    "status": "partial_failed",
+    "revision": 8,
+    "result_version": 1,
+    "progress": null,
+    "modules": {
+      "transcript": "completed",
+      "summary": "completed",
+      "highlights": "failed"
+    },
+    "error": {
+      "code": "highlight_timeout",
+      "message": "高光分析超时",
+      "retryable": true,
+      "request_id": "req_demo"
+    },
+    "warnings": []
+  },
+  "Result": {
+    "schema_version": 1,
+    "job_id": "job_demo",
+    "result_version": 1,
+    "source_id": "local_demo",
+    "source_fingerprint": "demo-fingerprint",
+    "duration_ms": 901000,
+    "time_base": "source_video_ms",
+    "summary": {
+      "overview": "主播与观众互动。",
+      "chapters": [
+        {
+          "start_ms": 11000,
+          "end_ms": 15000,
+          "title": "开场",
+          "description": "回应留言"
+        }
+      ]
+    },
+    "highlights": [],
+    "modules": {
+      "transcript": "completed",
+      "summary": "completed",
+      "highlights": "failed"
+    },
+    "provenance": {
+      "asr_model": "fake",
+      "llm_model": "fake",
+      "prompt_version": "v1"
+    },
+    "warnings": []
+  },
+  "Failure": {
+    "error": {
+      "code": "idempotency_conflict",
+      "message": "请求内容已改变",
+      "retryable": false,
+      "request_id": "req_2"
+    }
+  },
+  "Capabilities": {
+    "schema_version": 1,
+    "analysis_enabled": true,
+    "profiles": [
+      {
+        "format": "m4a",
+        "mime": "audio/mp4",
+        "codec": "aac",
+        "sample_rates_hz": [
+          44100
+        ],
+        "channels": [
+          2
+        ],
+        "max_bytes": 268435456,
+        "max_duration_ms": 18000000
+      }
+    ],
+    "features": [
+      "inline_danmaku",
+      "highlights"
+    ],
+    "max_json_bytes": 262144,
+    "max_inline_items": 2000
+  }
+}

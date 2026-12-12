@@ -134,6 +134,7 @@ class AuthRepository:
             connection.execute(
                 "DELETE FROM user_sessions WHERE user_id = ?", (user_id,)
             )
+            connection.execute("DELETE FROM mobile_tokens WHERE owner_id = ?", (user_id,))
 
     def set_active(self, user_id: str, active: bool) -> None:
         with self.database.connect() as connection:
@@ -150,6 +151,7 @@ class AuthRepository:
                 connection.execute(
                     "DELETE FROM user_sessions WHERE user_id = ?", (user_id,)
                 )
+                connection.execute("DELETE FROM mobile_tokens WHERE owner_id = ?", (user_id,))
 
     def record_login_failure(self, user_id: str) -> None:
         with self.database.connect() as connection:
@@ -334,7 +336,7 @@ class AuthService:
             )
         return context
 
-    def login(self, username: str, password: str) -> tuple[UserRecord, str, str]:
+    def verify_credentials(self, username: str, password: str) -> UserRecord:
         normalized = normalize_username(username)
         user = self.repository.get_user_by_username(normalized)
         password_hash = (
@@ -359,6 +361,10 @@ class AuthService:
                 "invalid_credentials", "用户名或密码错误", False
             )
         self.repository.record_login_success(user.id)
+        return user
+
+    def login(self, username: str, password: str) -> tuple[UserRecord, str, str]:
+        user = self.verify_credentials(username, password)
         self.repository.delete_expired_sessions(utcnow())
         session_token = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(32)

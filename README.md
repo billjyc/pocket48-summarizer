@@ -112,6 +112,10 @@ https://h5.48.cn/2019appshare/memberLiveShare/index.html?id=1297967327104274432
 
 本地安装不会替你创建云资源或自动安装系统软件。生产服务器的显式安装脚本见 [`deploy/README.md`](deploy/README.md)。
 
+## 移动端分析 API（Phase 11.1）
+
+移动端接口默认关闭。配置、安全直传限制、OpenAPI 与隔离测试命令见[移动端分析说明](docs/phase-11.1/README.md)。启动时自动执行增量迁移 038。当前测试使用模拟分析适配器，真实 ASR 和高光分析尚未启用。
+
 ## 本地安装
 
 ```bash
