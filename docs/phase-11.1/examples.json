@@ -29,7 +29,8 @@
     "upload_id": "up_demo",
     "status": "verified",
     "size_bytes": 12000000,
-    "checksum_scope": "oss_content_md5"
+    "checksum_scope": "oss_content_md5",
+    "bind_until_ms": 1800085500000
   },
   "Create": {
     "schema_version": 1,
@@ -145,6 +146,8 @@
       "highlights"
     ],
     "max_json_bytes": 262144,
-    "max_inline_items": 2000
+    "max_inline_items": 2000,
+    "upload_enabled": true,
+    "highlights_enabled": true
   }
 }

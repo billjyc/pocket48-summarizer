@@ -432,3 +432,121 @@ async def test_background_worker_starts_and_stops(mobile):
     finally:
         await service.worker.stop()
     assert all(t.done() for t in tasks)
+
+
+@pytest.fixture
+async def upload_only(settings, repository):
+    settings.mobile_api_enabled = True
+    settings.mobile_upload_only_enabled = True
+    settings.auth_required = True
+    auth = AuthRepository(repository.database)
+    for name in ("alice", "bob"):
+        auth.create_user(name, name, hash_password(PASSWORD), is_admin=name == "bob")
+    service = MobileService(settings, repository.database, Store())
+    app = create_app(
+        settings, ApplicationServices(repository=repository, mobile=service)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=BASE
+    ) as client:
+        await login(client)
+        yield client, service
+
+
+async def test_upload_only_verifies_without_job(upload_only):
+    client, service = upload_only
+    caps = (await client.get("capabilities")).json()
+    assert (
+        caps["upload_enabled"]
+        and not caps["analysis_enabled"]
+        and not caps["highlights_enabled"]
+    )
+    assert caps["features"] == []
+    assert caps["profiles"][0]["sample_rates_hz"] == [44100, 48000]
+    assert service.worker.adapter is None
+    assert not await service.worker.run_one()
+    now = service.repo.clock()
+    service.repo.clock = lambda: now
+    payload = await verified(client, service)
+    path = f"uploads/audio/{payload['upload_id']}"
+    receipt = (await client.post(path + "/complete")).json()
+    assert receipt["bind_until_ms"] == now + DAY
+    assert service.store.heads == 1
+    response = await client.post("analysis-jobs", headers=KEY, json=payload)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "worker_unavailable"
+    with closing(service.repo.db.connect()) as c:
+        assert c.execute("SELECT count(*) FROM mobile_jobs").fetchone()[0] == 0
+    # An adapter can come online before the reservation expires.
+    service.adapter = Adapter()
+    response = await client.post("analysis-jobs", headers=KEY, json=payload)
+    assert response.status_code == 202
+    assert (await client.post(path + "/complete")).json()["bind_until_ms"] is None
+    assert (await client.delete(path)).status_code == 409
+
+
+async def test_recheck_profile_before_binding(upload_only):
+    client, service = upload_only
+    invalid = {**SAMPLE["Declare"], "sample_rate_hz": 22050}
+    assert (
+        await client.post("uploads/audio", headers=KEY, json=invalid)
+    ).status_code == 422
+    declaration = {**SAMPLE["Declare"], "sample_rate_hz": 48000}
+    grant = (await client.post("uploads/audio", headers=KEY, json=declaration)).json()
+    service.store.put(grant["object_key"])
+    path = f"uploads/audio/{grant['upload_id']}"
+    assert (await client.post(path + "/complete")).status_code == 200
+    service.adapter = Adapter()
+    payload = {**SAMPLE["Create"], "upload_id": grant["upload_id"]}
+    response = await client.post("analysis-jobs", headers=KEY, json=payload)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "unsupported_audio"
+    assert (await client.delete(path)).status_code == 204
+
+
+async def test_discard_wins_against_late_head(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    service.store.put(grant["object_key"])
+    path = f"uploads/audio/{grant['upload_id']}"
+    token = client.headers["Authorization"]
+    await login(client, "bob")
+    assert (await client.delete(path)).status_code == 404
+    client.headers["Authorization"] = token
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    head = service.store.head
+
+    async def delayed(key):
+        headers = await head(key)
+        started.set()
+        await resume.wait()
+        return headers
+
+    service.store.head = delayed
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(client.post(path + "/complete"))
+        try:
+            await started.wait()
+            for _ in range(2):
+                assert (await client.delete(path)).status_code == 204
+        finally:
+            resume.set()
+            response = await task
+    assert response.status_code == 410
+    assert (
+        await client.post("uploads/audio", headers=KEY, json=SAMPLE["Declare"])
+    ).status_code == 410
+    await service.worker.cleanup()
+    assert service.store.objects
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + HOUR
+    await service.worker.cleanup()
+    assert not service.store.objects
+
+
+async def test_upload_only_requires_store(settings, repository):
+    settings.mobile_upload_only_enabled = True
+    settings.mobile_oss_verified = False
+    caps = MobileService(settings, repository.database).capabilities()
+    assert not caps.upload_enabled and not caps.profiles

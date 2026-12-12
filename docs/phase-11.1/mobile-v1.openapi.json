@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Pocket48 Mobile AI",
-    "version": "1.0.0-rc.2"
+    "version": "1.0.0-rc.3"
   },
   "paths": {
     "/auth/login": {
@@ -189,6 +189,43 @@
                 }
               }
             }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/uploads/audio/{id}": {
+      "delete": {
+        "summary": "Discard",
+        "operationId": "discard_uploads_audio__id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
           },
           "default": {
             "description": "移动 API 错误",
@@ -505,9 +542,17 @@
             "const": 1,
             "title": "Schema Version"
           },
+          "upload_enabled": {
+            "type": "boolean",
+            "title": "Upload Enabled"
+          },
           "analysis_enabled": {
             "type": "boolean",
             "title": "Analysis Enabled"
+          },
+          "highlights_enabled": {
+            "type": "boolean",
+            "title": "Highlights Enabled"
           },
           "profiles": {
             "items": {
@@ -536,7 +581,9 @@
         "type": "object",
         "required": [
           "schema_version",
+          "upload_enabled",
           "analysis_enabled",
+          "highlights_enabled",
           "profiles",
           "features",
           "max_json_bytes",
@@ -1419,6 +1466,17 @@
             "type": "string",
             "const": "oss_content_md5",
             "title": "Checksum Scope"
+          },
+          "bind_until_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bind Until Ms"
           }
         },
         "additionalProperties": false,
@@ -1427,7 +1485,8 @@
           "upload_id",
           "status",
           "size_bytes",
-          "checksum_scope"
+          "checksum_scope",
+          "bind_until_ms"
         ],
         "title": "Verified"
       }

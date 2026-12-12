@@ -159,10 +159,23 @@ class Profile(Model):
     max_bytes: int
     max_duration_ms: Duration
 
+    def accepts(self, audio: Declare) -> bool:
+        return (
+            audio.format == self.format
+            and audio.mime == self.mime
+            and audio.codec == self.codec
+            and audio.sample_rate_hz in self.sample_rates_hz
+            and audio.channels in self.channels
+            and audio.size_bytes <= self.max_bytes
+            and audio.duration_ms <= self.max_duration_ms
+        )
+
 
 class Capabilities(Model):
     schema_version: Literal[1]
+    upload_enabled: bool
     analysis_enabled: bool
+    highlights_enabled: bool
     profiles: list[Profile]
     features: list[str]
     max_json_bytes: int
@@ -184,6 +197,7 @@ class Verified(Model):
     status: Literal["verified"]
     size_bytes: int
     checksum_scope: Literal["oss_content_md5"]
+    bind_until_ms: int | None
 
 
 class Error(Model):

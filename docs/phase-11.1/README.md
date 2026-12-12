@@ -1,18 +1,18 @@
 # Phase 11.1 移动分析 API 与 OSS 直传详细设计
 
-**实现与设计 v1.0.0-rc.2** · Python 基线 `5b91511` · 依据 Android 仓库 `docs/roadmap/muke-next/requirements/Phase11.1_Backend_API_OSS.md` 与 `shared/CONTRACT.md`。本文没有启用服务。双端评审通过后将差异回填共享协议，再以同一份 OpenAPI 冻结 v1。
+**实现与设计 v1.0.0-rc.3** · Python 基线 `5b91511` · 依据 Android 仓库 `docs/roadmap/muke-next/requirements/Phase11.1_Backend_API_OSS.md` 与 `shared/CONTRACT.md`。本文没有启用服务。双端评审通过后将差异回填共享协议，再以同一份 OpenAPI 冻结 v1。
 
 | 交付物 | 使用方式 |
 |---|---|
 | [后端源码基线 OpenAPI](baseline.openapi.json) | 本地隔离目录从 FastAPI 0.141.1 的 app.openapi() 导出，65 条路径，未访问生产环境 |
-| [FastAPI 实际导出的移动端 OpenAPI](mobile-v1.openapi.json) | 相对服务器路径 /api/mobile/v1，共 10 条路径，供 11.2 Mock 联调 |
+| [FastAPI 实际导出的移动端 OpenAPI](mobile-v1.openapi.json) | 相对服务器路径 /api/mobile/v1，共 11 条路径，供 11.2 Mock 联调 |
 | [一组关联 JSON](examples.json) | 按 schema 名取值。虚构签名、摘要和格式，仅演示请求及高光失败时如何取回总结 |
 
 ### 当前实现与启用条件
 
 - [移动模块](../../src/pocket48_summarizer/mobile/) 由 Web 应用和独立 Worker 装配。默认 `MOBILE_API_ENABLED=false`。启用须设置 `AUTH_REQUIRED=true`，由受信任反代提供 HTTPS，不能接受客户端自行声明的转发协议。独立子应用的规范位于 `/api/mobile/v1/openapi.json`。测试会比较 HTTP 导出值与本目录快照。
 - `MOBILE_OSS_VERIFIED` 默认关闭。只有实桶门禁通过后才能开启，并设置 `MOBILE_OSS_REGION`，例如 `cn-beijing`。实现复用现有 OSS 凭据、桶和 HTTPS 端点。当前支持单 PUT、HEAD 和 DELETE。V4 绑定 Content-MD5、Content-Type 和 x-oss-* 头，不能保证云端硬限长。MD5 的保证来自 OSS 校验签名 PUT，HEAD 不一定返回 MD5。禁止仅凭 SHA256 元数据认定已验证内容。
-- 当前生产装配没有 ASR 或大模型适配器。即使开启 API，capabilities 也会返回空 profiles 和 analysis_enabled=false，新授权、创建及重试返回 503。测试通过构造器注入 Store 和 Adapter，不提供生产模拟开关。登录、注销、读取已有状态与结果可独立使用。
+- 当前生产装配没有 ASR 或大模型适配器。默认无模型时不签发上传授权。启用[11.2 独立上传](../phase-11.2/README.md)后可单独授权、核验及撤销音频，analysis_enabled=false，创建和重试任务仍返回 503。测试通过构造器注入 Store 和 Adapter，不提供生产模拟开关。登录、注销、读取已有状态与结果可独立使用。
 - Worker 每个阶段写一次检查点。测试适配器每个检查点上限 256 KiB。11.3 接入前须增加长转录分批读写、临时 GET 签名、远端任务 ID 落库、未决提交核对及取消保护。超时和租约恢复沿用原 operation_id，适配器必须核对已有调用。仅明确可安全重复的 StageFailure 允许两次自动重试。
 - 清理任务扫描本库登记的过期预约和无依赖对象，成功删除后安排一次延迟复清，失败退避。尚未实现桶级无登记对象对账。终态任务 30 天后清理中间数据和弹幕，90 天后清理任务与快照，未决记录保留。上线前还需确认保留政策、真实模型可用性、实例负载与传输流量。
 
@@ -43,7 +43,7 @@ RC.2 变更依据见[四小时回放实测与验收](long-replay.md)。仅调整
 
 ## 2. 认证与 API 行为
 
-移动功能开关默认关闭。启用前要求 auth_required=true、受信任反代提供 HTTPS、私有桶及签名配置有效。只信任指定代理传入的协议头。拒绝明文传输，登录请求不得重定向。关闭时不挂载路由。已启用但模型未就绪时 capabilities 返回 analysis_enabled=false、profiles=[]，允许读取历史结果。
+移动功能开关默认关闭。启用前要求 auth_required=true、受信任反代提供 HTTPS、私有桶及签名配置有效。只信任指定代理传入的协议头。拒绝明文传输，登录请求不得重定向。关闭时不挂载路由。模型未就绪时 analysis_enabled=false，允许读取历史结果。仅当 upload_enabled=false 时 profiles 为空。
 
 1. POST /auth/login 接收 JSON。复用 normalize_username、假哈希、verify_password、账号有效性、锁定与失败计数。排除 local。密码哈希在线程池限并发 1，账号和来源各限 5 次/分钟，失败统一 401，锁定或限流 429。登录成功时事务内复查 active 和密码哈希未变，防止并发改密后旧密码发证。
 2. 用 secrets.token_urlsafe(32) 产生不透明 Bearer，库中只保存 token_digest 和绝对过期时间，建议 24 h。仅登录响应返回明文，Cache-Control: no-store。每次请求联查 users，验证 active、有效期与撤销。改密或禁用时在原 AuthRepository 事务同时撤销移动令牌。POST /auth/logout 撤销当前令牌，204。再次使用返回 401。过期重新登录，保留 upload_id、job_id 和幂等键。注销不取消已提交任务，已有 PUT 需等短期授权失效。
@@ -55,6 +55,7 @@ RC.2 变更依据见[四小时回放实测与验收](long-replay.md)。仅调整
 | GET /capabilities | 200，profiles 按实际验证的容器、MIME、codec、采样率、声道、时长和大小组合列出。features 可含 inline_danmaku、highlights | 初次进入或 422 后刷新，未知能力按关闭处理 |
 | POST /uploads/audio | 200，先持久化预约，再签发 Grant。请求必须含 Idempotency-Key | 断网先 complete 探测。同键重签原未验证对象，保持 ID 和键不变，旧授权可能仍有效 |
 | POST /uploads/audio/{id}/complete | 空 body，200 Verified。重复完成返回已登记结果 | 409 upload_missing 可重新 PUT，503 oss_unavailable 仅重试核验，422 object_mismatch 隔离后换新键重新申请 |
+| DELETE /uploads/audio/{id} | 204，撤销未绑定上传并安排延迟清理 | 已绑定返回 409 upload_bound |
 | POST /analysis-jobs | 202 Status，已核验且未绑定的上传才可提交，客户端持久化 job_id | 同键返回原任务当前状态，异键复用同一上传返回 409 upload_bound |
 | GET /analysis-jobs/{id} | 200 Status，revision 每次可见变化递增，未知进度 null | 2、4、8、15 秒封顶加抖动，终态停止，忽略旧 revision |
 | GET /analysis-jobs/{id}/result | 200 最新已提交的完整快照，允许部分结果，未发布 409 result_not_ready | result_version 增大再读。响应版本可领先状态，按版本单调合并 |

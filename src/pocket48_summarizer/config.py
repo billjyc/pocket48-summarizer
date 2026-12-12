@@ -92,6 +92,7 @@ class Settings(BaseSettings):
     ffprobe_path: str = "ffprobe"
     auth_required: bool = False
     mobile_api_enabled: bool = False
+    mobile_upload_only_enabled: bool = False
     mobile_oss_verified: bool = False
     mobile_oss_region: str | None = None
     session_cookie_secure: bool = False

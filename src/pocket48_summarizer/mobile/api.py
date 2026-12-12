@@ -27,6 +27,7 @@ from .schemas import (
     Failure,
     Grant,
     Login,
+    Profile,
     Result,
     Status,
     Token,
@@ -165,6 +166,7 @@ class MobileService:
         self.store = store or (
             MobileOSS(settings) if settings.mobile_oss_verified else None
         )
+        self.allow_upload_only = settings.mobile_upload_only_enabled
         self.adapter = adapter
         self.worker = (
             MobileWorker(settings, self.repo, self.store, adapter)
@@ -173,19 +175,57 @@ class MobileService:
         )
         self.login_lock = asyncio.Lock()
 
-    def available(self):
-        return self.store is not None and self.adapter is not None
+    def upload_profile(self) -> Profile | None:
+        if self.store is None:
+            return None
+        if self.adapter is not None:
+            rates, channels = self.adapter.sample_rates, self.adapter.channels
+        elif self.allow_upload_only:
+            # Transport acceptance only. Never advertise these as model support.
+            rates, channels = (44100, 48000), (1, 2)
+        else:
+            return None
+        if not rates or not channels:
+            return None
+        return Profile(
+            format="m4a",
+            mime="audio/mp4",
+            codec="aac",
+            sample_rates_hz=list(rates),
+            channels=list(channels),
+            max_bytes=MAX_BYTES,
+            max_duration_ms=MAX_MS,
+        )
 
-    def require_ready(self):
-        if not self.available():
+    def capabilities(self) -> Capabilities:
+        profile = self.upload_profile()
+        analysis = profile is not None and self.adapter is not None
+        highlights = bool(analysis and self.adapter.highlights)
+        features = ["inline_danmaku"] if analysis else []
+        if highlights:
+            features.append("highlights")
+        return Capabilities(
+            schema_version=1,
+            upload_enabled=profile is not None,
+            analysis_enabled=analysis,
+            highlights_enabled=highlights,
+            profiles=[profile] if profile else [],
+            features=features,
+            max_json_bytes=MAX_BODY,
+            max_inline_items=MAX_ITEMS,
+        )
+
+    def require_analysis(self) -> Profile:
+        profile = self.upload_profile()
+        if profile is None or self.adapter is None:
             raise Problem(503, "worker_unavailable", "分析服务尚未启用", True)
+        return profile
 
     def grant(self, owner, key, data):
-        self.require_ready()
-        if (
-            data.sample_rate_hz not in self.adapter.sample_rates
-            or data.channels not in self.adapter.channels
-        ):
+        profile = self.upload_profile()
+        if profile is None:
+            raise Problem(503, "upload_unavailable", "上传服务尚未启用", True)
+        if not profile.accepts(data):
             raise Problem(422, "unsupported_audio", "音频参数不受支持")
         row = self.repo.reserve(owner, key, data)
         headers = {
@@ -229,13 +269,16 @@ class MobileService:
             "status": "verified",
             "size_bytes": row["size_bytes"],
             "checksum_scope": "oss_content_md5",
+            "bind_until_ms": row["cleanup_after_ms"]
+            if row["state"] == "verified"
+            else None,
         }
 
 
 def mobile_app(service: MobileService, auth: AuthService):
     app = FastAPI(
         title="Pocket48 Mobile AI",
-        version="1.0.0-rc.2",
+        version="1.0.0-rc.3",
         docs_url=None,
         redoc_url=None,
         redirect_slashes=False,
@@ -278,32 +321,7 @@ def mobile_app(service: MobileService, auth: AuthService):
 
     @app.get("/capabilities", response_model=Capabilities)
     def capabilities(user: str = Depends(owner)):
-        profiles = []
-        features = []
-        if service.available():
-            adapter = service.adapter
-            profiles.append(
-                {
-                    "format": "m4a",
-                    "mime": "audio/mp4",
-                    "codec": "aac",
-                    "sample_rates_hz": list(adapter.sample_rates),
-                    "channels": list(adapter.channels),
-                    "max_bytes": MAX_BYTES,
-                    "max_duration_ms": MAX_MS,
-                }
-            )
-            features = ["inline_danmaku"]
-            if adapter.highlights:
-                features.append("highlights")
-        return {
-            "schema_version": 1,
-            "analysis_enabled": bool(profiles),
-            "profiles": profiles,
-            "features": features,
-            "max_json_bytes": MAX_BODY,
-            "max_inline_items": MAX_ITEMS,
-        }
+        return service.capabilities()
 
     @app.post("/uploads/audio", response_model=Grant)
     def grant(data: Declare, key: Key, user: str = Depends(owner)):
@@ -313,12 +331,17 @@ def mobile_app(service: MobileService, auth: AuthService):
     async def complete(id: str, user: str = Depends(owner)):
         return await service.complete(user, id)
 
+    @app.delete("/uploads/audio/{id}", status_code=204)
+    def discard(id: str, user: str = Depends(owner)):
+        repo.discard(user, id)
+        return Response(status_code=204)
+
     @app.post("/analysis-jobs", response_model=Status, status_code=202)
     def create(data: Create, key: Key, user: str = Depends(owner)):
-        service.require_ready()
+        profile = service.require_analysis()
         if data.options.highlights and not service.adapter.highlights:
             raise Problem(422, "unsupported_feature", "高光分析尚未启用")
-        return repo.create(user, key, data)
+        return repo.create(user, key, data, profile)
 
     @app.get("/analysis-jobs/{id}", response_model=Status)
     def status(id: str, user: str = Depends(owner)):
@@ -334,7 +357,7 @@ def mobile_app(service: MobileService, auth: AuthService):
 
     @app.post("/analysis-jobs/{id}/retry", response_model=Status, status_code=202)
     def retry(id: str, key: Key, user: str = Depends(owner)):
-        service.require_ready()
+        service.require_analysis()
         return repo.change(user, id, key, "retry")
 
     @app.post("/analysis-jobs/{id}/cancel", response_model=Status, status_code=202)

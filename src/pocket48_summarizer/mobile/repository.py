@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from ..auth import token_digest
 from ..db import Database
 from ..errors import AppError
-from .schemas import Create, Declare, Inline
+from .schemas import Create, Declare, Inline, Profile
 from .store import PREFIX
 
 HOUR = 3_600_000
@@ -220,6 +220,21 @@ class MobileRepository:
             )
             return self.upload(c, owner, uid)
 
+    def discard(self, owner: str, uid: str) -> None:
+        # Serialize against binding and late HEAD. The cleaner waits out any live PUT.
+        with self.transaction() as c:
+            row = self.upload(c, owner, uid)
+            if c.execute(
+                "SELECT 1 FROM mobile_jobs WHERE upload_id=?", (uid,)
+            ).fetchone():
+                raise Problem(409, "upload_bound", "音频已绑定，请在分析任务中取消")
+            if row["state"] in ("issued", "verified"):
+                c.execute(
+                    """UPDATE mobile_uploads SET state='deleting',
+                    cleanup_after_ms=?,revision=revision+1 WHERE id=?""",
+                    (self.clock(), uid),
+                )
+
     def receipt(self, owner, uid, headers=None):
         with self.transaction() as c:
             row = self.upload(c, owner, uid)
@@ -267,7 +282,7 @@ class MobileRepository:
             ).fetchone()
         )
 
-    def create(self, owner, key, data: Create):
+    def create(self, owner, key, data: Create, profile: Profile):
         jid = "job_" + secrets.token_hex(16)
         items = data.danmaku.items if isinstance(data.danmaku, Inline) else []
         offset = getattr(data.danmaku, "offset_ms", 0)
@@ -285,7 +300,10 @@ class MobileRepository:
                 raise Problem(409, "upload_bound", "音频已绑定")
             if row["state"] != "verified" or row["cleanup_after_ms"] <= now:
                 raise Problem(409, "upload_not_ready", "请先核验音频")
+            # An upload-only grant may predate a narrower ASR profile.
             declared = json.loads(row["declaration_json"])
+            if not profile.accepts(Declare.model_validate(declared)):
+                raise Problem(422, "unsupported_audio", "当前模型不支持此音频参数")
             if any(
                 declared[k] != payload["audio"][k]
                 for k in ("format", "duration_ms", "audio_sha256")
