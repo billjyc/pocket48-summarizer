@@ -32,7 +32,10 @@ MODULE = {
 class StageFailure(Exception):
     """Adapter has confirmed the operation ended. Never include provider payloads."""
 
-    def __init__(self, retryable: bool, *, safe_to_repeat: bool = False):
+    def __init__(
+        self, retryable: bool, *, safe_to_repeat: bool = False, code: str = ""
+    ):
+        self.code = code
         self.retryable = retryable
         self.safe_to_repeat = safe_to_repeat
 
@@ -156,10 +159,14 @@ class MobileWorker:
                     self.release(c)
                     return None
             else:
+                blocked = c.execute("""SELECT job_id FROM mobile_stages
+                    WHERE stage='transcribing' AND submit_state IN ('unknown','submitted','submitting')
+                    LIMIT 1""").fetchone()
+                restricted = blocked[0] if blocked else None
                 row = c.execute(
                     """SELECT * FROM mobile_jobs WHERE state='queued' AND next_run_ms<=?
-                    ORDER BY next_run_ms,created_ms,id LIMIT 1""",
-                    (now,),
+                    AND (? IS NULL OR id=?) ORDER BY next_run_ms,created_ms,id LIMIT 1""",
+                    (now, restricted, restricted),
                 ).fetchone()
                 if not row:
                     return None
@@ -189,7 +196,7 @@ class MobileWorker:
             if not last or last["submit_state"] == "failed":
                 c.execute(
                     """INSERT INTO mobile_stages(job_id,stage,attempt,input_digest,adapter_version,
-                    submit_state,started_ms) VALUES(?,?,?,?,?,'submitting',?)""",
+                    submit_state,started_ms) VALUES(?,?,?,?,?,'pending',?)""",
                     (
                         jid,
                         stage,
@@ -214,7 +221,8 @@ class MobileWorker:
                     c, job["owner_id"], job["upload_id"]
                 )["object_key"]
             for row in c.execute(
-                "SELECT kind,payload_json FROM mobile_artifacts WHERE job_id=?", (jid,)
+                "SELECT kind,payload_json FROM mobile_artifacts WHERE job_id=? AND kind IN ('transcribing','normalizing','summarizing')",
+                (jid,),
             ):
                 data[row["kind"]] = json.loads(row["payload_json"])
             if stage == "highlighting":
@@ -269,11 +277,33 @@ class MobileWorker:
             if not row:
                 return
             cancelled = row["state"] == "cancelling"
+            outcome = "cancelled" if cancelled else "failed" if failure else "completed"
+            if stage == "transcribing":
+                previous = c.execute(
+                    "SELECT submit_state FROM mobile_stages WHERE job_id=? AND stage=? AND attempt=?",
+                    (jid, stage, attempt),
+                ).fetchone()[0]
+                if (cancelled and previous in ("submitting", "submitted")) or (
+                    failure
+                    and failure.code
+                    in (
+                        "remote_outcome_unknown",
+                        "asr_poll_timeout",
+                        "result_fetch_failed",
+                    )
+                ):
+                    outcome = "unknown"
+                if outcome != "unknown":
+                    c.execute(
+                        """UPDATE mobile_stages SET submit_state='failed',ended_ms=?
+                        WHERE job_id=? AND stage=? AND attempt<? AND submit_state IN ('submitted','unknown')""",
+                        (now, jid, stage, attempt),
+                    )
             c.execute(
                 """UPDATE mobile_stages SET submit_state=?,ended_ms=?
                 WHERE job_id=? AND stage=? AND attempt=?""",
                 (
-                    "cancelled" if cancelled else "failed" if failure else "completed",
+                    outcome,
                     now,
                     jid,
                     stage,
@@ -306,9 +336,13 @@ class MobileWorker:
                 return
             if failure:
                 modules[MODULE[stage]] = "failed"
-                state = "partial_failed" if row["result_version"] else "failed"
+                state = (
+                    "partial_failed"
+                    if row["result_version"] or stage == "summarizing"
+                    else "failed"
+                )
                 error = {
-                    "code": stage + "_failed",
+                    "code": failure.code or stage + "_failed",
                     "message": "分析阶段失败",
                     "retryable": failure.retryable,
                     "request_id": secrets.token_hex(16),
@@ -327,7 +361,16 @@ class MobileWorker:
                     or (stage == "summarizing" and modules["highlights"] == "skipped")
                     else "queued"
                 )
-            if stage == "transcribing":
+            if (stage == "normalizing" and (not failure or not failure.retryable)) or (
+                stage == "transcribing"
+                and failure
+                and failure.code
+                not in (
+                    "remote_outcome_unknown",
+                    "asr_poll_timeout",
+                    "result_fetch_failed",
+                )
+            ):
                 c.execute(
                     "UPDATE mobile_uploads SET cleanup_after_ms=? WHERE id=?",
                     (
@@ -337,6 +380,9 @@ class MobileWorker:
                 )
             version = row["result_version"]
             if modules["summary"] == "completed":
+                silent = inputs.get("normalizing", {}).get("count") == 0
+                if silent:
+                    modules["summary"] = "skipped"
                 version += 1
                 highlights = (
                     output["highlights"]
@@ -354,7 +400,14 @@ class MobileWorker:
                     summary=output if stage == "summarizing" else inputs["summarizing"],
                     highlights=highlights,
                     modules=modules,
-                    provenance=self.adapter.provenance.model_dump(),
+                    provenance={
+                        **self.adapter.provenance.model_dump(),
+                        **(
+                            {"llm_model": "not_run", "prompt_version": "not_run"}
+                            if silent
+                            else {}
+                        ),
+                    },
                     warnings=warnings,
                 )
                 if len(encode(snapshot).encode()) > MAX_BODY:
@@ -385,6 +438,9 @@ class MobileWorker:
     async def run_one(self):
         if not self.adapter:
             return False
+        reconcile = getattr(self.adapter, "reconcile", None)
+        if reconcile and await reconcile(self.repo):
+            return False
         claim = await asyncio.to_thread(self.claim)
         if not claim:
             return False
@@ -392,7 +448,12 @@ class MobileWorker:
         inputs = await asyncio.to_thread(self.inputs, jid, stage)
         output = failure = None
         if await asyncio.to_thread(self.renew, jid, epoch):
-            task = asyncio.create_task(self.adapter.execute(stage, op, inputs))
+            execute_claim = getattr(self.adapter, "execute_claim", None)
+            task = asyncio.create_task(
+                execute_claim(self, claim, inputs)
+                if execute_claim
+                else self.adapter.execute(stage, op, inputs)
+            )
             try:
                 deadline = (
                     asyncio.get_running_loop().time()
@@ -497,6 +558,12 @@ class MobileWorker:
                 if row["updated_ms"] <= now - 90 * DAY:
                     c.execute("DELETE FROM mobile_jobs WHERE id=?", (row["id"],))
                 else:
+                    c.execute(
+                        "DELETE FROM mobile_segments WHERE job_id=?", (row["id"],)
+                    )
+                    c.execute(
+                        "DELETE FROM mobile_summary_nodes WHERE job_id=?", (row["id"],)
+                    )
                     c.execute(
                         "DELETE FROM mobile_artifacts WHERE job_id=?", (row["id"],)
                     )

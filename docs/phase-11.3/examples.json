@@ -1,0 +1,44 @@
+{
+  "Create": {
+    "schema_version": 1,
+    "upload_id": "up_demo",
+    "source": {"source_id":"1338557969588883456","source_fingerprint":"fixture-video-v1","duration_ms":499070},
+    "audio": {"format":"m4a","duration_ms":499076,"audio_offset_ms":25,"audio_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "danmaku": {"mode":"none"},
+    "options": {"language":"zh","highlights":false}
+  },
+  "partial": {
+    "schema_version":1,"job_id":"job_demo","status":"partial_failed",
+    "revision":7,"result_version":0,"progress":null,
+    "modules":{"transcript":"completed","summary":"failed","highlights":"skipped"},
+    "warnings":[],
+    "error":{"code":"summary_rate_limited","message":"转录已保存，请稍后重试总结。","retryable":true,"request_id":"req_demo"}
+  },
+  "completed": {
+    "schema_version":1,"job_id":"job_demo","status":"completed",
+    "revision":10,"result_version":1,"progress":null,
+    "modules":{"transcript":"completed","summary":"completed","highlights":"skipped"},
+    "error":null,"warnings":["asr_may_be_inaccurate"]
+  },
+  "Result": {
+    "schema_version":1,"job_id":"job_demo","result_version":1,
+    "source_id":"1338557969588883456","source_fingerprint":"fixture-video-v1",
+    "duration_ms":499070,"time_base":"source_video_ms",
+    "summary":{"overview":"示例中主播介绍了一首歌。","chapters":[
+      {"start_ms":12025,"end_ms":16225,"title":"歌曲介绍","description":"主播分享了选曲的缘由。"}
+    ]},
+    "highlights":[],
+    "modules":{"transcript":"completed","summary":"completed","highlights":"skipped"},
+    "provenance":{"asr_model":"paraformer-v2","llm_model":"fixture-llm","prompt_version":"mobile-summary-v1"},
+    "warnings":["asr_may_be_inaccurate"]
+  },
+  "silent": {
+    "schema_version":1,"job_id":"job_silent","result_version":1,
+    "source_id":"local_silent","source_fingerprint":"fixture-silent-v1","duration_ms":60000,
+    "time_base":"source_video_ms","summary":{"overview":"未检测到可识别的语音。","chapters":[]},
+    "highlights":[],
+    "modules":{"transcript":"completed","summary":"skipped","highlights":"skipped"},
+    "provenance":{"asr_model":"paraformer-v2","llm_model":"not_run","prompt_version":"not_run"},
+    "warnings":["no_speech_detected"]
+  }
+}

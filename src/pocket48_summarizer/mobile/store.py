@@ -77,3 +77,11 @@ class MobileOSS:
                     raise ExternalServiceError(
                         "oss_delete_failed", "删除失败", True
                     ) from exc
+
+    def sign_read(self, key: str) -> str:
+        if not key.startswith(PREFIX):
+            raise ValueError("Invalid prefix")
+        try:
+            return self.signer.sign_url("GET", key, 21600, slash_safe=True)
+        except oss2.exceptions.OssError as exc:
+            raise ExternalServiceError("oss_sign_failed", "无法授权识别", True) from exc

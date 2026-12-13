@@ -391,7 +391,13 @@ class MobileRepository:
                     raise Problem(409, "not_retryable", "任务不可重试")
                 if now - row["updated_ms"] >= 30 * DAY:
                     raise Problem(410, "reupload_required", "分析数据已过期")
-                if row["failed_stage"] == "transcribing":
+                if (
+                    row["failed_stage"] == "transcribing"
+                    and not c.execute(
+                        "SELECT 1 FROM mobile_stages WHERE job_id=? AND remote_id IS NOT NULL",
+                        (jid,),
+                    ).fetchone()
+                ):
                     upload = self.upload(c, owner, row["upload_id"])
                     if (
                         upload["state"] != "bound"

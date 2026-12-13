@@ -550,3 +550,150 @@ async def test_upload_only_requires_store(settings, repository):
     settings.mobile_oss_verified = False
     caps = MobileService(settings, repository.database).capabilities()
     assert not caps.upload_enabled and not caps.profiles
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "retry",
+        "silent",
+        "bad_url",
+        "unknown",
+        "poll",
+        "bad_time",
+        "tree",
+        "cancel_remote",
+    ],
+)
+async def test_real_mobile_analysis_with_mock_http(mobile, settings, mode):
+    from pocket48_summarizer.mobile.analysis import MobileAnalysis
+
+    client, service = mobile
+    service.store.sign_read = lambda key: (
+        "https://media.example.invalid/test?signature=secret"
+    )
+    adapter = MobileAnalysis(settings, service.store)
+    service.adapter = service.worker.adapter = adapter
+    calls = []
+
+    def remote(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/transcription"):
+            if mode == "unknown":
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(
+                200, json={"output": {"task_id": "remote1", "task_status": "PENDING"}}
+            )
+        if request.url.path.endswith("/remote1"):
+            if mode == "cancel_remote" and len(calls) == 2:
+                return httpx.Response(
+                    200,
+                    json={"output": {"task_id": "remote1", "task_status": "RUNNING"}},
+                )
+            if mode == "poll" and len(calls) == 2:
+                return httpx.Response(503)
+            host = "bad.invalid" if mode == "bad_url" else settings.mobile_result_host
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_id": "remote1",
+                        "task_status": "SUCCEEDED",
+                        "results": [
+                            {
+                                "subtask_status": "SUCCEEDED",
+                                "transcription_url": f"https://{host}/result",
+                            }
+                        ],
+                    }
+                },
+            )
+        if request.url.path == "/result":
+            assert "authorization" not in request.headers
+            return httpx.Response(
+                200,
+                json={
+                    "transcripts": [
+                        {
+                            "channel_id": 0,
+                            "sentences": []
+                            if mode == "silent"
+                            else [
+                                {
+                                    "begin_time": 100 + i * 1000,
+                                    "end_time": 0
+                                    if mode == "bad_time"
+                                    else 500 + i * 1000,
+                                    "text": "示例",
+                                }
+                                for i in range(750 if mode == "tree" else 1)
+                            ],
+                        }
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/chat/completions")
+        offered = json.loads(json.loads(request.content)["messages"][1]["content"])
+        ref = "invalid" if mode == "retry" and len(calls) == 4 else offered[0]["id"]
+        data = {
+            "overview": "概述",
+            "chapters": [{"title": "介绍", "description": "示例", "evidence": [ref]}],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": json.dumps(data)}}
+                ]
+            },
+        )
+
+    adapter.transport = httpx.MockTransport(remote)
+    data = await verified(client, service)
+    data["options"] = {"language": "zh", "highlights": False}
+    job = await client.post("analysis-jobs", headers=KEY, json=data)
+    path = "analysis-jobs/" + job.json()["job_id"]
+
+    async def state():
+        return (await client.get(path)).json()
+
+    if mode == "cancel_remote":
+        task = asyncio.create_task(service.worker.run_one())
+        async with asyncio.timeout(10):
+            while len(calls) < 2:
+                await asyncio.sleep(0.01)
+            await client.post(path + "/cancel", headers=KEY)
+            await task
+        assert (await state())["status"] == "cancelled"
+        assert not await service.worker.run_one()
+        assert sum(x.endswith("/transcription") for x in calls) == 1
+        assert not any(x.endswith("/chat/completions") for x in calls)
+        return
+    await service.worker.run_one()
+    if mode in ("unknown", "bad_url"):
+        assert (await state())["error"]["code"] == (
+            "remote_outcome_unknown" if mode == "unknown" else "invalid_result_url"
+        )
+        return
+    if mode == "poll":
+        assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
+        await service.worker.run_one()
+    assert await service.worker.run_one(), await state()
+    if mode == "bad_time":
+        assert (await state())["error"]["code"] == "mapping_invalid"
+        return
+    assert await service.worker.run_one()
+    if mode == "retry":
+        assert (await state())["status"] == "partial_failed"
+        assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
+        await service.worker.run_one()
+    status = await state()
+    assert status["status"] == "completed", status
+    result = (await client.get(path + "/result")).json()
+    assert sum(x.endswith("/transcription") for x in calls) == 1
+    if mode == "tree":
+        assert sum(x.endswith("/chat/completions") for x in calls) > 3
+    if mode == "silent":
+        assert status["modules"]["summary"] == "skipped" and len(calls) == 3
+    else:
+        assert result["summary"]["chapters"][0]["start_ms"] == 1100

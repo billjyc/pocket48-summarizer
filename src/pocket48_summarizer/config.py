@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     ffprobe_path: str = "ffprobe"
     auth_required: bool = False
     mobile_api_enabled: bool = False
+    mobile_analysis_enabled: bool = False
+    mobile_summary_concurrency: int = Field(default=3, ge=1, le=6)
+    mobile_result_host: str = "dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
     mobile_upload_only_enabled: bool = False
     mobile_oss_verified: bool = False
     mobile_oss_region: str | None = None

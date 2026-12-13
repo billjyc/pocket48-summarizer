@@ -167,6 +167,10 @@ class MobileService:
             MobileOSS(settings) if settings.mobile_oss_verified else None
         )
         self.allow_upload_only = settings.mobile_upload_only_enabled
+        if settings.mobile_analysis_enabled and adapter is None:
+            from .analysis import MobileAnalysis
+
+            adapter = MobileAnalysis(settings, self.store)
         self.adapter = adapter
         self.worker = (
             MobileWorker(settings, self.repo, self.store, adapter)

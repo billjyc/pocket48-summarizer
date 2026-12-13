@@ -63,6 +63,7 @@ def test_concurrent_database_initialization_is_serialized(tmp_path):
         "036_fan_super_buddies.sql",
         "037_flip_reports.sql",
         "038_mobile_analysis.sql",
+        "039_mobile_asr_summary.sql",
     ]
 
 
