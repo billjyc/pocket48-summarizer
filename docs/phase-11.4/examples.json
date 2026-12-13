@@ -1,0 +1,104 @@
+{
+  "result": {
+    "schema_version": 1,
+    "job_id": "job_demo",
+    "result_version": 2,
+    "source_id": "local_demo",
+    "source_fingerprint": "demo-fingerprint",
+    "duration_ms": 901000,
+    "time_base": "source_video_ms",
+    "summary": {
+      "overview": "主播与观众互动。",
+      "chapters": [
+        {
+          "start_ms": 11000,
+          "end_ms": 15000,
+          "title": "开场",
+          "description": "回应留言"
+        }
+      ]
+    },
+    "highlights": [
+      {
+        "id": "h_demo",
+        "start_ms": 11000,
+        "end_ms": 23000,
+        "category": "interaction",
+        "title": "回应观众提问",
+        "score": 81,
+        "reason": "读出问题后说明了行程安排。",
+        "evidence_segment_ids": [
+          "s1",
+          "s2"
+        ],
+        "evidence_danmaku_ids": [],
+        "evidence_excerpt": "我来回答一下。",
+        "needs_review": true
+      }
+    ],
+    "modules": {
+      "transcript": "completed",
+      "summary": "completed",
+      "highlights": "completed"
+    },
+    "provenance": {
+      "asr_model": "fake",
+      "llm_model": "fake",
+      "prompt_version": "v1"
+    },
+    "warnings": [
+      "asr_may_be_inaccurate"
+    ]
+  },
+  "empty": {
+    "schema_version": 1,
+    "job_id": "job_demo",
+    "result_version": 2,
+    "source_id": "local_demo",
+    "source_fingerprint": "demo-fingerprint",
+    "duration_ms": 901000,
+    "time_base": "source_video_ms",
+    "summary": {
+      "overview": "主播与观众互动。",
+      "chapters": [
+        {
+          "start_ms": 11000,
+          "end_ms": 15000,
+          "title": "开场",
+          "description": "回应留言"
+        }
+      ]
+    },
+    "highlights": [],
+    "modules": {
+      "transcript": "completed",
+      "summary": "completed",
+      "highlights": "completed"
+    },
+    "provenance": {
+      "asr_model": "fake",
+      "llm_model": "fake",
+      "prompt_version": "v1"
+    },
+    "warnings": [
+      "asr_may_be_inaccurate",
+      "no_candidates",
+      "no_semantic_events"
+    ]
+  },
+  "reanalysis": {
+    "base_result_version": 2,
+    "preferences": {
+      "prefer": [
+        "singing"
+      ],
+      "avoid": [
+        "announcement"
+      ]
+    },
+    "danmaku": {
+      "mode": "reuse"
+    },
+    "allow_paid_scan": false
+  }
+}

@@ -15,6 +15,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from ..auth import AuthService
 from ..config import Settings
 from ..db import Database
+from .highlights.models import Reanalysis
+from .highlights.storage import queue
 from .repository import MobileRepository, Problem
 from .schemas import (
     MAX_BODY,
@@ -87,7 +89,7 @@ async def check_body(request):
         raise Problem(422, "invalid_request", "请求头重复")
     path = request.url.path
     expects_json = request.method == "POST" and path.endswith(
-        ("/auth/login", "/uploads/audio", "/analysis-jobs")
+        ("/auth/login", "/uploads/audio", "/analysis-jobs", "/highlight-runs")
     )
     limit = (4096 if path.endswith("/auth/login") else MAX_BODY) if expects_json else 0
     if request.headers.get("content-encoding", "identity") != "identity" or (
@@ -162,6 +164,7 @@ class MobileService:
         store: ObjectStore | None = None,
         adapter: AnalysisAdapter | None = None,
     ):
+        self.settings = settings
         self.repo = MobileRepository(db)
         self.store = store or (
             MobileOSS(settings) if settings.mobile_oss_verified else None
@@ -208,6 +211,8 @@ class MobileService:
         features = ["inline_danmaku"] if analysis else []
         if highlights:
             features.append("highlights")
+            if self.settings.mobile_highlight_reanalysis_enabled:
+                features.extend(["highlight_reanalysis", "highlight_review_budget"])
         return Capabilities(
             schema_version=1,
             upload_enabled=profile is not None,
@@ -346,6 +351,32 @@ def mobile_app(service: MobileService, auth: AuthService):
         if data.options.highlights and not service.adapter.highlights:
             raise Problem(422, "unsupported_feature", "高光分析尚未启用")
         return repo.create(user, key, data, profile)
+
+    @app.post(
+        "/analysis-jobs/{id}/highlight-runs",
+        response_model=Status,
+        status_code=202,
+        include_in_schema=service.settings.mobile_highlight_reanalysis_enabled
+        and bool(service.adapter and service.adapter.highlights),
+        responses={200: {"model": Status}},
+    )
+    def reanalyze(
+        id: str,
+        data: Reanalysis,
+        key: Key,
+        response: Response,
+        user: str = Depends(owner),
+    ):
+        service.require_analysis()
+        if (
+            not service.adapter.highlights
+            or not service.settings.mobile_highlight_reanalysis_enabled
+        ):
+            raise Problem(422, "unsupported_feature", "高光重分析尚未启用")
+        result, response.status_code = queue(
+            repo, service.settings, user, id, key, data
+        )
+        return result
 
     @app.get("/analysis-jobs/{id}", response_model=Status)
     def status(id: str, user: str = Depends(owner)):

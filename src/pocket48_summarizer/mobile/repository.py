@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from ..auth import token_digest
 from ..db import Database
 from ..errors import AppError
+from .highlights.recovery import can_resume
 from .schemas import Create, Declare, Inline, Profile
 from .store import PREFIX
 
@@ -66,6 +67,28 @@ def status(row):
     }
 
 
+def retry_status(c, row, now):
+    result = status(row)
+    error = result["error"]
+    if (
+        row["failed_stage"] == "highlighting"
+        and error
+        and error["code"] == "highlight_outcome_unknown"
+    ):
+        first = c.execute(
+            "SELECT min(created_ms) FROM mobile_results WHERE job_id=?", (row["id"],)
+        ).fetchone()[0]
+        error["retryable"] = bool(
+            first is not None and now - first < 30 * DAY and can_resume(c, row["id"])
+        )
+        error["message"] = (
+            "只补扫其他可处理分块，结果未知的请求不会重发"
+            if error["retryable"]
+            else "部分高光请求结果未知，已停止重发，仍可查看总结"
+        )
+    return result
+
+
 def action(c, owner, op, key, payload, resource_id, now):
     fingerprint = digest(payload)
     old = c.execute(
@@ -118,7 +141,7 @@ class MobileRepository:
     def login(self, auth, username, password, address):
         with self.transaction() as c:
             now = self.clock()
-            c.execute("DELETE FROM mobile_limits WHERE at_ms<=?", (now - HOUR,))
+            c.execute("DELETE FROM mobile_limits WHERE at_ms<=?", (now - DAY,))
             for kind, name in (
                 ("ip", address),
                 ("account", username.strip().casefold()),
@@ -352,7 +375,7 @@ class MobileRepository:
         with closing(self.db.connect()) as c:
             row = self.job(c, owner, jid)
             if not result:
-                return status(row)
+                return retry_status(c, row, self.clock())
             snapshot = c.execute(
                 """SELECT payload_json FROM mobile_results
                 WHERE job_id=? AND result_version=?""",
@@ -384,11 +407,20 @@ class MobileRepository:
                         (encode(warnings), now, jid),
                     )
             else:
+                error = retry_status(c, row, now)["error"]
                 if (
                     state not in ("failed", "partial_failed")
-                    or not json.loads(row["error_json"])["retryable"]
+                    or not error
+                    or not error["retryable"]
                 ):
                     raise Problem(409, "not_retryable", "任务不可重试")
+                if row["failed_stage"] == "highlighting":
+                    first = c.execute(
+                        "SELECT min(created_ms) FROM mobile_results WHERE job_id=?",
+                        (jid,),
+                    ).fetchone()[0]
+                    if first is None or now - first >= 30 * DAY:
+                        raise Problem(410, "evidence_expired", "转录已过期")
                 if now - row["updated_ms"] >= 30 * DAY:
                     raise Problem(410, "reupload_required", "分析数据已过期")
                 if (

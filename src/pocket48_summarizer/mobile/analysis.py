@@ -76,6 +76,7 @@ class MobileAnalysis:
             and settings.mobile_result_host.endswith(".aliyuncs.com")
         ):
             raise ValueError("Mobile analysis configuration incomplete")
+        self.highlights = settings.mobile_highlights_enabled
         self.settings = settings
         self.store = store
         self.provenance = Provenance(
@@ -112,6 +113,17 @@ class MobileAnalysis:
 
     async def execute_claim(self, worker, claim, inputs):
         run = Run(worker, claim, inputs)
+        if run.stage == "highlighting":
+            from .highlights.scan import highlight
+
+            plan = await run.db(
+                lambda c: c.execute(
+                    "SELECT * FROM mobile_analysis_plans WHERE job_id=?", (run.jid,)
+                ).fetchone()
+            )
+            if not plan or not plan["segment_count"]:
+                raise StageFailure(False, code="evidence_expired")
+            return await highlight(self, run, plan)
         plan = await run.db(lambda c: self.prepare(run, c))
         if run.stage == "transcribing":
             if plan["raw_version"] is None:

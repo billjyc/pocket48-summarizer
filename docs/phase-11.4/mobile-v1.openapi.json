@@ -1,0 +1,1694 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Pocket48 Mobile AI",
+    "version": "1.0.0-rc.3"
+  },
+  "paths": {
+    "/auth/login": {
+      "post": {
+        "summary": "Login",
+        "operationId": "login_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Login"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Token"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "summary": "Logout",
+        "operationId": "logout_auth_logout_post",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/capabilities": {
+      "get": {
+        "summary": "Capabilities",
+        "operationId": "capabilities_capabilities_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/uploads/audio": {
+      "post": {
+        "summary": "Grant",
+        "operationId": "grant_uploads_audio_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Declare"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grant"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/uploads/audio/{id}/complete": {
+      "post": {
+        "summary": "Complete",
+        "operationId": "complete_uploads_audio__id__complete_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Verified"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/uploads/audio/{id}": {
+      "delete": {
+        "summary": "Discard",
+        "operationId": "discard_uploads_audio__id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs": {
+      "post": {
+        "summary": "Create",
+        "operationId": "create_analysis_jobs_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Create"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/highlight-runs": {
+      "post": {
+        "summary": "Reanalyze",
+        "operationId": "reanalyze_analysis_jobs__id__highlight_runs_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reanalysis"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          },
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}": {
+      "get": {
+        "summary": "Status",
+        "operationId": "status_analysis_jobs__id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/result": {
+      "get": {
+        "summary": "Result",
+        "operationId": "result_analysis_jobs__id__result_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/retry": {
+      "post": {
+        "summary": "Retry",
+        "operationId": "retry_analysis_jobs__id__retry_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/cancel": {
+      "post": {
+        "summary": "Cancel",
+        "operationId": "cancel_analysis_jobs__id__cancel_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Audio": {
+        "properties": {
+          "audio_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Audio Sha256"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Duration Ms"
+          },
+          "audio_offset_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "minimum": -18000000.0,
+            "title": "Audio Offset Ms"
+          },
+          "format": {
+            "type": "string",
+            "const": "m4a",
+            "title": "Format"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "audio_sha256",
+          "duration_ms",
+          "audio_offset_ms",
+          "format"
+        ],
+        "title": "Audio"
+      },
+      "Capabilities": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "upload_enabled": {
+            "type": "boolean",
+            "title": "Upload Enabled"
+          },
+          "analysis_enabled": {
+            "type": "boolean",
+            "title": "Analysis Enabled"
+          },
+          "highlights_enabled": {
+            "type": "boolean",
+            "title": "Highlights Enabled"
+          },
+          "profiles": {
+            "items": {
+              "$ref": "#/components/schemas/Profile"
+            },
+            "type": "array",
+            "title": "Profiles"
+          },
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Features"
+          },
+          "max_json_bytes": {
+            "type": "integer",
+            "title": "Max Json Bytes"
+          },
+          "max_inline_items": {
+            "type": "integer",
+            "title": "Max Inline Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "upload_enabled",
+          "analysis_enabled",
+          "highlights_enabled",
+          "profiles",
+          "features",
+          "max_json_bytes",
+          "max_inline_items"
+        ],
+        "title": "Capabilities"
+      },
+      "Chapter": {
+        "properties": {
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Start Ms"
+          },
+          "end_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "End Ms"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "start_ms",
+          "end_ms",
+          "title",
+          "description"
+        ],
+        "title": "Chapter"
+      },
+      "Create": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "upload_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Upload Id"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "audio": {
+            "$ref": "#/components/schemas/Audio"
+          },
+          "danmaku": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Inline"
+              },
+              {
+                "$ref": "#/components/schemas/NoDanmaku"
+              }
+            ],
+            "title": "Danmaku",
+            "discriminator": {
+              "propertyName": "mode",
+              "mapping": {
+                "inline": "#/components/schemas/Inline",
+                "none": "#/components/schemas/NoDanmaku"
+              }
+            }
+          },
+          "options": {
+            "$ref": "#/components/schemas/Options"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "upload_id",
+          "source",
+          "audio",
+          "danmaku",
+          "options"
+        ],
+        "title": "Create"
+      },
+      "Declare": {
+        "properties": {
+          "format": {
+            "type": "string",
+            "const": "m4a",
+            "title": "Format"
+          },
+          "mime": {
+            "type": "string",
+            "const": "audio/mp4",
+            "title": "Mime"
+          },
+          "codec": {
+            "type": "string",
+            "const": "aac",
+            "title": "Codec"
+          },
+          "sample_rate_hz": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Sample Rate Hz"
+          },
+          "channels": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Channels"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "maximum": 268435456.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Size Bytes"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Duration Ms"
+          },
+          "audio_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Audio Sha256"
+          },
+          "content_md5": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9+/]{22}==$",
+            "title": "Content Md5"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "format",
+          "mime",
+          "codec",
+          "sample_rate_hz",
+          "channels",
+          "size_bytes",
+          "duration_ms",
+          "audio_sha256",
+          "content_md5"
+        ],
+        "title": "Declare"
+      },
+      "Error": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable"
+          },
+          "request_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Request Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "retryable",
+          "request_id"
+        ],
+        "title": "Error"
+      },
+      "Failure": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "Failure"
+      },
+      "Grant": {
+        "properties": {
+          "upload_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Upload Id"
+          },
+          "object_key": {
+            "type": "string",
+            "title": "Object Key"
+          },
+          "method": {
+            "type": "string",
+            "const": "PUT",
+            "title": "Method"
+          },
+          "url": {
+            "type": "string",
+            "pattern": "^https://",
+            "title": "Url"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Headers"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "expires_at_ms": {
+            "type": "integer",
+            "title": "Expires At Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "upload_id",
+          "object_key",
+          "method",
+          "url",
+          "headers",
+          "size_bytes",
+          "expires_at_ms"
+        ],
+        "title": "Grant"
+      },
+      "Highlight": {
+        "properties": {
+          "start_ms": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Start Ms"
+          },
+          "end_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "End Ms"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Category"
+          },
+          "score": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Score"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Reason"
+          },
+          "evidence_segment_ids": {
+            "items": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Evidence Segment Ids"
+          },
+          "evidence_danmaku_ids": {
+            "items": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Evidence Danmaku Ids"
+          },
+          "evidence_excerpt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Excerpt"
+          },
+          "needs_review": {
+            "type": "boolean",
+            "title": "Needs Review"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "start_ms",
+          "end_ms",
+          "title",
+          "id",
+          "category",
+          "score",
+          "reason",
+          "evidence_segment_ids",
+          "evidence_danmaku_ids",
+          "needs_review"
+        ],
+        "title": "Highlight"
+      },
+      "Inline": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "const": "inline",
+            "title": "Mode"
+          },
+          "offset_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "minimum": -18000000.0,
+            "title": "Offset Ms"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array",
+            "maxItems": 2000,
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode",
+          "offset_ms",
+          "items"
+        ],
+        "title": "Inline"
+      },
+      "Item": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Id"
+          },
+          "time_ms": {
+            "type": "integer",
+            "maximum": 9.223372036836776e+18,
+            "minimum": 0.0,
+            "title": "Time Ms"
+          },
+          "nickname": {
+            "type": "string",
+            "maxLength": 64,
+            "title": "Nickname"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "time_ms",
+          "nickname",
+          "text"
+        ],
+        "title": "Item"
+      },
+      "Login": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Username"
+          },
+          "password": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "format": "password",
+            "title": "Password",
+            "writeOnly": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "Login"
+      },
+      "Modules": {
+        "properties": {
+          "transcript": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "skipped",
+              "cancelled"
+            ],
+            "title": "Transcript"
+          },
+          "summary": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "skipped",
+              "cancelled"
+            ],
+            "title": "Summary"
+          },
+          "highlights": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "skipped",
+              "cancelled"
+            ],
+            "title": "Highlights"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "transcript",
+          "summary",
+          "highlights"
+        ],
+        "title": "Modules"
+      },
+      "NoDanmaku": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "const": "none",
+            "title": "Mode"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "NoDanmaku"
+      },
+      "Options": {
+        "properties": {
+          "language": {
+            "type": "string",
+            "const": "zh",
+            "title": "Language"
+          },
+          "highlights": {
+            "type": "boolean",
+            "title": "Highlights"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "language",
+          "highlights"
+        ],
+        "title": "Options"
+      },
+      "Preferences": {
+        "properties": {
+          "review_budget": {
+            "type": "string",
+            "enum": [
+              "compact",
+              "standard",
+              "extended"
+            ],
+            "title": "Review Budget",
+            "default": "standard"
+          },
+          "prefer": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "humor",
+                "singing",
+                "interaction",
+                "opinion",
+                "announcement",
+                "emotion"
+              ]
+            },
+            "type": "array",
+            "maxItems": 6,
+            "title": "Prefer"
+          },
+          "avoid": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "humor",
+                "singing",
+                "interaction",
+                "opinion",
+                "announcement",
+                "emotion"
+              ]
+            },
+            "type": "array",
+            "maxItems": 6,
+            "title": "Avoid"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "Preferences"
+      },
+      "Profile": {
+        "properties": {
+          "format": {
+            "type": "string",
+            "const": "m4a",
+            "title": "Format"
+          },
+          "mime": {
+            "type": "string",
+            "const": "audio/mp4",
+            "title": "Mime"
+          },
+          "codec": {
+            "type": "string",
+            "const": "aac",
+            "title": "Codec"
+          },
+          "sample_rates_hz": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Sample Rates Hz"
+          },
+          "channels": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Channels"
+          },
+          "max_bytes": {
+            "type": "integer",
+            "title": "Max Bytes"
+          },
+          "max_duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Max Duration Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "format",
+          "mime",
+          "codec",
+          "sample_rates_hz",
+          "channels",
+          "max_bytes",
+          "max_duration_ms"
+        ],
+        "title": "Profile"
+      },
+      "Provenance": {
+        "properties": {
+          "asr_model": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Asr Model"
+          },
+          "llm_model": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Llm Model"
+          },
+          "prompt_version": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Prompt Version"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "asr_model",
+          "llm_model",
+          "prompt_version"
+        ],
+        "title": "Provenance"
+      },
+      "Reanalysis": {
+        "properties": {
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/Preferences"
+          },
+          "danmaku": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Reuse"
+              },
+              {
+                "$ref": "#/components/schemas/Inline"
+              },
+              {
+                "$ref": "#/components/schemas/NoDanmaku"
+              }
+            ],
+            "title": "Danmaku",
+            "discriminator": {
+              "propertyName": "mode",
+              "mapping": {
+                "inline": "#/components/schemas/Inline",
+                "none": "#/components/schemas/NoDanmaku",
+                "reuse": "#/components/schemas/Reuse"
+              }
+            }
+          },
+          "allow_paid_scan": {
+            "type": "boolean",
+            "title": "Allow Paid Scan",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "base_result_version",
+          "preferences",
+          "danmaku"
+        ],
+        "title": "Reanalysis"
+      },
+      "Result": {
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Id"
+          },
+          "source_fingerprint": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Fingerprint"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Duration Ms"
+          },
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "job_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Job Id"
+          },
+          "result_version": {
+            "type": "integer",
+            "title": "Result Version"
+          },
+          "time_base": {
+            "type": "string",
+            "const": "source_video_ms",
+            "title": "Time Base"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/Summary"
+          },
+          "highlights": {
+            "items": {
+              "$ref": "#/components/schemas/Highlight"
+            },
+            "type": "array",
+            "title": "Highlights"
+          },
+          "modules": {
+            "$ref": "#/components/schemas/Modules"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/Provenance"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_id",
+          "source_fingerprint",
+          "duration_ms",
+          "schema_version",
+          "job_id",
+          "result_version",
+          "time_base",
+          "summary",
+          "highlights",
+          "modules",
+          "warnings",
+          "provenance"
+        ],
+        "title": "Result"
+      },
+      "Reuse": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "const": "reuse",
+            "title": "Mode"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "Reuse"
+      },
+      "Source": {
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Id"
+          },
+          "source_fingerprint": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Fingerprint"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Duration Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_id",
+          "source_fingerprint",
+          "duration_ms"
+        ],
+        "title": "Source"
+      },
+      "Status": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "job_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Job Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "transcribing",
+              "normalizing",
+              "summarizing",
+              "highlighting",
+              "completed",
+              "failed",
+              "partial_failed",
+              "cancelling",
+              "cancelled"
+            ],
+            "title": "Status"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "result_version": {
+            "type": "integer",
+            "title": "Result Version"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress"
+          },
+          "modules": {
+            "$ref": "#/components/schemas/Modules"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "job_id",
+          "status",
+          "revision",
+          "result_version",
+          "progress",
+          "modules",
+          "warnings",
+          "error"
+        ],
+        "title": "Status"
+      },
+      "Summary": {
+        "properties": {
+          "overview": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Overview"
+          },
+          "chapters": {
+            "items": {
+              "$ref": "#/components/schemas/Chapter"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Chapters"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "overview",
+          "chapters"
+        ],
+        "title": "Summary"
+      },
+      "Token": {
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "title": "Access Token"
+          },
+          "token_type": {
+            "type": "string",
+            "const": "Bearer",
+            "title": "Token Type"
+          },
+          "expires_at_ms": {
+            "type": "integer",
+            "title": "Expires At Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_at_ms"
+        ],
+        "title": "Token"
+      },
+      "Verified": {
+        "properties": {
+          "upload_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Upload Id"
+          },
+          "status": {
+            "type": "string",
+            "const": "verified",
+            "title": "Status"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "checksum_scope": {
+            "type": "string",
+            "const": "oss_content_md5",
+            "title": "Checksum Scope"
+          },
+          "bind_until_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bind Until Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "upload_id",
+          "status",
+          "size_bytes",
+          "checksum_scope",
+          "bind_until_ms"
+        ],
+        "title": "Verified"
+      }
+    },
+    "securitySchemes": {
+      "HTTPBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "/api/mobile/v1"
+    }
+  ]
+}

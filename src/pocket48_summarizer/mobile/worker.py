@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 from ..config import Settings
 from ..errors import AppError
 from ..runtime_lock import shared_runtime_lock
+from .highlights.storage import latest
 from .repository import DAY, HOUR, MobileRepository, cancel_job, digest, encode
 from .schemas import MAX_BODY, Highlight, Provenance, Summary
 from .store import ObjectStore
@@ -53,6 +54,10 @@ class AnalysisAdapter(Protocol):
 def next_stage(c, row):
     if row["state"] in MODULE:
         return row["state"]
+    if json.loads(row["modules_json"])["highlights"] == "pending" and latest(
+        c, row["id"]
+    ):
+        return "highlighting"
     done = {
         r[0]
         for r in c.execute(
@@ -75,21 +80,81 @@ def validate_output(stage, value, inputs):
         intervals = TypeAdapter(list[Highlight]).validate_python(value["highlights"])
         if len(intervals) > 100 or len({x.id for x in intervals}) != len(intervals):
             raise ValueError("Invalid highlights")
-        segments = set(inputs["normalizing"].get("segment_ids", []))
+        bounds = inputs.get("segment_bounds")
+        segments = set(
+            bounds
+            if bounds is not None
+            else inputs["normalizing"].get("segment_ids", [])
+        )
         comments = {item["item_id"] for item in inputs["danmaku"]}
         for x in intervals:
             if not segments.issuperset(
                 x.evidence_segment_ids
             ) or not comments.issuperset(x.evidence_danmaku_ids):
                 raise ValueError("Unknown evidence")
+            if bounds is not None and (
+                not x.needs_review
+                or not x.evidence_segment_ids
+                or any(
+                    not x.start_ms <= bounds[i][0] < bounds[i][1] <= x.end_ms
+                    for i in x.evidence_segment_ids
+                )
+            ):
+                raise ValueError("Invalid highlight span")
         output = {"highlights": [x.model_dump(exclude_none=True) for x in intervals]}
     if any(
         not x.start_ms < x.end_ms <= inputs["source"]["duration_ms"] for x in intervals
     ):
         raise ValueError("Invalid interval")
-    if len(encode(output).encode()) > MAX_BODY - 8192:
+    if stage != "highlighting" and len(encode(output).encode()) > MAX_BODY - 8192:
         raise ValueError("Oversized module")
     return output
+
+
+def fit_snapshot(snapshot):
+    """Reduce optional content without turning a valid result into an empty one."""
+    picks = snapshot["highlights"]
+    if len(encode(snapshot).encode()) <= MAX_BODY:
+        return
+    for pick in picks:
+        pick.pop("evidence_excerpt", None)
+    if len(encode(snapshot).encode()) <= MAX_BODY:
+        return
+    snapshot["warnings"].append("highlights_truncated")
+    while len(picks) > 1 and len(encode(snapshot).encode()) > MAX_BODY:
+        picks.pop()
+    if len(encode(snapshot).encode()) > MAX_BODY:
+        raise StageFailure(False, code="result_too_large")
+
+
+def verify_evidence(c, jid, inputs, output):
+    record = inputs["highlight_run"]
+    current = latest(c, jid)
+    if not current or current["run_no"] != record["run_no"]:
+        return False
+    cfg = json.loads(record["config_json"])
+    version = cfg["scan"]["version"]
+    ids = sorted({i for x in output["highlights"] for i in x["evidence_segment_ids"]})
+    for start in range(0, len(ids), 200):
+        batch = ids[start : start + 200]
+        placeholders = ",".join("?" for _ in batch)
+        rows = c.execute(
+            f"""SELECT segment_id,start_ms,end_ms FROM mobile_segments
+              WHERE job_id=? AND version=? AND segment_id IN ({placeholders})""",
+            (jid, version, *batch),
+        ).fetchall()
+        if len(rows) != len(batch) or any(
+            inputs["segment_bounds"][i] != (a, b) for i, a, b in rows
+        ):
+            return False
+    times = {
+        r["item_id"]: max(0, r["video_ms"] - cfg["lag"]) for r in inputs["danmaku"]
+    }
+    return all(
+        x["start_ms"] <= times[i] < x["end_ms"]
+        for x in output["highlights"]
+        for i in x["evidence_danmaku_ids"]
+    )
 
 
 class MobileWorker:
@@ -190,10 +255,22 @@ class MobileWorker:
                 (jid, stage),
             ).fetchone()
             attempt = last["attempt"] if last else 1
-            if last and last["submit_state"] == "failed":
+            fresh = last and (
+                last["submit_state"] == "failed"
+                or (
+                    stage == "highlighting"
+                    and last["submit_state"] in ("completed", "cancelled")
+                )
+            )
+            if fresh:
                 attempt += 1
             op = f"{jid}/{stage}/{attempt}"
-            if not last or last["submit_state"] == "failed":
+            if not last or fresh:
+                identity = [row["audio_json"], row["options_json"], row["source_json"]]
+                if stage == "highlighting":
+                    current = latest(c, jid)
+                    if current:
+                        identity.extend([current["run_no"], current["rank_digest"]])
                 c.execute(
                     """INSERT INTO mobile_stages(job_id,stage,attempt,input_digest,adapter_version,
                     submit_state,started_ms) VALUES(?,?,?,?,?,'pending',?)""",
@@ -201,9 +278,7 @@ class MobileWorker:
                         jid,
                         stage,
                         attempt,
-                        digest(
-                            [row["audio_json"], row["options_json"], row["source_json"]]
-                        ),
+                        digest(identity),
                         self.adapter.provenance.model_dump_json(),
                         now,
                     ),
@@ -278,6 +353,14 @@ class MobileWorker:
                 return
             cancelled = row["state"] == "cancelling"
             outcome = "cancelled" if cancelled else "failed" if failure else "completed"
+            if (
+                stage == "highlighting"
+                and not failure
+                and not cancelled
+                and inputs.get("highlight_run")
+            ) and not verify_evidence(c, jid, inputs, output):
+                failure = StageFailure(False, code="invalid_highlight_evidence")
+                outcome = "failed"
             if stage == "transcribing":
                 previous = c.execute(
                     "SELECT submit_state FROM mobile_stages WHERE job_id=? AND stage=? AND attempt=?",
@@ -334,6 +417,29 @@ class MobileWorker:
                     (encode(modules), now, now + delay, jid),
                 )
                 return
+            current = latest(c, jid) if stage == "highlighting" else None
+            rerun = current and current["base_version"] > 0
+            if stage == "summarizing" and inputs["normalizing"].get("count") == 0:
+                modules["highlights"] = "skipped"
+            if current and not failure:
+                warnings = [
+                    w
+                    for w in warnings
+                    if w
+                    not in (
+                        "no_candidates",
+                        "below_threshold",
+                        "review_budget_too_small",
+                        "no_semantic_events",
+                        "highlights_truncated",
+                    )
+                ]
+                if "outside" in inputs:
+                    warnings = [
+                        w for w in warnings if not w.startswith("danmaku_outside:")
+                    ]
+                    if inputs["outside"]:
+                        warnings.append(f"danmaku_outside:{inputs['outside']}")
             if failure:
                 modules[MODULE[stage]] = "failed"
                 state = (
@@ -349,8 +455,14 @@ class MobileWorker:
                 }
             else:
                 c.execute(
-                    "INSERT INTO mobile_artifacts VALUES(?,?,1,0,?,?)",
-                    (jid, stage, encode(output), digest(output)),
+                    "INSERT INTO mobile_artifacts VALUES(?,?,?,0,?,?)",
+                    (
+                        jid,
+                        stage,
+                        current["run_no"] if current else 1,
+                        encode(output),
+                        digest(output),
+                    ),
                 )
                 modules[MODULE[stage]] = (
                     "running" if stage == "transcribing" else "completed"
@@ -379,7 +491,9 @@ class MobileWorker:
                     ),
                 )
             version = row["result_version"]
-            if modules["summary"] == "completed":
+            if modules["summary"] == "completed" and not (
+                failure and (rerun or failure.code == "result_too_large")
+            ):
                 silent = inputs.get("normalizing", {}).get("count") == 0
                 if silent:
                     modules["summary"] = "skipped"
@@ -391,6 +505,8 @@ class MobileWorker:
                 )
                 if stage == "highlighting" and not failure and not highlights:
                     warnings.append("no_candidates")
+                    if inputs.get("empty_reason"):
+                        warnings.append(inputs["empty_reason"])
                 snapshot = dict(
                     schema_version=1,
                     job_id=jid,
@@ -410,10 +526,20 @@ class MobileWorker:
                     },
                     warnings=warnings,
                 )
-                if len(encode(snapshot).encode()) > MAX_BODY:
-                    warnings.append("highlights_truncated")
-                    while highlights and len(encode(snapshot).encode()) > MAX_BODY:
-                        highlights.pop()
+                if current:
+                    previous = json.loads(
+                        c.execute(
+                            "SELECT payload_json FROM mobile_results WHERE job_id=? AND result_version=?",
+                            (jid, row["result_version"]),
+                        ).fetchone()[0]
+                    )
+                    snapshot["provenance"] = previous["provenance"]
+                    if not failure:
+                        c.execute(
+                            "UPDATE mobile_highlight_runs SET published_version=? WHERE job_id=? AND run_no=?",
+                            (version, jid, current["run_no"]),
+                        )
+                fit_snapshot(snapshot)
                 c.execute(
                     "INSERT INTO mobile_results VALUES(?,?,?,?)",
                     (jid, version, encode(snapshot), now),
@@ -493,7 +619,11 @@ class MobileWorker:
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-        await asyncio.to_thread(self.finish, claim, inputs, output, failure)
+        try:
+            await asyncio.to_thread(self.finish, claim, inputs, output, failure)
+        except StageFailure as exc:
+            # The publication transaction rolled back. Retain the previous snapshot.
+            await asyncio.to_thread(self.finish, claim, inputs, None, exc)
         return True
 
     def due(self):
@@ -535,8 +665,11 @@ class MobileWorker:
     def expire_data(self):
         with self.repo.transaction() as c:
             now = self.repo.clock()
+            c.execute(
+                "DELETE FROM mobile_highlight_actions WHERE expires_ms<=?", (now,)
+            )
             c.execute("DELETE FROM mobile_tokens WHERE expires_ms<=?", (now,))
-            c.execute("DELETE FROM mobile_limits WHERE at_ms<=?", (now - HOUR,))
+            c.execute("DELETE FROM mobile_limits WHERE at_ms<=?", (now - DAY,))
             # Never remove idempotency records while a live resource still exists.
             c.execute(
                 """DELETE FROM mobile_actions WHERE expires_ms<=?
@@ -547,7 +680,7 @@ class MobileWorker:
             old = c.execute(
                 """SELECT id,updated_ms FROM mobile_jobs j
                 WHERE state IN ('completed','cancelled','failed','partial_failed')
-                AND updated_ms<=? AND NOT EXISTS (SELECT 1 FROM mobile_stages s
+                AND coalesce((SELECT min(created_ms) FROM mobile_results WHERE job_id=j.id),updated_ms)<=? AND NOT EXISTS (SELECT 1 FROM mobile_stages s
                     WHERE s.job_id=j.id AND s.submit_state IN ('unknown','submitting','submitted'))
                 AND (updated_ms<=? OR EXISTS (SELECT 1 FROM mobile_artifacts WHERE job_id=j.id)
                     OR EXISTS (SELECT 1 FROM mobile_danmaku WHERE job_id=j.id))
@@ -566,6 +699,13 @@ class MobileWorker:
                     )
                     c.execute(
                         "DELETE FROM mobile_artifacts WHERE job_id=?", (row["id"],)
+                    )
+                    c.execute(
+                        "DELETE FROM mobile_highlight_blocks WHERE job_id=?",
+                        (row["id"],),
+                    )
+                    c.execute(
+                        "DELETE FROM mobile_highlight_runs WHERE job_id=?", (row["id"],)
                     )
                     c.execute("DELETE FROM mobile_danmaku WHERE job_id=?", (row["id"],))
             c.execute(

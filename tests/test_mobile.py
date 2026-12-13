@@ -697,3 +697,274 @@ async def test_real_mobile_analysis_with_mock_http(mobile, settings, mode):
         assert status["modules"]["summary"] == "skipped" and len(calls) == 3
     else:
         assert result["summary"]["chapters"][0]["start_ms"] == 1100
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "rank",
+        "empty",
+        "silent",
+        "bad",
+        "unknown",
+        "late",
+        "limited",
+        "repair",
+        "unavailable",
+        "deadline",
+    ],
+)
+async def test_highlight_pipeline(mobile, settings, scenario):
+    from pocket48_summarizer.mobile.analysis import MobileAnalysis
+
+    client, service = mobile
+    settings.mobile_highlights_enabled = True
+    if scenario == "deadline":
+        settings.mobile_highlight_timeout_seconds = 0.05
+    settings.mobile_highlight_reanalysis_enabled = True
+    service.store.sign_read = lambda _: "https://media.example.invalid/test"
+    adapter = MobileAnalysis(settings, service.store)
+    service.adapter = service.worker.adapter = adapter
+    calls = []
+
+    async def remote(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/transcription"):
+            return httpx.Response(
+                200, json={"output": {"task_id": "remote", "task_status": "PENDING"}}
+            )
+        if path.endswith("/remote"):
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_id": "remote",
+                        "task_status": "SUCCEEDED",
+                        "results": [
+                            {
+                                "subtask_status": "SUCCEEDED",
+                                "transcription_url": f"https://{settings.mobile_result_host}/result",
+                            }
+                        ],
+                    }
+                },
+            )
+        if path == "/result":
+            return httpx.Response(
+                200,
+                json={
+                    "transcripts": [
+                        {
+                            "channel_id": 0,
+                            "sentences": []
+                            if scenario == "silent"
+                            else [
+                                {
+                                    "begin_time": 1000,
+                                    "end_time": 14000,
+                                    "text": "我来回答一下大家的问题。",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        messages = json.loads(request.content)["messages"]
+        row = json.loads(messages[1]["content"])[0]
+        if "main" in row:
+            assert "nickname" not in messages[1]["content"]
+            assert row["id"] == 1
+            if len(calls) == 6:
+                if scenario == "repair":
+                    assert "上次字段不符合要求" in messages[0]["content"]
+                if scenario == "bad":
+                    assert "上次引用越界" in messages[0]["content"]
+                if scenario == "limited":
+                    assert "上次" not in messages[0]["content"]
+            if scenario == "limited" and len(calls) == 5:
+                return httpx.Response(429, json={})
+            if scenario == "unavailable":
+                return httpx.Response(503, json={})
+            if scenario == "repair" and len(calls) == 5:
+                return httpx.Response(
+                    200, json={"choices": [{"message": {"content": "{}"}}]}
+                )
+            if scenario == "deadline":
+                await asyncio.sleep(1)
+            if scenario == "unknown":
+                raise httpx.ReadTimeout("timeout")
+            event = {
+                "title": "问答",
+                "category": "interaction",
+                "reason": "回答问题",
+                "refs": [999 if scenario == "bad" else 1],
+                "has_setup": True,
+                "has_outcome": True,
+                "interest": 3,
+            }
+            answer = {"events": [] if scenario == "empty" else [event]}
+        else:
+            answer = {
+                "overview": "概述",
+                "chapters": [
+                    {"title": "问答", "description": "内容", "evidence": [row["id"]]}
+                ],
+            }
+        return httpx.Response(
+            200,
+            headers={"x-request-id": "provider_123"},
+            json={
+                "usage": {"total_tokens": 81},
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps(answer)},
+                    }
+                ],
+            },
+        )
+
+    adapter.transport = httpx.MockTransport(remote)
+    assert (
+        "highlight_reanalysis" in (await client.get("capabilities")).json()["features"]
+    )
+    data = await verified(client, service)
+    data["options"] = {"language": "zh", "highlights": scenario != "late"}
+    response = await client.post("analysis-jobs", json=data, headers=KEY)
+    path = "analysis-jobs/" + response.json()["job_id"]
+    for _ in range(3):
+        assert await service.worker.run_one()
+
+    async def result():
+        return (await client.get(path + "/result")).json()
+
+    req = {
+        "base_result_version": 1,
+        "preferences": {"prefer": ["interaction"]},
+        "danmaku": {"mode": "none"},
+    }
+
+    async def rerank(payload, key="run"):
+        return await client.post(
+            path + "/highlight-runs", json=payload, headers={"Idempotency-Key": key}
+        )
+
+    if scenario == "silent":
+        assert (await result())["modules"]["highlights"] == "skipped"
+        assert not await service.worker.run_one()
+        assert len(calls) == 3
+        return
+    if scenario == "late":
+        assert (await rerank(req)).status_code == 409
+        req["allow_paid_scan"] = True
+        assert (await rerank(req)).status_code == 202
+    assert await service.worker.run_one()
+    if scenario == "limited":
+        assert (await client.get(path)).json()["status"] == "queued"
+        now = service.repo.clock()
+        service.repo.clock = lambda: now + 10000
+        assert await service.worker.run_one()
+    status = (await client.get(path)).json()
+    snapshot = await result()
+    assert snapshot["summary"]["overview"] == "概述"
+    if scenario in ("bad", "unknown", "unavailable", "deadline"):
+        assert status["status"] == "partial_failed"
+        assert status["error"]["code"] == (
+            "highlight_invalid" if scenario == "bad" else "highlight_outcome_unknown"
+        )
+        assert len(calls) == (6 if scenario == "bad" else 5)
+        assert "no_candidates" not in snapshot["warnings"]
+        assert not status["error"]["retryable"]
+        assert (await client.post(path + "/retry", headers=KEY)).status_code == 409
+        with closing(service.repo.db.connect()) as db:
+            observed = [
+                tuple(row)
+                for row in db.execute(
+                    "SELECT http_status,provider_request_id,failure_code FROM mobile_highlight_diagnostics"
+                )
+            ]
+        if scenario == "bad":
+            assert observed == [(200, "provider_123", "reference_outside_block")] * 2
+        elif scenario == "unavailable":
+            assert observed == [(503, None, "http_error")]
+        else:
+            assert observed == [(None, None, "timeout")]
+        return
+    assert status["status"] == "completed", status
+    assert snapshot["result_version"] == 2
+    if scenario == "empty":
+        assert (
+            not snapshot["highlights"] and "no_semantic_events" in snapshot["warnings"]
+        )
+        return
+    pick = snapshot["highlights"][0]
+    assert pick["evidence_segment_ids"] == ["s0"]
+    assert (pick["start_ms"], pick["end_ms"]) == (2000, 15000)
+    if scenario == "late":
+        assert not pick["evidence_danmaku_ids"]
+        return
+    assert pick["evidence_danmaku_ids"] == ["d1"]
+    req["base_result_version"] = 2
+    assert (await rerank(req)).status_code == 202
+    assert (await rerank(req)).status_code == 200
+    assert (await rerank({**req, "preferences": {}})).status_code == 409
+    assert await result() == snapshot
+    assert await service.worker.run_one()
+    updated = await result()
+    assert updated["result_version"] == 3
+    assert updated["highlights"][0]["id"] == pick["id"]
+    assert updated["highlights"][0]["score"] > pick["score"]
+    assert not updated["highlights"][0]["evidence_danmaku_ids"]
+    assert (await rerank(req, "stale")).status_code == 409
+    expected = 6 if scenario in ("limited", "repair") else 5
+    assert len(calls) == expected
+    if scenario != "rank":
+        return
+    with closing(service.repo.db.connect()) as db:
+        assert (
+            json.loads(
+                db.execute("SELECT usage_json FROM mobile_highlight_calls").fetchone()[
+                    0
+                ]
+            )["total_tokens"]
+            == 81
+        )
+    req["base_result_version"] = 3
+    req["danmaku"] = {
+        "mode": "inline",
+        "offset_ms": -1000,
+        "items": [{"id": "new", "time_ms": 10000, "nickname": "a", "text": "好听"}],
+    }
+    assert (await rerank(req, "replace")).status_code == 202
+    assert await service.worker.run_one()
+    latest = await result()
+    assert latest["highlights"][0]["evidence_danmaku_ids"] == ["new"]
+    assert len(calls) == expected
+    req["base_result_version"] = 4
+    req["danmaku"] = {"mode": "reuse"}
+    assert (await rerank(req, "same_rank")).status_code == 200
+    assert not await service.worker.run_one()
+    assert (
+        "highlight_review_budget"
+        in (await client.get("capabilities")).json()["features"]
+    )
+    req["preferences"]["review_budget"] = "compact"
+    assert (await rerank(req, "same_rank")).status_code == 409
+    assert (await rerank(req, "compact")).status_code == 202
+    assert await service.worker.run_one()
+    latest = await result()
+    assert latest["result_version"] == 5 and len(calls) == expected
+    req["base_result_version"] = 5
+    assert (await rerank(req, "compact-again")).status_code == 200
+    assert not await service.worker.run_one()
+    await login(client, "bob")
+    assert (await rerank(req, "other")).status_code == 404
+    await login(client)
+    req["preferences"] = {}
+    assert (await rerank(req, "cancel_me")).status_code == 202
+    await client.post(path + "/cancel", headers=KEY)
+    assert (await client.get(path)).json()["status"] == "cancelled"
+    assert await result() == latest
+    assert not await service.worker.run_one()
+    assert len(calls) == expected

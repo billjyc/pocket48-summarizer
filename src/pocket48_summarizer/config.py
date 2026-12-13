@@ -93,6 +93,11 @@ class Settings(BaseSettings):
     auth_required: bool = False
     mobile_api_enabled: bool = False
     mobile_analysis_enabled: bool = False
+    mobile_highlights_enabled: bool = False
+    mobile_highlight_reanalysis_enabled: bool = False
+    mobile_highlight_timeout_seconds: float = Field(default=180, gt=0, le=600)
+    mobile_highlight_window_ms: int = Field(default=10000, ge=1000, le=60000)
+    mobile_highlight_lag_ms: int = Field(default=3000, ge=0, le=30000)
     mobile_summary_concurrency: int = Field(default=3, ge=1, le=6)
     mobile_result_host: str = "dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
     mobile_upload_only_enabled: bool = False
