@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 from ..config import Settings
 from ..errors import AppError
 from ..runtime_lock import shared_runtime_lock
+from . import budget
 from .highlights.storage import latest
 from .repository import DAY, HOUR, MobileRepository, cancel_job, digest, encode
 from .schemas import MAX_BODY, Highlight, Provenance, Summary
@@ -171,9 +172,13 @@ class MobileWorker:
         self.adapter = adapter
         self.owner = secrets.token_hex(16)
         self.tasks = []
+        budget.ensure(self.repo.db, settings, self.repo.clock())
 
     async def start(self):
         if not self.tasks:
+            await asyncio.to_thread(
+                budget.recover_after_restart, self.repo.db, self.repo.clock()
+            )
             self.tasks = [asyncio.create_task(self._loop(self.cleanup, 600))]
             if self.adapter:
                 self.tasks.append(asyncio.create_task(self._loop(self.run_one, 2)))
@@ -560,6 +565,13 @@ class MobileWorker:
                     jid,
                 ),
             )
+            ledger_stage = {
+                "transcribing": "asr",
+                "summarizing": "summary",
+                "highlighting": "highlight",
+            }.get(stage)
+            if ledger_stage:
+                budget.freeze_stage(c, jid, ledger_stage, now)
 
     async def run_one(self):
         if not self.adapter:

@@ -645,7 +645,12 @@ async def test_real_mobile_analysis_with_mock_http(mobile, settings, mode):
             json={
                 "choices": [
                     {"finish_reason": "stop", "message": {"content": json.dumps(data)}}
-                ]
+                ],
+                "usage": {
+                    "prompt_tokens": 300,
+                    "completion_tokens": 50,
+                    "total_tokens": 350,
+                },
             },
         )
 
@@ -816,7 +821,11 @@ async def test_highlight_pipeline(mobile, settings, scenario):
             200,
             headers={"x-request-id": "provider_123"},
             json={
-                "usage": {"total_tokens": 81},
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 21,
+                    "total_tokens": 81,
+                },
                 "choices": [
                     {
                         "finish_reason": "stop",

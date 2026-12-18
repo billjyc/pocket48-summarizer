@@ -1,0 +1,391 @@
+"""Global, persistent, fail-closed CNY budget ledger for mobile ASR and LLM calls.
+
+Amounts are integer micro-CNY (1 CNY = 1,000,000 micros).
+Every real paid call must reserve its conservative single-call maximum in the same
+database transaction that marks the intent to send. Unknown outcomes keep the
+reserved amount frozen; they are never released automatically.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from decimal import ROUND_CEILING, Decimal
+
+from .schemas import MAX_MS
+
+MICROS_PER_CNY = Decimal(1_000_000)
+# Role markers, JSON request envelope and response schema overhead are not in the
+# prompt strings passed in, so add a fixed byte allowance. Tokens never exceed UTF-8
+# bytes for the prompt text, so byte length is a conservative prompt-token bound.
+LLM_INPUT_OVERHEAD_BYTES = 8192
+# Upload/Create schemas cap declared durations at MAX_MS; reserve the protocol maximum.
+MAX_ASR_BILLABLE_MS = MAX_MS
+
+
+def _fail(code: str):
+    # Lazy import avoids a module cycle with worker.StageFailure.
+    from .worker import StageFailure
+
+    raise StageFailure(False, code=code)
+
+
+def _ceil_micros(value: Decimal) -> int:
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
+
+
+def budget_limit_micros(settings) -> int:
+    return _ceil_micros(Decimal(str(settings.mobile_budget_cny)) * MICROS_PER_CNY)
+
+
+def _asr_micros_per_second(settings) -> Decimal:
+    # CNY per second * 1,000,000 micros per CNY
+    return Decimal(str(settings.mobile_asr_price_cny_per_second)) * MICROS_PER_CNY
+
+
+def asr_quote_micros(settings) -> int:
+    price = _asr_micros_per_second(settings)
+    cost = Decimal(MAX_ASR_BILLABLE_MS) * price / Decimal(1000)
+    if cost <= 0:
+        _fail("budget_call_unbounded")
+    return _ceil_micros(cost)
+
+
+def asr_actual_micros(settings, duration_ms: int) -> int:
+    duration = max(0, int(duration_ms))
+    price = _asr_micros_per_second(settings)
+    return _ceil_micros(Decimal(duration) * price / Decimal(1000))
+
+
+def _llm_input_price_per_token(settings) -> Decimal:
+    # CNY per 1,000,000 tokens == micro-CNY per token
+    return Decimal(str(settings.mobile_llm_input_price_cny_per_million_tokens))
+
+
+def _llm_output_price_per_token(settings) -> Decimal:
+    return Decimal(str(settings.mobile_llm_output_price_cny_per_million_tokens))
+
+
+def llm_quote_micros(settings, system_prompt: str, user_prompt: str) -> int:
+    billable_output = settings.mobile_llm_max_billable_output_tokens
+    if (
+        type(billable_output) is not int
+        or billable_output <= 0
+        or settings.llm_max_output_tokens > billable_output
+        or settings.llm_truncation_retry_max_tokens > billable_output
+    ):
+        # Without a conservative provider output cap the single-call maximum is unknown.
+        _fail("budget_call_unbounded")
+    input_bytes = (
+        len(system_prompt.encode("utf-8"))
+        + len(user_prompt.encode("utf-8"))
+        + LLM_INPUT_OVERHEAD_BYTES
+    )
+    input_cost = Decimal(input_bytes) * _llm_input_price_per_token(settings)
+    output_cost = Decimal(billable_output) * _llm_output_price_per_token(settings)
+    cost = _ceil_micros(input_cost + output_cost)
+    if cost <= 0:
+        _fail("budget_call_unbounded")
+    return cost
+
+
+def usage_actual_micros(settings, usage: dict | None) -> int | None:
+    """Actual cost from provider usage, or None when the provider did not report both fields."""
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    if (
+        type(prompt) is not int
+        or type(completion) is not int
+        or prompt < 0
+        or completion < 0
+    ):
+        return None
+    cost = (
+        Decimal(prompt) * _llm_input_price_per_token(settings)
+        + Decimal(completion) * _llm_output_price_per_token(settings)
+    )
+    return _ceil_micros(cost)
+
+
+def _budget_row(c):
+    return c.execute("SELECT * FROM mobile_budget WHERE id = 1").fetchone()
+
+
+def _check_integrity(c, row, settings=None, require_ok: bool = True):
+    if row is None:
+        _fail("budget_guard_unavailable")
+    if row["currency"] != "CNY":
+        _fail("budget_guard_unavailable")
+    if settings is not None:
+        if row["pricing_version"] != settings.mobile_budget_pricing_version:
+            _fail("budget_guard_unavailable")
+        if row["limit_micros"] != budget_limit_micros(settings):
+            _fail("budget_guard_unavailable")
+    if require_ok and row["guard_state"] != "ok":
+        _fail("budget_guard_unavailable")
+    sums = c.execute(
+        """SELECT
+            coalesce(sum(CASE WHEN state='calling' THEN reserved_micros ELSE 0 END),0),
+            coalesce(sum(CASE WHEN state='unknown' THEN reserved_micros ELSE 0 END),0),
+            coalesce(sum(CASE WHEN state='settled' THEN actual_micros ELSE 0 END),0)
+        FROM mobile_budget_calls"""
+    ).fetchone()
+    if (
+        sums[0] != row["reserved_micros"]
+        or sums[1] != row["unknown_micros"]
+        or sums[2] != row["spent_micros"]
+    ):
+        _fail("budget_guard_unavailable")
+    return row
+
+
+def ensure(database, settings, now: int) -> None:
+    """Create or verify the singleton ledger row. Any mismatch fails closed."""
+    try:
+        with closing(database.connect()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            row = _budget_row(c)
+            if row is None:
+                limit = budget_limit_micros(settings)
+                if limit <= 0:
+                    _fail("budget_call_unbounded")
+                c.execute(
+                    """INSERT INTO mobile_budget
+                    (id,currency,limit_micros,spent_micros,reserved_micros,unknown_micros,
+                     guard_state,pricing_version,updated_ms)
+                    VALUES(1,'CNY',?,0,0,0,'ok',?,?)""",
+                    (limit, settings.mobile_budget_pricing_version, now),
+                )
+                _check_integrity(c, _budget_row(c), settings)
+            else:
+                _check_integrity(c, row, settings)
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+
+
+def reserve(
+    c,
+    settings,
+    *,
+    job_id: str,
+    stage: str,
+    call_key: str,
+    cost_micros: int,
+    now: int,
+) -> None:
+    """Atomically reserve a conservative single-call maximum in the caller's transaction."""
+    if type(cost_micros) is not int or cost_micros <= 0:
+        _fail("budget_call_unbounded")
+    try:
+        row = _check_integrity(c, _budget_row(c), settings)
+        if c.execute(
+            "SELECT 1 FROM mobile_budget_calls WHERE call_key = ?", (call_key,)
+        ).fetchone():
+            _fail("budget_duplicate_call")
+        if (
+            row["spent_micros"] + row["reserved_micros"] + row["unknown_micros"]
+            + cost_micros
+            > row["limit_micros"]
+        ):
+            _fail("budget_exceeded")
+        c.execute(
+            """INSERT INTO mobile_budget_calls
+            (job_id,stage,call_key,state,reserved_micros,actual_micros,currency,
+             pricing_version,created_ms,updated_ms)
+            VALUES(?,?,?,'calling',?,NULL,'CNY',?,?,?)""",
+            (
+                job_id,
+                stage,
+                call_key,
+                cost_micros,
+                settings.mobile_budget_pricing_version,
+                now,
+                now,
+            ),
+        )
+        updated = c.execute(
+            """UPDATE mobile_budget SET reserved_micros = reserved_micros + ?,
+            updated_ms = ? WHERE id = 1 AND guard_state = 'ok'""",
+            (cost_micros, now),
+        )
+        if updated.rowcount != 1:
+            _fail("budget_guard_unavailable")
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+
+
+def settle_key(c, call_key: str, actual_micros: int, now: int) -> None:
+    """Charge the provider's actual/known cost and release unused reservation."""
+    if type(actual_micros) is not int or actual_micros < 0:
+        _fail("budget_guard_unavailable")
+    try:
+        call = c.execute(
+            "SELECT * FROM mobile_budget_calls WHERE call_key = ?", (call_key,)
+        ).fetchone()
+        if call is None:
+            _fail("budget_guard_unavailable")
+        if call["state"] != "calling":
+            # Idempotent for replay; an already frozen unknown stays frozen.
+            _check_integrity(c, _budget_row(c), require_ok=False)
+            return
+        row = _check_integrity(c, _budget_row(c), require_ok=False)
+        reserved = call["reserved_micros"]
+        new_spent = row["spent_micros"] + actual_micros
+        new_reserved = row["reserved_micros"] - reserved
+        if new_reserved < 0:
+            _fail("budget_guard_unavailable")
+        overrun = (
+            actual_micros > reserved
+            or new_spent + new_reserved + row["unknown_micros"] > row["limit_micros"]
+        )
+        guard_state = "fail_closed" if overrun or row["guard_state"] != "ok" else "ok"
+        c.execute(
+            """UPDATE mobile_budget_calls SET state='settled', actual_micros=?,
+            updated_ms=? WHERE id=? AND state='calling'""",
+            (actual_micros, now, call["id"]),
+        )
+        c.execute(
+            """UPDATE mobile_budget SET spent_micros=?, reserved_micros=?,
+            guard_state=?, updated_ms=? WHERE id=1""",
+            (new_spent, new_reserved, guard_state, now),
+        )
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+
+
+def freeze_key(c, call_key: str, now: int) -> None:
+    """Keep the full reservation frozen when the outcome or usage is unknown."""
+    try:
+        call = c.execute(
+            "SELECT * FROM mobile_budget_calls WHERE call_key = ?", (call_key,)
+        ).fetchone()
+        if call is None or call["state"] != "calling":
+            return
+        row = _check_integrity(c, _budget_row(c), require_ok=False)
+        reserved = call["reserved_micros"]
+        new_reserved = row["reserved_micros"] - reserved
+        if new_reserved < 0:
+            _fail("budget_guard_unavailable")
+        c.execute(
+            "UPDATE mobile_budget_calls SET state='unknown', updated_ms=? WHERE id=? AND state='calling'",
+            (now, call["id"]),
+        )
+        c.execute(
+            """UPDATE mobile_budget SET reserved_micros=?, unknown_micros=unknown_micros+?,
+            updated_ms=? WHERE id=1""",
+            (new_reserved, reserved, now),
+        )
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+
+
+def freeze_stage(c, job_id: str, stage: str, now: int) -> None:
+    """Freeze any calls of this job/stage still marked calling when the stage ends."""
+    try:
+        rows = c.execute(
+            """SELECT id, reserved_micros FROM mobile_budget_calls
+            WHERE job_id=? AND stage=? AND state='calling'""",
+            (job_id, stage),
+        ).fetchall()
+        if not rows:
+            return
+        row = _check_integrity(c, _budget_row(c), require_ok=False)
+        total = sum(r["reserved_micros"] for r in rows)
+        new_reserved = row["reserved_micros"] - total
+        if new_reserved < 0:
+            _fail("budget_guard_unavailable")
+        c.executemany(
+            "UPDATE mobile_budget_calls SET state='unknown', updated_ms=? WHERE id=? AND state='calling'",
+            [(now, r["id"]) for r in rows],
+        )
+        c.execute(
+            """UPDATE mobile_budget SET reserved_micros=?, unknown_micros=unknown_micros+?,
+            updated_ms=? WHERE id=1""",
+            (new_reserved, total, now),
+        )
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+
+
+def recover_after_restart(database, now: int) -> None:
+    """Freeze orphaned in-flight calls after a worker interruption.
+
+    A submitted ASR call with a remote id may still be resumed and settled by the
+    next worker, so its reservation remains in reserved. Everything else is frozen.
+    """
+    try:
+        with closing(database.connect()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            row = _check_integrity(c, _budget_row(c), require_ok=False)
+            calls = c.execute(
+                "SELECT * FROM mobile_budget_calls WHERE state='calling'"
+            ).fetchall()
+            frozen = []
+            for call in calls:
+                keep = False
+                if call["stage"] == "asr":
+                    parts = call["call_key"].split(":")
+                    if len(parts) == 4 and parts[0] == "asr" and parts[2] == "transcribing":
+                        try:
+                            attempt = int(parts[3])
+                        except ValueError:
+                            attempt = -1
+                        stage = None
+                        if attempt > 0:
+                            stage = c.execute(
+                                """SELECT submit_state, remote_id FROM mobile_stages
+                                WHERE job_id=? AND stage='transcribing' AND attempt=?""",
+                                (parts[1], attempt),
+                            ).fetchone()
+                        if (
+                            stage is not None
+                            and stage["submit_state"] == "submitted"
+                            and stage["remote_id"]
+                        ):
+                            keep = True
+                if not keep:
+                    frozen.append(call)
+            if frozen:
+                total = sum(x["reserved_micros"] for x in frozen)
+                new_reserved = row["reserved_micros"] - total
+                if new_reserved < 0:
+                    _fail("budget_guard_unavailable")
+                c.executemany(
+                    """UPDATE mobile_budget_calls SET state='unknown', updated_ms=?
+                    WHERE id=? AND state='calling'""",
+                    [(now, x["id"]) for x in frozen],
+                )
+                c.execute(
+                    """UPDATE mobile_budget SET reserved_micros=?,
+                    unknown_micros=unknown_micros+?, updated_ms=? WHERE id=1""",
+                    (new_reserved, total, now),
+                )
+            _check_integrity(c, _budget_row(c), require_ok=False)
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+
+
+def snapshot(database) -> dict:
+    """Read-only view for tests and operational evidence."""
+    with closing(database.connect()) as c:
+        row = _budget_row(c)
+        calls = [
+            dict(r)
+            for r in c.execute(
+                "SELECT stage,call_key,state,reserved_micros,actual_micros FROM mobile_budget_calls ORDER BY id"
+            )
+        ]
+    return {
+        "ledger": dict(row) if row else None,
+        "calls": calls,
+        "available_micros": (
+            row["limit_micros"]
+            - row["spent_micros"]
+            - row["reserved_micros"]
+            - row["unknown_micros"]
+            if row
+            else 0
+        ),
+    }

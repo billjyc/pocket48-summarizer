@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from ...clients.llm import OpenAICompatibleClient
 from ...errors import AppError
+from .. import budget
 from ..repository import Problem, digest, encode
 from ..worker import StageFailure
 from .evidence import EvidenceError, request_for
@@ -191,7 +192,7 @@ async def scan(adapter, run, record, blocks):
             )
         )
 
-    def reserve(c, i):
+    def reserve(c, i, cost_micros):
         args = (*key, i)
         states = [
             r[0]
@@ -205,13 +206,36 @@ async def scan(adapter, run, record, blocks):
         attempt = len(states) + 1
         if attempt > 2:
             raise StageFailure(False, code="highlight_budget_exceeded")
+        call_key = (
+            f"highlight:{run.jid}:{key[1]}:b{i}:a{attempt}:r{record['run_no']}"
+        )
+        budget.reserve(
+            c,
+            settings,
+            job_id=run.jid,
+            stage="highlight",
+            call_key=call_key,
+            cost_micros=cost_micros,
+            now=run.repo.clock(),
+        )
         c.execute(
             "INSERT INTO mobile_highlight_calls VALUES(?,?,?,?,?,?,'calling',?,?,NULL,NULL)",
             (*args, attempt, record["run_no"], run.epoch, costs[i], run.repo.clock()),
         )
-        return attempt
+        return attempt, call_key
 
-    def finish(c, i, attempt, state, result, metadata, status, request_id, reason):
+    def finish(
+        c,
+        i,
+        attempt,
+        call_key,
+        state,
+        result,
+        metadata,
+        status,
+        request_id,
+        reason,
+    ):
         args = (*key, i)
         c.execute(
             """UPDATE mobile_highlight_calls SET state=?,ended_ms=?,usage_json=?
@@ -233,6 +257,11 @@ async def scan(adapter, run, record, blocks):
                 "UPDATE mobile_highlight_blocks SET payload_json=? WHERE job_id=? AND scan_digest=? AND block_no=?",
                 (encode(result), *args),
             )
+        actual = budget.usage_actual_micros(settings, metadata)
+        if actual is None:
+            budget.freeze_key(c, call_key, run.repo.clock())
+        else:
+            budget.settle_key(c, call_key, actual, run.repo.clock())
 
     async with httpx.AsyncClient(
         transport=adapter.transport, trust_env=False, event_hooks={"response": [usage]}
@@ -242,16 +271,18 @@ async def scan(adapter, run, record, blocks):
         async def one(i):
             payload, aliases, main = blocks[i]
             request = requests[i]
+            system_prompt = request.system if request else SYSTEM
             if request:
                 payload = request.payload
-            attempt = await run.db(reserve, i)
+            cost_micros = budget.llm_quote_micros(settings, system_prompt, payload)
+            attempt, call_key = await run.db(reserve, i, cost_micros)
             _usage.set(None)
             _http_status.set(None)
             _request_id.set(None)
             try:
                 async with asyncio.timeout(timeout):
                     answer = await client.chat_json(
-                        system_prompt=request.system if request else SYSTEM,
+                        system_prompt=system_prompt,
                         user_prompt=payload,
                         response_model=model,
                     )
@@ -275,6 +306,7 @@ async def scan(adapter, run, record, blocks):
                     finish,
                     i,
                     attempt,
+                    call_key,
                     "unknown" if unknown else "failed",
                     None,
                     _usage.get(),
@@ -297,6 +329,7 @@ async def scan(adapter, run, record, blocks):
                 finish,
                 i,
                 attempt,
+                call_key,
                 "done",
                 result,
                 _usage.get(),

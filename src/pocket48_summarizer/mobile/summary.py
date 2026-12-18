@@ -9,6 +9,7 @@ from pydantic import Field, ValidationError
 
 from ..clients.llm import OpenAICompatibleClient
 from ..errors import AppError
+from . import budget
 from .repository import digest, encode
 from .schemas import Id, Model
 from .worker import StageFailure
@@ -55,6 +56,7 @@ async def node(run, client, version, level, index, items):
     key = digest([SYSTEM, payload])
     cost = len((SYSTEM + payload).encode()) + 4096
     args = (run.jid, version, level, index)
+    settings = client.settings
 
     def reserve(c):
         row = c.execute(
@@ -66,7 +68,7 @@ async def node(run, client, version, level, index, items):
             if row["input_digest"] != key:
                 raise StageFailure(False, code="plan_unavailable")
             if row["state"] == "done":
-                return json.loads(row["payload_json"])
+                return json.loads(row["payload_json"]), None
             if row["calls"] >= 3:
                 raise StageFailure(False, code="summary_budget_exceeded")
             if row["state"] != "failed":
@@ -78,6 +80,19 @@ async def node(run, client, version, level, index, items):
             (cost, run.jid, cost),
         ).rowcount:
             raise StageFailure(False, code="summary_budget_exceeded")
+        call_number = (row["calls"] if row else 0) + 1
+        call_key = (
+            f"summary:{run.jid}:v{version}:l{level}:n{index}:c{call_number}"
+        )
+        budget.reserve(
+            c,
+            settings,
+            job_id=run.jid,
+            stage="summary",
+            call_key=call_key,
+            cost_micros=budget.llm_quote_micros(settings, SYSTEM, payload),
+            now=run.repo.clock(),
+        )
         c.execute(
             """INSERT INTO mobile_summary_nodes(job_id,version,level,node_index,input_digest,
             start_ms,end_ms,state,calls) VALUES(?,?,?,?,?,?,?,'calling',1)
@@ -89,10 +104,10 @@ async def node(run, client, version, level, index, items):
                 max(x["end_ms"] for x in items),
             ),
         )
-        return None
+        return None, call_key
 
-    cached = await run.db(reserve)
-    if cached:
+    cached, call_key = await run.db(reserve)
+    if call_key is None:
         return cached
 
     def save(c, state, value):
@@ -102,6 +117,11 @@ async def node(run, client, version, level, index, items):
             WHERE job_id=? AND version=? AND level=? AND node_index=?""",
             (state, encode(value) if value else None, encode(spent) if spent else None, *args),
         )
+        actual = budget.usage_actual_micros(settings, spent)
+        if actual is None:
+            budget.freeze_key(c, call_key, run.repo.clock())
+        else:
+            budget.settle_key(c, call_key, actual, run.repo.clock())
 
     _usage.set({})
     try:
