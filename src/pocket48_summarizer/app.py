@@ -4,25 +4,26 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from .annual_report import AnnualReportRepository
+from .auth import AuthRepository, AuthService
 from .clients.member_catalog import MemberCatalogClient
 from .clients.oss_store import OSSStore
 from .clients.seedream import SeedreamClient
 from .config import Settings
-from .annual_report import AnnualReportRepository
-from .flip_report import FlipLoginService, FlipReportRepository
-from .auth import AuthRepository, AuthService
 from .db import Database
 from .errors import AppError
+from .flip_report import FlipLoginService, FlipReportRepository
 from .glossary import MemberCatalogService
-from .media.clips import VideoClipService
 from .media.ai_covers import AICoverService
+from .media.clips import VideoClipService
 from .media.hls import HLSInspector
 from .mobile.api import mobile_app
+from .proxy import TrustedProxyMiddleware
 from .repository import JobRepository
 from .room_voice_admin import RoomVoiceAdminService
 from .routes import router
@@ -94,8 +95,9 @@ def create_app(
         if services.flip_report_worker:
             await services.flip_report_worker.start()
         try:
-            if settings.mobile_api_enabled and settings.enable_worker:
-                await services.start_mobile()
+            # MobileWorker is never started in the API process; it runs only in
+            # the dedicated worker entry so an API process cannot create a
+            # second processing instance.
             yield
         finally:
             await services.close()
@@ -104,6 +106,10 @@ def create_app(
         title="Pocket48 Replay Summarizer",
         version="0.1.0",
         lifespan=lifespan,
+    )
+    app.add_middleware(
+        TrustedProxyMiddleware,
+        trusted_proxies=settings.trusted_proxy_networks,
     )
     app.add_middleware(
         TrustedHostMiddleware,

@@ -12,7 +12,7 @@
 | 已接入存储，无适配器，显式开放独立上传 | true | false | false |
 | 已接入存储和有效分析适配器 | true | true | 跟随适配器 |
 
-默认不开启独立上传。实桶验证与部署分别获得许可后，设置 AUTH_REQUIRED、MOBILE_API_ENABLED、MOBILE_OSS_VERIFIED 为 true，配置 MOBILE_OSS_REGION、私有 OSS 及 HTTPS，在联调环境额外开启 MOBILE_UPLOAD_ONLY_ENABLED。保持同库清理 Worker 运行。Web 内嵌模式需 ENABLE_WORKER=true。关闭独立上传开关只停止无分析适配器时的新授权，已有登记仍可核验或撤销。没有新增迁移。真实云端能力仍需通过 [OSS 门禁](../phase-11.1/README.md)。
+默认不开启独立上传。实桶验证与部署分别获得许可后，设置 AUTH_REQUIRED、MOBILE_API_ENABLED、MOBILE_OSS_VERIFIED 为 true，配置 MOBILE_OSS_REGION、私有 OSS 及 HTTPS，在联调环境额外开启 MOBILE_UPLOAD_ONLY_ENABLED。保持同库清理 Worker 运行（独立 `pocket48-worker` 设置 `WORKER_MODE=mobile`/`all`，或专用 `pocket48-mobile-worker`；API 进程不会启动 MobileWorker）。关闭独立上传开关只停止无分析适配器时的新授权，已有登记仍可核验或撤销。没有新增迁移。真实云端能力仍需通过 [OSS 门禁](../phase-11.1/README.md)。
 
 独立上传时 profiles 只代表传输接收范围。M4A、audio/mp4、AAC、44100 或 48000 Hz、单或双声道，单件上限 268435456 字节、18000000 毫秒。分析适配器上线后以新 profiles 为准，绑定前再次检查库中原声明。仅开放上传时，界面应明确告知用户本次不会分析。
 

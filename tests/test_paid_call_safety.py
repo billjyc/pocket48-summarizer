@@ -303,6 +303,7 @@ async def _run(service, count=4):
         ("429", "highlight_rate_limited", 429, "failed", "highlight_rate_limited"),
         ("json", "highlight_invalid", 200, "failed", "highlight_invalid"),
         ("schema", "highlight_invalid", 200, "failed", "highlight_invalid"),
+        ("semantic", "highlight_invalid", 200, "failed", "highlight_invalid"),
         ("truncated", "highlight_invalid", 200, "failed", "highlight_invalid"),
         ("timeout", "highlight_outcome_unknown", None, "unknown", "highlight_outcome_unknown"),
         ("5xx", "highlight_outcome_unknown", 503, "unknown", "highlight_outcome_unknown"),
@@ -311,7 +312,7 @@ async def _run(service, count=4):
 async def test_highlight_failures_make_exactly_one_provider_request(
     paid, mode, expected_code, expected_http, expected_state, expected_error
 ):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
 
     async def responder(request, rows):
         if mode == "429":
@@ -320,6 +321,25 @@ async def test_highlight_failures_make_exactly_one_provider_request(
             return _llm(request, "not-json")
         if mode == "schema":
             return _llm(request, {"events": [{"bad": 1}]})
+        if mode == "semantic":
+            main = next(r["id"] for r in rows if r.get("main"))
+            return _llm(
+                request,
+                {
+                    "events": [
+                        {
+                            "title": "问答",
+                            "category": "interaction",
+                            "reason": "回答",
+                            "refs": [main],
+                            "anchor": "missing-anchor",
+                            "has_setup": True,
+                            "has_outcome": True,
+                            "interest": 3,
+                        }
+                    ]
+                },
+            )
         if mode == "truncated":
             return _llm(request, "{}", finish_reason="length")
         if mode == "timeout":
@@ -355,7 +375,7 @@ async def test_highlight_failures_make_exactly_one_provider_request(
     snap = _assert_budget_consistent(service.repo.db)
     highlight_budget = [c for c in snap["calls"] if c["stage"] == "highlight"]
     assert len(highlight_budget) == 1
-    if mode in ("json", "schema", "truncated"):
+    if mode in ("json", "schema", "semantic", "truncated"):
         # HTTP 200 with provider usage is a known failure whose actual cost is settled.
         assert highlight_budget[0]["state"] == "settled"
         assert snap["ledger"]["unknown_micros"] == 0
@@ -372,6 +392,7 @@ async def test_highlight_failures_make_exactly_one_provider_request(
         ("429", "summary_invalid", "failed", "summary_invalid"),
         ("json", "summary_invalid", "failed", "summary_invalid"),
         ("schema", "summary_invalid", "failed", "summary_invalid"),
+        ("semantic", "summary_invalid", "failed", "summary_invalid"),
         ("truncated", "summary_invalid", "failed", "summary_invalid"),
         ("timeout", "summary_outcome_unknown", "unknown", "summary_outcome_unknown"),
         ("5xx", "summary_outcome_unknown", "unknown", "summary_outcome_unknown"),
@@ -380,7 +401,7 @@ async def test_highlight_failures_make_exactly_one_provider_request(
 async def test_summary_failures_make_exactly_one_provider_request(
     paid, mode, expected_code, expected_state, expected_error
 ):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
 
     async def responder(request, rows):
         if mode == "429":
@@ -389,6 +410,20 @@ async def test_summary_failures_make_exactly_one_provider_request(
             return _llm(request, "not-json")
         if mode == "schema":
             return _llm(request, {"overview": "x"})
+        if mode == "semantic":
+            return _llm(
+                request,
+                {
+                    "overview": "概述",
+                    "chapters": [
+                        {
+                            "title": "介绍",
+                            "description": "示例",
+                            "evidence": ["missing-segment"],
+                        }
+                    ],
+                },
+            )
         if mode == "truncated":
             return _llm(request, "{}", finish_reason="length")
         if mode == "timeout":
@@ -413,7 +448,7 @@ async def test_summary_failures_make_exactly_one_provider_request(
     snap = _assert_budget_consistent(service.repo.db)
     summary_budget = [c for c in snap["calls"] if c["stage"] == "summary"]
     assert len(summary_budget) == 1
-    if mode in ("json", "schema", "truncated"):
+    if mode in ("json", "schema", "semantic", "truncated"):
         assert summary_budget[0]["state"] == "settled"
         assert snap["ledger"]["unknown_micros"] == 0
         assert snap["ledger"]["spent_micros"] > 0
@@ -424,7 +459,7 @@ async def test_summary_failures_make_exactly_one_provider_request(
 
 
 async def test_parallel_partial_failure_drains_peers_caches_success_and_never_retries(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
     provider.sentences = [
         {"begin_time": 1000, "end_time": 1500, "text": "块0"},
         {"begin_time": 370000, "end_time": 371000, "text": "块1"},
@@ -495,7 +530,7 @@ async def test_parallel_partial_failure_drains_peers_caches_success_and_never_re
 
 
 async def test_worker_restart_during_highlight_call_never_resends(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, settings, provider, _store, _repository = paid
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -539,7 +574,7 @@ async def test_worker_restart_during_highlight_call_never_resends(paid):
 
 
 async def test_lease_expiry_during_summary_call_never_resends(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, settings, provider, _store, _repository = paid
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -584,7 +619,7 @@ async def test_lease_expiry_during_summary_call_never_resends(paid):
 
 
 async def test_asr_poll_resume_and_duplicate_retry_never_resubmit(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
     provider.remote_first_503 = True
     path = await _create(client, service, highlights=False)
     assert await service.worker.run_one()  # transcribing poll gets 503
@@ -609,7 +644,7 @@ async def test_asr_poll_resume_and_duplicate_retry_never_resubmit(paid):
 
 
 async def test_mobile_llm_requests_use_provider_enforced_max_completion_tokens(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
     path = await _create(client, service, highlights=True)
     await _run(service, 5)
     assert (await client.get(path)).json()["status"] == "completed"
@@ -657,7 +692,7 @@ def _highlight_answer(rows):
 async def test_missing_or_invalid_usage_freezes_budget_and_never_resends(
     paid, target, usage_mode
 ):
-    client, service, settings, provider, store, repository = paid
+    client, service, settings, provider, _store, _repository = paid
 
     def usage_kwargs():
         if usage_mode == "missing_usage":
@@ -755,7 +790,7 @@ async def test_missing_or_invalid_usage_freezes_budget_and_never_resends(
 
 @pytest.mark.parametrize("target", ["summary", "highlight"])
 async def test_generic_transport_error_is_unknown_and_never_resends(paid, target):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
 
     async def failing(request, rows):
         raise httpx.ConnectError("connection refused")
@@ -800,7 +835,7 @@ async def test_generic_transport_error_is_unknown_and_never_resends(paid, target
 
 
 async def test_asr_unknown_submit_without_remote_id_survives_restart_without_resubmit(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, settings, provider, _store, _repository = paid
     provider.transcription_error = httpx.ConnectError("connection refused")
     clock = [service.repo.clock()]
     service.repo.clock = lambda: clock[0]
@@ -836,7 +871,7 @@ async def test_asr_unknown_submit_without_remote_id_survives_restart_without_res
 
 
 async def test_asr_worker_restart_resumes_same_remote_task_without_new_submission(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, settings, provider, _store, _repository = paid
     original_handle = provider.handle
     remote_entered = asyncio.Event()
     remote_gets = 0
@@ -889,7 +924,7 @@ async def test_asr_worker_restart_resumes_same_remote_task_without_new_submissio
 
 
 async def test_app_recovery_and_duplicate_actions_do_not_issue_new_requests(paid):
-    client, service, settings, provider, store, repository = paid
+    client, service, _settings, provider, _store, _repository = paid
     path = await _create(client, service, highlights=True)
     await _run(service, 5)
     assert (await client.get(path)).json()["status"] == "completed"
@@ -905,3 +940,59 @@ async def test_app_recovery_and_duplicate_actions_do_not_issue_new_requests(paid
     assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
     assert provider.calls == before
     _assert_budget_consistent(service.repo.db)
+
+
+async def test_manual_retry_and_worker_recovery_reuse_original_call_keys(paid):
+    client, service, settings, provider, _store, _repository = paid
+
+    async def responder(request, rows):
+        return _llm(
+            request,
+            {
+                "overview": "概述",
+                "chapters": [
+                    {
+                        "title": "介绍",
+                        "description": "示例",
+                        "evidence": ["missing-segment"],
+                    }
+                ],
+            },
+        )
+
+    provider.summary_responder = responder
+    path = await _create(client, service, highlights=False)
+    job_id = path.rsplit("/", 1)[-1]
+    await _run(service, 4)
+    assert provider.transcriptions == 1 and provider.summaries == 1
+    with closing(service.repo.db.connect()) as db:
+        before = [
+            tuple(row)
+            for row in db.execute(
+                "SELECT call_key,state FROM mobile_budget_calls ORDER BY id"
+            )
+        ]
+    assert before == [
+        (f"asr:{job_id}:transcribing:1", "settled"),
+        (f"summary:{job_id}:v1:l0:n0:c1", "settled"),
+    ]
+    for key in ("retry-1", "retry-2", "retry-3"):
+        assert (
+            await client.post(
+                path + "/retry", headers={"Idempotency-Key": key}
+            )
+        ).status_code == 409
+    assert not await service.worker.run_one()
+    restarted = MobileWorker(
+        settings, service.repo, service.store, service.worker.adapter
+    )
+    assert not await restarted.run_one()
+    assert provider.transcriptions == 1 and provider.summaries == 1
+    with closing(service.repo.db.connect()) as db:
+        after = [
+            tuple(row)
+            for row in db.execute(
+                "SELECT call_key,state FROM mobile_budget_calls ORDER BY id"
+            )
+        ]
+    assert after == before

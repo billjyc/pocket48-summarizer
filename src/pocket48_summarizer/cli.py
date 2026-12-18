@@ -18,6 +18,9 @@ def main() -> None:
         port=settings.app_port,
         limit_concurrency=settings.web_concurrency_limit,
         log_level="info",
+        # Forwarded headers are applied by TrustedProxyMiddleware against the
+        # explicit TRUSTED_PROXY_IPS allowlist, not uvicorn's implicit default.
+        proxy_headers=False,
     )
 
 

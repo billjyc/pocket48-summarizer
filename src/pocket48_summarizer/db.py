@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 
@@ -12,9 +13,11 @@ class Database:
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
+        # Set the busy handler before any PRAGMA that may need a lock so an
+        # API/Worker/preflight race waits instead of failing immediately.
+        connection.execute("PRAGMA busy_timeout = 10000")
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA busy_timeout = 10000")
         return connection
 
     def initialize(self) -> None:
@@ -29,14 +32,14 @@ class Database:
 
     def _run_migrations(self) -> None:
         migration_dir = Path(__file__).with_name("migrations")
-        with self.connect() as connection:
+        with closing(self.connect()) as connection, connection:
             connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version TEXT PRIMARY KEY,
-                    applied_at TEXT NOT NULL
-                )
-                """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version TEXT PRIMARY KEY,
+                        applied_at TEXT NOT NULL
+                    )
+                    """
             )
             applied = {
                 row["version"]
@@ -47,11 +50,13 @@ class Database:
             for migration in sorted(migration_dir.glob("*.sql")):
                 if migration.name in applied:
                     continue
-                connection.executescript(migration.read_text(encoding="utf-8"))
+                connection.executescript(
+                    migration.read_text(encoding="utf-8")
+                )
                 connection.execute(
                     """
-                    INSERT INTO schema_migrations (version, applied_at)
-                    VALUES (?, datetime('now'))
-                    """,
+                        INSERT INTO schema_migrations (version, applied_at)
+                        VALUES (?, datetime('now'))
+                        """,
                     (migration.name,),
                 )

@@ -284,6 +284,11 @@ class MobileService:
         }
 
 
+def create_mobile_service(settings: Settings, db: Database) -> MobileService:
+    """Single construction path shared by the API and the mobile worker entry."""
+    return MobileService(settings, db)
+
+
 def mobile_app(service: MobileService, auth: AuthService):
     app = FastAPI(
         title="Pocket48 Mobile AI",
