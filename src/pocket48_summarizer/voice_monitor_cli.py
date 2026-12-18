@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from . import logsafe
 from collections.abc import Callable
 
 from .config import Settings
@@ -44,8 +45,7 @@ async def run_voice_monitor(
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logsafe.install(logging.INFO)
     asyncio.run(run_voice_monitor())
 
 

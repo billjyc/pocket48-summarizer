@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextvars import ContextVar
 
 import httpx
 from pydantic import Field, ValidationError
@@ -11,6 +12,25 @@ from ..errors import AppError
 from .repository import digest, encode
 from .schemas import Id, Model
 from .worker import StageFailure
+
+# Per-node token usage. Each node runs in its own task (asyncio.gather), so the response hook
+# adds to that node's dict only. Several requests (schema retries) are summed.
+_usage: ContextVar[dict | None] = ContextVar("summary_usage", default=None)
+_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+async def record_usage(response):
+    spent = _usage.get()
+    if spent is None or not response.url.path.endswith("/chat/completions"):
+        return
+    await response.aread()
+    try:
+        data = response.json().get("usage") or {}
+    except (ValueError, AttributeError):
+        return
+    for key in _USAGE_KEYS:
+        if type(data.get(key)) is int:
+            spent[key] = spent.get(key, 0) + data[key]
 
 
 class Topic(Model):
@@ -76,12 +96,14 @@ async def node(run, client, version, level, index, items):
         return cached
 
     def save(c, state, value):
+        spent = _usage.get()
         c.execute(
-            """UPDATE mobile_summary_nodes SET state=?,payload_json=? WHERE job_id=? AND version=?
-            AND level=? AND node_index=?""",
-            (state, encode(value) if value else None, *args),
+            """UPDATE mobile_summary_nodes SET state=?,payload_json=?,usage_json=?
+            WHERE job_id=? AND version=? AND level=? AND node_index=?""",
+            (state, encode(value) if value else None, encode(spent) if spent else None, *args),
         )
 
+    _usage.set({})
     try:
         answer = Outline.model_validate(
             await client.chat_json(
@@ -159,7 +181,9 @@ async def summarize(adapter, run, plan):
             (run.jid, version, *cursor),
         ).fetchall()
 
-    async with httpx.AsyncClient(transport=adapter.transport, trust_env=False) as http:
+    async with httpx.AsyncClient(
+        transport=adapter.transport, trust_env=False, event_hooks={"response": [record_usage]}
+    ) as http:
         client = OpenAICompatibleClient(settings, http)
         cursor = (-1, -1)
         batch = []

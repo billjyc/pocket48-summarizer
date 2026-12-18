@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 
@@ -1068,3 +1069,205 @@ async def test_g2_cancel_before_put_cleans_up_and_blocks_complete(upload_only):
     late = await client.post(path + "/complete")
     assert late.status_code in (404, 410)
     assert _job_count(service) == 0
+
+
+# ---- #51: definite ASR refusal must not freeze the queue; unknown stays fail-closed ----
+
+
+async def _queued_job(client, service, key):
+    grant = await client.post(
+        "uploads/audio", headers={"Idempotency-Key": "up-" + key}, json=SAMPLE["Declare"]
+    )
+    assert grant.status_code == 200, grant.text
+    grant = grant.json()
+    service.store.put(grant["object_key"])
+    assert (await client.post(f"uploads/audio/{grant['upload_id']}/complete")).status_code == 200
+    data = {**SAMPLE["Create"], "upload_id": grant["upload_id"]}
+    data["options"] = {"language": "zh", "highlights": False}
+    created = await client.post("analysis-jobs", headers={"Idempotency-Key": "job-" + key}, json=data)
+    assert created.status_code == 202, created.text
+    return created.json()["job_id"]
+
+
+def _stage_rows(service, jid):
+    with closing(service.repo.db.connect()) as c:
+        return c.execute(
+            "SELECT attempt,submit_state,remote_id,error_code FROM mobile_stages "
+            "WHERE job_id=? AND stage='transcribing' ORDER BY attempt",
+            (jid,),
+        ).fetchall()
+
+
+def _asr_remote(first_response, calls, result_host="dashscope-result-bj.oss-cn-beijing.aliyuncs.com"):
+    """First /transcription call returns first_response (or raises); later ones succeed."""
+
+    def remote(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/transcription"):
+            if sum(p.endswith("/transcription") for p in calls) == 1:
+                if isinstance(first_response, Exception):
+                    raise first_response
+                return first_response
+            return httpx.Response(200, json={"output": {"task_id": "remote2", "task_status": "PENDING"}})
+        if path.endswith("/remote2"):
+            return httpx.Response(
+                200,
+                json={"output": {"task_id": "remote2", "task_status": "SUCCEEDED", "results": [
+                    {"subtask_status": "SUCCEEDED", "transcription_url": f"https://{result_host}/result"}]}},
+            )
+        if path == "/result":
+            return httpx.Response(200, json={"transcripts": [{"channel_id": 0, "sentences": [
+                {"begin_time": 100, "end_time": 500, "text": "示例"}]}]})
+        assert path.endswith("/chat/completions")
+        offered = json.loads(json.loads(request.content)["messages"][1]["content"])
+        data = {"overview": "概述", "chapters": [{"title": "介绍", "description": "示例", "evidence": [offered[0]["id"]]}]}
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(data)}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+        })
+
+    return remote
+
+
+def _real_adapter(service, settings, remote):
+    from pocket48_summarizer.mobile.analysis import MobileAnalysis
+
+    service.store.sign_read = lambda key: "https://media.example.invalid/test?signature=secret"
+    adapter = MobileAnalysis(settings, service.store)
+    adapter.transport = httpx.MockTransport(remote)
+    service.adapter = service.worker.adapter = adapter
+    return adapter
+
+
+async def _drain(service, limit=12):
+    for _ in range(limit):
+        if not await service.worker.run_one():
+            break
+
+
+QUOTA = httpx.Response(
+    403,
+    json={"request_id": "req-g3", "code": "AllocationQuota.FreeTierOnly", "message": "Free quota exhausted."},
+)
+
+
+async def test_definite_asr_refusal_fails_job_and_next_queued_job_runs(mobile, settings):
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(QUOTA, calls, settings.mobile_result_host))
+    first = await _queued_job(client, service, "a")
+    second = await _queued_job(client, service, "b")
+    await _drain(service)
+    one = (await client.get("analysis-jobs/" + first)).json()
+    two = (await client.get("analysis-jobs/" + second)).json()
+    assert one["status"] == "failed" and one["error"]["code"] == "asr_submit_rejected"
+    assert one["error"]["retryable"] is False
+    rows = _stage_rows(service, first)
+    assert [(r["submit_state"], r["remote_id"], r["error_code"]) for r in rows] == [
+        ("failed", None, "rejected:403:AllocationQuota.FreeTierOnly")
+    ]
+    assert two["status"] == "completed", two
+    with closing(service.repo.db.connect()) as c:
+        spent = [json.loads(r[0]) for r in c.execute(
+            "SELECT usage_json FROM mobile_summary_nodes WHERE job_id=?", (second,))]
+    assert spent == [{"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}]
+    # Exactly one submission per job; the refused one was never resubmitted.
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+    with closing(service.repo.db.connect()) as c:
+        cleanup = c.execute(
+            "SELECT cleanup_after_ms FROM mobile_uploads u JOIN mobile_jobs j ON j.upload_id=u.id WHERE j.id=?",
+            (first,),
+        ).fetchone()[0]
+    assert cleanup is not None
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        httpx.ReadTimeout("timeout"),
+        httpx.RemoteProtocolError("disconnect"),
+        httpx.Response(500, json={"code": "InternalError", "message": "x"}),
+        httpx.Response(503, text="unavailable"),
+        httpx.Response(429, json={"code": "Throttling", "message": "x"}),
+        httpx.Response(403, json={"code": "SomeUnlistedPolicy", "message": "x"}),
+        httpx.Response(400, text="not json"),
+        httpx.Response(403, json={"code": "AllocationQuota.FreeTierOnly", "output": {"task_id": "late1"}}),
+        httpx.Response(200, json={"output": {}}),
+    ],
+    ids=["timeout", "disconnect", "500", "503-text", "429", "403-unlisted", "400-nonjson", "403-with-task-id", "200-no-task-id"],
+)
+async def test_uncertain_asr_outcomes_stay_unknown_block_queue_and_never_resubmit(mobile, settings, first):
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(first, calls, settings.mobile_result_host))
+    blocked = await _queued_job(client, service, "a")
+    waiting = await _queued_job(client, service, "b")
+    await _drain(service)
+    assert (await client.get("analysis-jobs/" + blocked)).json()["error"]["code"] == "remote_outcome_unknown"
+    assert [r["submit_state"] for r in _stage_rows(service, blocked)] == ["unknown"]
+    # Fail closed: the next job is not claimed and nothing is resubmitted, also after restart.
+    assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "queued"
+    await service.worker.stop()
+    await service.worker.start()
+    await _drain(service)
+    await service.worker.stop()
+    assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "queued"
+    assert sum(p.endswith("/transcription") for p in calls) == 1
+
+
+async def test_manual_reconcile_needs_exact_target_and_evidence_and_is_audited(mobile, settings):
+    from pocket48_summarizer.mobile.reconcile import (
+        Evidence,
+        ReconcileRefused,
+        reconcile_rejected_submission,
+    )
+
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(httpx.ReadTimeout("t"), calls, settings.mobile_result_host))
+    blocked = await _queued_job(client, service, "a")
+    waiting = await _queued_job(client, service, "b")
+    await _drain(service)
+    db = service.repo.db
+    good = Evidence("req-g3", 403, "AllocationQuota.FreeTierOnly", "console shows refusal", "tester")
+    for bad, target in (
+        (Evidence("", 403, "X", "n", "op"), (blocked, 1)),
+        (Evidence("req", 500, "X", "n", "op"), (blocked, 1)),
+        (Evidence("req", 403, "", "n", "op"), (blocked, 1)),
+        (good, (blocked, 2)),
+        (good, (waiting, 1)),
+    ):
+        with pytest.raises(ReconcileRefused):
+            reconcile_rejected_submission(db, target[0], "transcribing", target[1], bad, 1)
+    assert [r["submit_state"] for r in _stage_rows(service, blocked)] == ["unknown"]
+    reconcile_rejected_submission(db, blocked, "transcribing", 1, good, 1)
+    with pytest.raises(ReconcileRefused):
+        reconcile_rejected_submission(db, blocked, "transcribing", 1, good, 2)
+    with closing(db.connect()) as c:
+        audit = c.execute("SELECT job_id,attempt,previous_state,new_state,provider_code,operator FROM mobile_reconciliations").fetchall()
+        assert [tuple(r) for r in audit] == [(blocked, 1, "unknown", "failed", "AllocationQuota.FreeTierOnly", "tester")]
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute("DELETE FROM mobile_reconciliations")
+    await _drain(service)
+    assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "completed"
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+
+
+async def test_reconcile_refuses_stage_with_remote_task_id(mobile, settings):
+    from pocket48_summarizer.mobile.reconcile import Evidence, ReconcileRefused, reconcile_rejected_submission
+
+    client, service = mobile
+    jid = await create(client, service)
+    with closing(service.repo.db.connect()) as c, c:
+        c.execute("UPDATE mobile_jobs SET state='failed' WHERE id=?", (jid,))
+        c.execute(
+            "INSERT INTO mobile_stages(job_id,stage,attempt,input_digest,adapter_version,submit_state,remote_id,started_ms) "
+            "VALUES(?,'transcribing',1,'d','v','unknown','remote9',1)",
+            (jid.split("/")[-1],),
+        )
+    with pytest.raises(ReconcileRefused):
+        reconcile_rejected_submission(
+            service.repo.db, jid.split("/")[-1], "transcribing", 1,
+            Evidence("req", 403, "AccessDenied", "n", "op"), 1,
+        )

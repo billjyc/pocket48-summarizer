@@ -10,11 +10,36 @@ import httpx
 import ijson
 
 from ..clients.dashscope import DashScopeClient
-from ..errors import AppError
+from ..errors import AppError, ProviderRejectedError
 from .repository import HOUR, digest, encode
 from .schemas import Provenance
 from .summary import summarize
 from .worker import StageFailure
+
+# Documented DashScope refusals that are decided before a transcription task is accepted.
+# Only these (exact HTTP status + provider code, complete JSON body, no task id) prove the
+# submission was not accepted. Everything else - other 4xx, 429, 5xx, disconnects, timeouts,
+# unparsable bodies, or any body carrying a task id - stays remote_outcome_unknown.
+DEFINITE_ASR_REJECTIONS = frozenset(
+    {
+        (400, "InvalidParameter"),
+        (401, "InvalidApiKey"),
+        (403, "AccessDenied"),
+        (403, "AccessDenied.Unpurchased"),
+        (403, "AllocationQuota.FreeTierOnly"),
+        (404, "ModelNotFound"),
+    }
+)
+
+
+def definite_rejection(exc: BaseException) -> str | None:
+    """Return an audit code when exc proves the ASR submission was not accepted."""
+    if not isinstance(exc, ProviderRejectedError) or exc.task_id_present:
+        return None
+    if (exc.http_status, exc.provider_code) not in DEFINITE_ASR_REJECTIONS:
+        return None
+    code = re.sub(r"[^A-Za-z0-9._-]", "", exc.provider_code)[:60]
+    return f"rejected:{exc.http_status}:{code}"
 
 
 class Run:
@@ -275,7 +300,21 @@ class MobileAnalysis:
                     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote):
                         raise ValueError("invalid task id")
                 except (AppError, ValueError, AttributeError, TypeError) as exc:
-                    raise StageFailure(False, code="remote_outcome_unknown") from exc
+                    audit = definite_rejection(exc)
+                    if audit is None:
+                        raise StageFailure(False, code="remote_outcome_unknown") from exc
+
+                    def rejected(c):
+                        # Evidence for this exact attempt; the worker then records it as failed.
+                        c.execute(
+                            """UPDATE mobile_stages SET error_code=?
+                            WHERE job_id=? AND stage=? AND attempt=? AND remote_id IS NULL
+                            AND submit_state='submitting'""",
+                            (audit, run.jid, run.stage, run.attempt),
+                        )
+
+                    await run.db(rejected)
+                    raise StageFailure(False, code="asr_submit_rejected") from exc
 
                 def acknowledge():
                     # A late receipt may record the ID, but must never revive a cancelled job.

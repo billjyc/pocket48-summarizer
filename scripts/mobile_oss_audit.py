@@ -2,13 +2,16 @@
 """Read-mostly audit of the mobile OSS test objects (AI-INT G2). Prints counts only.
 
 Run from the instance directory (so Settings reads its .env), with the backend venv:
-  python scripts/mobile_oss_audit.py [--delete-known] [--anonymous-check]
+  python scripts/mobile_oss_audit.py [--anonymous-check] [--delete-upload UPLOAD_ID --confirm]
 
 - HEADs every object key recorded in mobile_uploads and reports state/size/exists.
 - Optionally lists the fixed mobile prefix (needs list permission; skipped if denied) and reports
   objects that the database does not know about.
 - --anonymous-check issues an unsigned GET for one known object and expects 401/403 (bucket private).
-- --delete-known deletes only objects whose keys are recorded in mobile_uploads. Never lists-and-deletes.
+- Read-only by default. --delete-upload deletes the object of exactly one upload row, only when the
+  row is already discarded (deleting/deleted/rejected) or its job ended with no unresolved remote
+  call, and only with --confirm. It records the deletion in the database and fails loudly on error.
+  There is no bulk delete.
 No keys, signed URLs, credentials or endpoints are printed; keys appear as 8-hex tags.
 """
 from __future__ import annotations
@@ -33,7 +36,8 @@ def tag(key: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--delete-known", action="store_true")
+    ap.add_argument("--delete-upload")
+    ap.add_argument("--confirm", action="store_true")
     ap.add_argument("--anonymous-check", action="store_true")
     args = ap.parse_args()
     settings = Settings()
@@ -72,24 +76,53 @@ def main() -> int:
                 return 3
         except urllib.error.HTTPError as exc:
             print(f"anonymous_get_status={exc.code} {'PRIVATE' if exc.code in (401, 403) else 'CHECK'}")
-    if args.delete_known:
-        removed = 0
-        for key in known:
-            try:
-                bucket.delete_object(key)
-                removed += 1
-            except oss2.exceptions.OssError as exc:
-                print(f"delete_failed {tag(key)} status={exc.status}")
-        remaining = 0
-        for key in known:
-            try:
-                bucket.head_object(key)
-                remaining += 1
-            except oss2.exceptions.NoSuchKey:
-                pass
-        print(f"deleted_known={removed} remaining_known={remaining}")
-        return 0 if remaining == 0 else 4
+    if args.delete_upload:
+        return delete_one(settings, bucket, args.delete_upload, args.confirm)
     return 0
+
+
+def delete_one(settings, bucket, upload_id: str, confirm: bool) -> int:
+    rw = sqlite3.connect(settings.database_path, timeout=10)
+    try:
+        row = rw.execute(
+            """SELECT u.object_key, u.state, j.state,
+            EXISTS(SELECT 1 FROM mobile_stages s WHERE s.job_id=j.id
+                   AND s.submit_state IN ('unknown','submitting','submitted'))
+            FROM mobile_uploads u LEFT JOIN mobile_jobs j ON j.upload_id=u.id WHERE u.id=?""",
+            (upload_id,),
+        ).fetchone()
+        if row is None:
+            print("REFUSED: no such upload")
+            return 2
+        key, upload_state, job_state, unresolved = row
+        if not key.startswith(PREFIX):
+            print("REFUSED: object key outside the mobile prefix")
+            return 2
+        discarded = upload_state in ("deleting", "deleted", "rejected")
+        ended = job_state in ("completed", "failed", "partial_failed", "cancelled") and not unresolved
+        if not (discarded or ended):
+            print(f"REFUSED: upload state={upload_state} job={job_state} unresolved={bool(unresolved)}")
+            return 2
+        print(f"target {tag(key)} upload_state={upload_state} job_state={job_state}")
+        if not confirm:
+            print("dry run; pass --confirm to delete this one object")
+            return 0
+        bucket.delete_object(key)
+        try:
+            bucket.head_object(key)
+            print("delete_failed: object still present")
+            return 4
+        except oss2.exceptions.NoSuchKey:
+            pass
+        with rw:
+            rw.execute(
+                "UPDATE mobile_uploads SET state='deleted', revision=revision+1 WHERE id=? AND state IN ('verified','bound','deleting','rejected','deleted')",
+                (upload_id,),
+            )
+        print(f"deleted {tag(key)}")
+        return 0
+    finally:
+        rw.close()
 
 
 if __name__ == "__main__":

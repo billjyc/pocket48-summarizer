@@ -7,7 +7,12 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from ..errors import AppError, ConfigurationError, ExternalServiceError
+from ..errors import (
+    AppError,
+    ConfigurationError,
+    ExternalServiceError,
+    ProviderRejectedError,
+)
 from ..security import redact_url
 
 
@@ -365,19 +370,30 @@ class DashScopeClient:
             )
         if response.status_code != 200:
             detail = ""
+            payload = None
             try:
                 payload = response.json()
                 detail = str(
                     payload.get("message") or payload.get("code") or ""
                 )
-            except ValueError:
-                pass
-            raise ExternalServiceError(
-                "dashscope_request_failed",
-                f"DashScope 请求失败（HTTP {response.status_code}）"
-                + (f"：{detail}" if detail else ""),
-                response.status_code == 429 or response.status_code >= 500,
+            except (ValueError, AttributeError):
+                payload = None
+            message = f"DashScope 请求失败（HTTP {response.status_code}）" + (
+                f"：{detail}" if detail else ""
             )
+            retryable = response.status_code == 429 or response.status_code >= 500
+            if isinstance(payload, dict) and isinstance(payload.get("code"), str):
+                output = payload.get("output")
+                raise ProviderRejectedError(
+                    "dashscope_request_failed",
+                    message,
+                    retryable,
+                    http_status=response.status_code,
+                    provider_code=payload["code"][:80],
+                    task_id_present=isinstance(output, dict)
+                    and bool(output.get("task_id")),
+                )
+            raise ExternalServiceError("dashscope_request_failed", message, retryable)
         try:
             payload = response.json()
         except ValueError as exc:

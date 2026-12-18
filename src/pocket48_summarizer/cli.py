@@ -7,6 +7,7 @@ from .config import Settings
 
 
 def main() -> None:
+    logsafe.install(logging.INFO)
     settings = Settings()
     uvicorn.run(
         create_app(settings),

@@ -107,6 +107,7 @@ sequenceDiagram
 | 原始证据已完整发布 | 从规范化继续 | 禁止 |
 | 有远端 ID 且远端未明确失败 | 查询原 ID，成功后只重取结果 | 禁止 |
 | submitting/unknown 且无 ID | remote_outcome_unknown，排查迟到回执或供应商记录 | 禁止 |
+| 供应商明确拒绝（白名单内的 HTTP 状态与错误码，完整 JSON，无 task id，例如 403 AllocationQuota.FreeTierOnly） | asr_submit_rejected，阶段记为 failed，错误码 `rejected:<状态>:<供应商码>`，后续任务可领取 | 禁止 |
 | pending 且无提交意图 | 复核对象并抢占提交权 | 允许一次 |
 | 已明确失败或拒绝 | 先做错误分类，仅安全拒绝或用户明确同意新费用后创建新 attempt | 有条件 |
 
@@ -229,6 +230,9 @@ sequenceDiagram
 | worker_unavailable / queue_full | true | 503 或 429，保留 upload_id，按 Retry-After 刷新 |
 | reupload_required / object_changed | false | 410 或校验失败，提示重新提取和授权，不绕过绑定 |
 | remote_outcome_unknown | false | 停止自动重投，按 request_id 核对 |
+| asr_submit_rejected | false | 供应商已明确拒绝且未建任务；修正账号或配置后由用户新建任务 |
+
+单个真正未知且无 task id 的转写提交，经供应商记录确认未受理后，只能用 `scripts/mobile_reconcile_unknown.py` 按 job、stage、attempt 逐条核销：需供应商 request id、4xx 状态与错误码、说明和操作人；默认只预览，`--confirm` 才在单个事务中条件更新，并写入只追加的 `mobile_reconciliations` 审计表。有 task id 的阶段不能用此工具，不支持批量。
 | asr_poll_timeout / result_fetch_failed | true | 同远端 ID 恢复，只读查询。远端已过期则另报 asr_result_expired |
 | invalid_asr_result / mapping_invalid | false | 检查结果结构或源素材映射，不计作无声 |
 | summary_rate_limited / summary_transport_unavailable | true | 保留已完成节点，退避后续算。仅限确定可重试的请求 |
