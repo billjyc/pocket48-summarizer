@@ -5,6 +5,7 @@ import logging
 import signal
 from pathlib import Path
 
+from . import logsafe
 from .config import Settings
 from .db import Database
 from .repository import JobRepository
@@ -72,7 +73,7 @@ async def run_worker(settings: Settings | None = None) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    logsafe.install(logging.INFO)
     asyncio.run(run_worker())
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 
@@ -396,17 +397,15 @@ async def test_safe_retry_budget_and_retention(mobile):
         raise StageFailure(True, safe_to_repeat=True)
 
     service.adapter.execute = temporary_failure
-    for delay in (6000, 31000):
-        assert await service.worker.run_one()
-        assert (await client.get(path)).json()["status"] == "queued"
-        assert not await service.worker.run_one()
-        now += delay
     assert await service.worker.run_one()
-    assert (await client.get(path)).json()["status"] == "failed"
+    failed = (await client.get(path)).json()
+    assert failed["status"] == "failed" and failed["error"]["retryable"]
+    assert not await service.worker.run_one()
     service.adapter.execute = original
     assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
-    for _ in range(4):
-        assert await service.worker.run_one()
+    for _ in range(6):
+        if not await service.worker.run_one():
+            break
     assert (await client.get(path)).json()["status"] == "completed"
     now += 31 * DAY
     await service.worker.cleanup()
@@ -644,7 +643,12 @@ async def test_real_mobile_analysis_with_mock_http(mobile, settings, mode):
             json={
                 "choices": [
                     {"finish_reason": "stop", "message": {"content": json.dumps(data)}}
-                ]
+                ],
+                "usage": {
+                    "prompt_tokens": 300,
+                    "completion_tokens": 50,
+                    "total_tokens": 350,
+                },
             },
         )
 
@@ -684,9 +688,13 @@ async def test_real_mobile_analysis_with_mock_http(mobile, settings, mode):
         return
     assert await service.worker.run_one()
     if mode == "retry":
-        assert (await state())["status"] == "partial_failed"
-        assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
-        await service.worker.run_one()
+        status = await state()
+        assert status["status"] == "partial_failed"
+        assert status["error"]["code"] == "summary_invalid"
+        assert not status["error"]["retryable"]
+        assert (await client.post(path + "/retry", headers=KEY)).status_code == 409
+        assert sum(x.endswith("/chat/completions") for x in calls) == 1
+        return
     status = await state()
     assert status["status"] == "completed", status
     result = (await client.get(path + "/result")).json()
@@ -815,7 +823,11 @@ async def test_highlight_pipeline(mobile, settings, scenario):
             200,
             headers={"x-request-id": "provider_123"},
             json={
-                "usage": {"total_tokens": 81},
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 21,
+                    "total_tokens": 81,
+                },
                 "choices": [
                     {
                         "finish_reason": "stop",
@@ -860,20 +872,26 @@ async def test_highlight_pipeline(mobile, settings, scenario):
         req["allow_paid_scan"] = True
         assert (await rerank(req)).status_code == 202
     assert await service.worker.run_one()
-    if scenario == "limited":
-        assert (await client.get(path)).json()["status"] == "queued"
-        now = service.repo.clock()
-        service.repo.clock = lambda: now + 10000
-        assert await service.worker.run_one()
     status = (await client.get(path)).json()
     snapshot = await result()
     assert snapshot["summary"]["overview"] == "概述"
-    if scenario in ("bad", "unknown", "unavailable", "deadline"):
+    if scenario in (
+        "bad",
+        "unknown",
+        "unavailable",
+        "deadline",
+        "limited",
+        "repair",
+    ):
         assert status["status"] == "partial_failed"
         assert status["error"]["code"] == (
-            "highlight_invalid" if scenario == "bad" else "highlight_outcome_unknown"
+            "highlight_rate_limited"
+            if scenario == "limited"
+            else "highlight_invalid"
+            if scenario in ("bad", "repair")
+            else "highlight_outcome_unknown"
         )
-        assert len(calls) == (6 if scenario == "bad" else 5)
+        assert len(calls) == 5
         assert "no_candidates" not in snapshot["warnings"]
         assert not status["error"]["retryable"]
         assert (await client.post(path + "/retry", headers=KEY)).status_code == 409
@@ -884,11 +902,14 @@ async def test_highlight_pipeline(mobile, settings, scenario):
                     "SELECT http_status,provider_request_id,failure_code FROM mobile_highlight_diagnostics"
                 )
             ]
+        assert len(observed) == 1
         if scenario == "bad":
-            assert observed == [(200, "provider_123", "reference_outside_block")] * 2
+            assert observed == [(200, "provider_123", "reference_outside_block")]
         elif scenario == "unavailable":
             assert observed == [(503, None, "http_error")]
-        else:
+        elif scenario == "limited":
+            assert observed == [(429, None, "http_error")]
+        elif scenario in ("unknown", "deadline"):
             assert observed == [(None, None, "timeout")]
         return
     assert status["status"] == "completed", status
@@ -917,7 +938,7 @@ async def test_highlight_pipeline(mobile, settings, scenario):
     assert updated["highlights"][0]["score"] > pick["score"]
     assert not updated["highlights"][0]["evidence_danmaku_ids"]
     assert (await rerank(req, "stale")).status_code == 409
-    expected = 6 if scenario in ("limited", "repair") else 5
+    expected = 5
     assert len(calls) == expected
     if scenario != "rank":
         return
@@ -968,3 +989,305 @@ async def test_highlight_pipeline(mobile, settings, scenario):
     assert await result() == latest
     assert not await service.worker.run_one()
     assert len(calls) == expected
+
+
+# G2 transport fault injection: upload-only mode, mock OSS, no job and no ASR.
+def _job_count(service):
+    with closing(service.repo.db.connect()) as c:
+        return c.execute("SELECT count(*) FROM mobile_jobs").fetchone()[0]
+
+
+def _upload_state(service, upload_id):
+    with closing(service.repo.db.connect()) as c:
+        return c.execute(
+            "SELECT state FROM mobile_uploads WHERE id=?", (upload_id,)
+        ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content-md5", "BBBBBBBBBBBBBBBBBBBBBB=="),
+        ("x-oss-meta-sha256", "0" * 64),
+        ("content-type", "audio/wav"),
+        ("x-oss-meta-upload-id", "up_other"),
+    ],
+)
+async def test_g2_object_mismatch_is_rejected_without_job(upload_only, field, value):
+    client, service = upload_only
+    grant = await reserve(client)
+    key = grant["object_key"]
+    service.store.put(key)
+    service.store.objects[key][field] = value
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    response = await client.post(path)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "object_mismatch"
+    assert _upload_state(service, grant["upload_id"]) == "rejected"
+    # Replaying a rejected upload never verifies it and never reaches OSS again.
+    heads = service.store.heads
+    assert (await client.post(path)).status_code == 410
+    assert service.store.heads == heads
+    assert _job_count(service) == 0
+    assert service.worker.adapter is None
+
+
+async def test_g2_size_mismatch_is_rejected(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    service.store.put(grant["object_key"], size=1)
+    response = await client.post(f"uploads/audio/{grant['upload_id']}/complete")
+    assert response.status_code == 422
+    assert _upload_state(service, grant["upload_id"]) == "rejected"
+    assert _job_count(service) == 0
+
+
+async def test_g2_missing_object_and_oss_outage_are_retryable(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    missing = await client.post(path)
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "upload_missing"
+    assert missing.json()["error"]["retryable"] is True
+    real_head = service.store.head
+
+    async def broken(key):
+        raise OSError("network down")
+
+    service.store.head = broken
+    outage = await client.post(path)
+    assert outage.status_code == 503
+    assert outage.json()["error"]["retryable"] is True
+    assert "network down" not in outage.text
+    assert _upload_state(service, grant["upload_id"]) == "issued"
+    service.store.head = real_head
+    service.store.put(grant["object_key"])
+    assert (await client.post(path)).status_code == 200
+    assert _upload_state(service, grant["upload_id"]) == "verified"
+    assert _job_count(service) == 0
+
+
+async def test_g2_complete_replay_is_idempotent_and_reads_oss_once(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    service.store.put(grant["object_key"])
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    first = (await client.post(path)).json()
+    second = (await client.post(path)).json()
+    assert first == second
+    assert service.store.heads == 1
+    assert _job_count(service) == 0
+
+
+async def test_g2_cancel_before_put_cleans_up_and_blocks_complete(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    path = f"uploads/audio/{grant['upload_id']}"
+    assert (await client.delete(path)).status_code == 204
+    service.store.put(grant["object_key"])
+    late = await client.post(path + "/complete")
+    assert late.status_code in (404, 410)
+    assert _job_count(service) == 0
+
+
+# ---- #51: definite ASR refusal must not freeze the queue; unknown stays fail-closed ----
+
+
+async def _queued_job(client, service, key):
+    grant = await client.post(
+        "uploads/audio", headers={"Idempotency-Key": "up-" + key}, json=SAMPLE["Declare"]
+    )
+    assert grant.status_code == 200, grant.text
+    grant = grant.json()
+    service.store.put(grant["object_key"])
+    assert (await client.post(f"uploads/audio/{grant['upload_id']}/complete")).status_code == 200
+    data = {**SAMPLE["Create"], "upload_id": grant["upload_id"]}
+    data["options"] = {"language": "zh", "highlights": False}
+    created = await client.post("analysis-jobs", headers={"Idempotency-Key": "job-" + key}, json=data)
+    assert created.status_code == 202, created.text
+    return created.json()["job_id"]
+
+
+def _stage_rows(service, jid):
+    with closing(service.repo.db.connect()) as c:
+        return c.execute(
+            "SELECT attempt,submit_state,remote_id,error_code FROM mobile_stages "
+            "WHERE job_id=? AND stage='transcribing' ORDER BY attempt",
+            (jid,),
+        ).fetchall()
+
+
+def _asr_remote(first_response, calls, result_host="dashscope-result-bj.oss-cn-beijing.aliyuncs.com"):
+    """First /transcription call returns first_response (or raises); later ones succeed."""
+
+    def remote(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/transcription"):
+            if sum(p.endswith("/transcription") for p in calls) == 1:
+                if isinstance(first_response, Exception):
+                    raise first_response
+                return first_response
+            return httpx.Response(200, json={"output": {"task_id": "remote2", "task_status": "PENDING"}})
+        if path.endswith("/remote2"):
+            return httpx.Response(
+                200,
+                json={"output": {"task_id": "remote2", "task_status": "SUCCEEDED", "results": [
+                    {"subtask_status": "SUCCEEDED", "transcription_url": f"https://{result_host}/result"}]}},
+            )
+        if path == "/result":
+            return httpx.Response(200, json={"transcripts": [{"channel_id": 0, "sentences": [
+                {"begin_time": 100, "end_time": 500, "text": "示例"}]}]})
+        assert path.endswith("/chat/completions")
+        offered = json.loads(json.loads(request.content)["messages"][1]["content"])
+        data = {"overview": "概述", "chapters": [{"title": "介绍", "description": "示例", "evidence": [offered[0]["id"]]}]}
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(data)}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+        })
+
+    return remote
+
+
+def _real_adapter(service, settings, remote):
+    from pocket48_summarizer.mobile.analysis import MobileAnalysis
+
+    service.store.sign_read = lambda key: "https://media.example.invalid/test?signature=secret"
+    adapter = MobileAnalysis(settings, service.store)
+    adapter.transport = httpx.MockTransport(remote)
+    service.adapter = service.worker.adapter = adapter
+    return adapter
+
+
+async def _drain(service, limit=12):
+    for _ in range(limit):
+        if not await service.worker.run_one():
+            break
+
+
+QUOTA = httpx.Response(
+    403,
+    json={"request_id": "req-g3", "code": "AllocationQuota.FreeTierOnly", "message": "Free quota exhausted."},
+)
+
+
+async def test_definite_asr_refusal_fails_job_and_next_queued_job_runs(mobile, settings):
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(QUOTA, calls, settings.mobile_result_host))
+    first = await _queued_job(client, service, "a")
+    second = await _queued_job(client, service, "b")
+    await _drain(service)
+    one = (await client.get("analysis-jobs/" + first)).json()
+    two = (await client.get("analysis-jobs/" + second)).json()
+    assert one["status"] == "failed" and one["error"]["code"] == "asr_submit_rejected"
+    assert one["error"]["retryable"] is False
+    rows = _stage_rows(service, first)
+    assert [(r["submit_state"], r["remote_id"], r["error_code"]) for r in rows] == [
+        ("failed", None, "rejected:403:AllocationQuota.FreeTierOnly")
+    ]
+    assert two["status"] == "completed", two
+    with closing(service.repo.db.connect()) as c:
+        spent = [json.loads(r[0]) for r in c.execute(
+            "SELECT usage_json FROM mobile_summary_nodes WHERE job_id=?", (second,))]
+    assert spent == [{"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}]
+    # Exactly one submission per job; the refused one was never resubmitted.
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+    with closing(service.repo.db.connect()) as c:
+        cleanup = c.execute(
+            "SELECT cleanup_after_ms FROM mobile_uploads u JOIN mobile_jobs j ON j.upload_id=u.id WHERE j.id=?",
+            (first,),
+        ).fetchone()[0]
+    assert cleanup is not None
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        httpx.ReadTimeout("timeout"),
+        httpx.RemoteProtocolError("disconnect"),
+        httpx.Response(500, json={"code": "InternalError", "message": "x"}),
+        httpx.Response(503, text="unavailable"),
+        httpx.Response(429, json={"code": "Throttling", "message": "x"}),
+        httpx.Response(403, json={"code": "SomeUnlistedPolicy", "message": "x"}),
+        httpx.Response(400, text="not json"),
+        httpx.Response(403, json={"code": "AllocationQuota.FreeTierOnly", "output": {"task_id": "late1"}}),
+        httpx.Response(200, json={"output": {}}),
+    ],
+    ids=["timeout", "disconnect", "500", "503-text", "429", "403-unlisted", "400-nonjson", "403-with-task-id", "200-no-task-id"],
+)
+async def test_uncertain_asr_outcomes_stay_unknown_block_queue_and_never_resubmit(mobile, settings, first):
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(first, calls, settings.mobile_result_host))
+    blocked = await _queued_job(client, service, "a")
+    waiting = await _queued_job(client, service, "b")
+    await _drain(service)
+    assert (await client.get("analysis-jobs/" + blocked)).json()["error"]["code"] == "remote_outcome_unknown"
+    assert [r["submit_state"] for r in _stage_rows(service, blocked)] == ["unknown"]
+    # Fail closed: the next job is not claimed and nothing is resubmitted, also after restart.
+    assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "queued"
+    await service.worker.stop()
+    await service.worker.start()
+    await _drain(service)
+    await service.worker.stop()
+    assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "queued"
+    assert sum(p.endswith("/transcription") for p in calls) == 1
+
+
+async def test_manual_reconcile_needs_exact_target_and_evidence_and_is_audited(mobile, settings):
+    from pocket48_summarizer.mobile.reconcile import (
+        Evidence,
+        ReconcileRefused,
+        reconcile_rejected_submission,
+    )
+
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(httpx.ReadTimeout("t"), calls, settings.mobile_result_host))
+    blocked = await _queued_job(client, service, "a")
+    waiting = await _queued_job(client, service, "b")
+    await _drain(service)
+    db = service.repo.db
+    good = Evidence("req-g3", 403, "AllocationQuota.FreeTierOnly", "console shows refusal", "tester")
+    for bad, target in (
+        (Evidence("", 403, "X", "n", "op"), (blocked, 1)),
+        (Evidence("req", 500, "X", "n", "op"), (blocked, 1)),
+        (Evidence("req", 403, "", "n", "op"), (blocked, 1)),
+        (good, (blocked, 2)),
+        (good, (waiting, 1)),
+    ):
+        with pytest.raises(ReconcileRefused):
+            reconcile_rejected_submission(db, target[0], "transcribing", target[1], bad, 1)
+    assert [r["submit_state"] for r in _stage_rows(service, blocked)] == ["unknown"]
+    reconcile_rejected_submission(db, blocked, "transcribing", 1, good, 1)
+    with pytest.raises(ReconcileRefused):
+        reconcile_rejected_submission(db, blocked, "transcribing", 1, good, 2)
+    with closing(db.connect()) as c:
+        audit = c.execute("SELECT job_id,attempt,previous_state,new_state,provider_code,operator FROM mobile_reconciliations").fetchall()
+        assert [tuple(r) for r in audit] == [(blocked, 1, "unknown", "failed", "AllocationQuota.FreeTierOnly", "tester")]
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute("DELETE FROM mobile_reconciliations")
+    await _drain(service)
+    assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "completed"
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+
+
+async def test_reconcile_refuses_stage_with_remote_task_id(mobile, settings):
+    from pocket48_summarizer.mobile.reconcile import Evidence, ReconcileRefused, reconcile_rejected_submission
+
+    client, service = mobile
+    jid = await create(client, service)
+    with closing(service.repo.db.connect()) as c, c:
+        c.execute("UPDATE mobile_jobs SET state='failed' WHERE id=?", (jid,))
+        c.execute(
+            "INSERT INTO mobile_stages(job_id,stage,attempt,input_digest,adapter_version,submit_state,remote_id,started_ms) "
+            "VALUES(?,'transcribing',1,'d','v','unknown','remote9',1)",
+            (jid.split("/")[-1],),
+        )
+    with pytest.raises(ReconcileRefused):
+        reconcile_rejected_submission(
+            service.repo.db, jid.split("/")[-1], "transcribing", 1,
+            Evidence("req", 403, "AccessDenied", "n", "op"), 1,
+        )

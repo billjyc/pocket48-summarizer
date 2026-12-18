@@ -103,6 +103,24 @@ class Settings(BaseSettings):
     mobile_upload_only_enabled: bool = False
     mobile_oss_verified: bool = False
     mobile_oss_region: str | None = None
+    # Shared ASR + LLM hard budget (CNY). Never configurable above 5 CNY.
+    mobile_budget_cny: float = Field(default=5.0, gt=0, le=5.0)
+    mobile_asr_price_cny_per_second: float = Field(default=0.00008, gt=0)
+    mobile_llm_input_price_cny_per_million_tokens: float = Field(
+        default=2.0, gt=0
+    )
+    mobile_llm_output_price_cny_per_million_tokens: float = Field(
+        default=8.0, gt=0
+    )
+    # Application ceiling for the provider-enforced max_completion_tokens quote
+    # (requested limit + 10-token provider tolerance); not a substitute for the
+    # provider's own output limit.
+    mobile_llm_max_billable_output_tokens: int = Field(
+        default=65536, ge=1, le=1_000_000
+    )
+    mobile_budget_pricing_version: str = Field(
+        default="cn-2026-12", min_length=1, max_length=64
+    )
     session_cookie_secure: bool = False
     session_ttl_days: int = Field(default=30, ge=1, le=365)
     daily_job_limit: int = Field(default=3, ge=1, le=100)
@@ -386,6 +404,18 @@ class Settings(BaseSettings):
                 )
         if self.mobile_api_enabled and not self.auth_required:
             raise ValueError("MOBILE_API_ENABLED requires AUTH_REQUIRED")
+        if (
+            self.mobile_analysis_enabled or self.mobile_highlights_enabled
+        ) and (
+            self.llm_max_output_tokens
+            > self.mobile_llm_max_billable_output_tokens
+            or self.llm_truncation_retry_max_tokens
+            > self.mobile_llm_max_billable_output_tokens
+        ):
+            raise ValueError(
+                "MOBILE_LLM_MAX_BILLABLE_OUTPUT_TOKENS must cover the configured "
+                "LLM output limits"
+            )
         if self.auth_required and not self.session_cookie_secure:
             if self.app_host not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError(

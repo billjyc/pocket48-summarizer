@@ -10,11 +10,37 @@ import httpx
 import ijson
 
 from ..clients.dashscope import DashScopeClient
-from ..errors import AppError
+from ..errors import AppError, ProviderRejectedError
+from . import budget
 from .repository import HOUR, digest, encode
 from .schemas import Provenance
 from .summary import summarize
 from .worker import StageFailure
+
+# Documented DashScope refusals that are decided before a transcription task is accepted.
+# Only these (exact HTTP status + provider code, complete JSON body, no task id) prove the
+# submission was not accepted. Everything else - other 4xx, 429, 5xx, disconnects, timeouts,
+# unparsable bodies, or any body carrying a task id - stays remote_outcome_unknown.
+DEFINITE_ASR_REJECTIONS = frozenset(
+    {
+        (400, "InvalidParameter"),
+        (401, "InvalidApiKey"),
+        (403, "AccessDenied"),
+        (403, "AccessDenied.Unpurchased"),
+        (403, "AllocationQuota.FreeTierOnly"),
+        (404, "ModelNotFound"),
+    }
+)
+
+
+def definite_rejection(exc: BaseException) -> str | None:
+    """Return an audit code when exc proves the ASR submission was not accepted."""
+    if not isinstance(exc, ProviderRejectedError) or exc.task_id_present:
+        return None
+    if (exc.http_status, exc.provider_code) not in DEFINITE_ASR_REJECTIONS:
+        return None
+    code = re.sub(r"[^A-Za-z0-9._-]", "", exc.provider_code)[:60]
+    return f"rejected:{exc.http_status}:{code}"
 
 
 class Run:
@@ -220,6 +246,28 @@ class MobileAnalysis:
         settings = self.settings.model_copy(
             update={"dashscope_diarization_enabled": False}
         )
+        call_key = f"asr:{run.jid}:transcribing:{run.attempt}"
+        ledger_closed = False
+
+        async def settle_ledger(actual_micros):
+            nonlocal ledger_closed
+            if ledger_closed:
+                return
+            await run.db(
+                budget.settle_key,
+                call_key,
+                actual_micros,
+                run.repo.clock(),
+            )
+            ledger_closed = True
+
+        async def freeze_ledger():
+            nonlocal ledger_closed
+            if ledger_closed:
+                return
+            await run.db(budget.freeze_key, call_key, run.repo.clock())
+            ledger_closed = True
+
         async with httpx.AsyncClient(
             transport=self.transport,
             timeout=settings.request_timeout_seconds,
@@ -268,6 +316,15 @@ class MobileAnalysis:
                         "UPDATE mobile_stages SET remote_read_until_ms=? WHERE job_id=? AND stage=? AND attempt=?",
                         (run.repo.clock() + 6 * HOUR, run.jid, run.stage, run.attempt),
                     )
+                    budget.reserve(
+                        c,
+                        settings,
+                        job_id=run.jid,
+                        stage="asr",
+                        call_key=call_key,
+                        cost_micros=budget.asr_quote_micros(settings),
+                        now=run.repo.clock(),
+                    )
 
                 await run.db(intent)
                 try:
@@ -275,7 +332,23 @@ class MobileAnalysis:
                     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote):
                         raise ValueError("invalid task id")
                 except (AppError, ValueError, AttributeError, TypeError) as exc:
-                    raise StageFailure(False, code="remote_outcome_unknown") from exc
+                    audit = definite_rejection(exc)
+                    if audit is None:
+                        await freeze_ledger()
+                        raise StageFailure(False, code="remote_outcome_unknown") from exc
+
+                    def rejected(c):
+                        # Evidence for this exact attempt; the worker then records it as failed.
+                        c.execute(
+                            """UPDATE mobile_stages SET error_code=?
+                            WHERE job_id=? AND stage=? AND attempt=? AND remote_id IS NULL
+                            AND submit_state='submitting'""",
+                            (audit, run.jid, run.stage, run.attempt),
+                        )
+                        budget.settle_key(c, call_key, 0, run.repo.clock())
+
+                    await run.db(rejected)
+                    raise StageFailure(False, code="asr_submit_rejected") from exc
 
                 def acknowledge():
                     # A late receipt may record the ID, but must never revive a cancelled job.
@@ -297,6 +370,7 @@ class MobileAnalysis:
                     payload = await client._get_task(endpoint)
                     out = payload.get("output", {})
                     if out.get("task_id") != remote:
+                        await freeze_ledger()
                         raise StageFailure(False, code="remote_outcome_unknown")
                     status = out.get("task_status")
                     if status == "SUCCEEDED":
@@ -305,17 +379,28 @@ class MobileAnalysis:
                             len(results) != 1
                             or results[0].get("subtask_status") != "SUCCEEDED"
                         ):
+                            await freeze_ledger()
                             raise StageFailure(False, code="asr_subtask_failed")
+                        duration_ms = max(
+                            int(run.inputs.get("audio", {}).get("duration_ms", 0)),
+                            int(run.inputs.get("source", {}).get("duration_ms", 0)),
+                        )
+                        await settle_ledger(
+                            budget.asr_actual_micros(settings, duration_ms)
+                        )
                         await self.download(
                             run, results[0].get("transcription_url", "")
                         )
                         return
                     if status in ("FAILED", "CANCELED"):
+                        await freeze_ledger()
                         raise StageFailure(False, code="asr_failed")
                     if run.repo.clock() >= deadline:
+                        await freeze_ledger()
                         raise StageFailure(True, code="asr_poll_timeout")
                     await asyncio.sleep(settings.dashscope_poll_seconds)
             except (AppError, httpx.HTTPError, AttributeError, TypeError) as exc:
+                await freeze_ledger()
                 raise StageFailure(True, code="result_fetch_failed") from exc
 
     async def download(self, run, url):

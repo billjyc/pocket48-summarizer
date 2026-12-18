@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 from ..config import Settings
 from ..errors import AppError
 from ..runtime_lock import shared_runtime_lock
+from . import budget
 from .highlights.storage import latest
 from .repository import DAY, HOUR, MobileRepository, cancel_job, digest, encode
 from .schemas import MAX_BODY, Highlight, Provenance, Summary
@@ -171,9 +172,13 @@ class MobileWorker:
         self.adapter = adapter
         self.owner = secrets.token_hex(16)
         self.tasks = []
+        budget.ensure(self.repo.db, settings, self.repo.clock())
 
     async def start(self):
         if not self.tasks:
+            await asyncio.to_thread(
+                budget.recover_after_restart, self.repo.db, self.repo.clock()
+            )
             self.tasks = [asyncio.create_task(self._loop(self.cleanup, 600))]
             if self.adapter:
                 self.tasks.append(asyncio.create_task(self._loop(self.run_one, 2)))
@@ -402,21 +407,6 @@ class MobileWorker:
             modules = json.loads(row["modules_json"])
             warnings = json.loads(row["warnings_json"])
             error = None
-            if (
-                failure
-                and failure.retryable
-                and failure.safe_to_repeat
-                and attempt <= 2
-            ):
-                modules[MODULE[stage]] = "pending"
-                delay = (5000 if attempt == 1 else 30000) + secrets.randbelow(1000)
-                c.execute(
-                    """UPDATE mobile_jobs SET state='queued',modules_json=?,
-                    revision=revision+1,updated_ms=?,next_run_ms=?,lease_owner=NULL,lease_until_ms=NULL
-                    WHERE id=?""",
-                    (encode(modules), now, now + delay, jid),
-                )
-                return
             current = latest(c, jid) if stage == "highlighting" else None
             rerun = current and current["base_version"] > 0
             if stage == "summarizing" and inputs["normalizing"].get("count") == 0:
@@ -560,6 +550,13 @@ class MobileWorker:
                     jid,
                 ),
             )
+            ledger_stage = {
+                "transcribing": "asr",
+                "summarizing": "summary",
+                "highlighting": "highlight",
+            }.get(stage)
+            if ledger_stage:
+                budget.freeze_stage(c, jid, ledger_stage, now)
 
     async def run_one(self):
         if not self.adapter:

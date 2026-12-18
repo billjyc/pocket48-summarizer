@@ -20,3 +20,16 @@ class ConfigurationError(AppError):
 
 class ExternalServiceError(AppError):
     pass
+
+
+@dataclass(slots=True)
+class ProviderRejectedError(ExternalServiceError):
+    """A provider answered with a complete non-2xx JSON error body.
+
+    Keeps the HTTP status and the provider error code as structured data so callers can tell
+    a documented refusal apart from an outcome they cannot know. Never carries the body.
+    """
+
+    http_status: int = 0
+    provider_code: str = ""
+    task_id_present: bool = False

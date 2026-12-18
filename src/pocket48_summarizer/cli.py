@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
+
 import uvicorn
 
+from . import logsafe
 from .app import create_app
 from .config import Settings
 
 
 def main() -> None:
+    logsafe.install(logging.INFO)
     settings = Settings()
     uvicorn.run(
         create_app(settings),

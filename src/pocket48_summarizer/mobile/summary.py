@@ -2,15 +2,42 @@
 
 import asyncio
 import json
+from contextvars import ContextVar
 
 import httpx
 from pydantic import Field, ValidationError
 
 from ..clients.llm import OpenAICompatibleClient
 from ..errors import AppError
+from . import budget
 from .repository import digest, encode
 from .schemas import Id, Model
 from .worker import StageFailure
+
+# Per-node token usage and last HTTP status. Each node runs in its own task
+# (asyncio.gather), so the hook only touches that node's context.
+_usage: ContextVar[dict | None] = ContextVar("summary_usage", default=None)
+_status: ContextVar[int | None] = ContextVar("summary_status", default=None)
+_USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+async def record_usage(response):
+    if not response.url.path.endswith("/chat/completions"):
+        return
+    _status.set(response.status_code)
+    spent = _usage.get()
+    if spent is None:
+        return
+    await response.aread()
+    try:
+        data = response.json().get("usage") or {}
+    except (ValueError, AttributeError):
+        return
+    if not isinstance(data, dict):
+        return
+    for key in _USAGE_KEYS:
+        if type(data.get(key)) is int:
+            spent[key] = spent.get(key, 0) + data[key]
 
 
 class Topic(Model):
@@ -35,6 +62,7 @@ async def node(run, client, version, level, index, items):
     key = digest([SYSTEM, payload])
     cost = len((SYSTEM + payload).encode()) + 4096
     args = (run.jid, version, level, index)
+    settings = client.settings
 
     def reserve(c):
         row = c.execute(
@@ -46,11 +74,10 @@ async def node(run, client, version, level, index, items):
             if row["input_digest"] != key:
                 raise StageFailure(False, code="plan_unavailable")
             if row["state"] == "done":
-                return json.loads(row["payload_json"])
-            if row["calls"] >= 3:
-                raise StageFailure(False, code="summary_budget_exceeded")
-            if row["state"] != "failed":
-                raise StageFailure(False, code="summary_outcome_unknown")
+                return json.loads(row["payload_json"]), None
+            if row["state"] == "failed":
+                raise StageFailure(False, code="summary_invalid")
+            raise StageFailure(False, code="summary_outcome_unknown")
         if not c.execute(
             """UPDATE mobile_analysis_plans SET reserved_calls=reserved_calls+1,
             reserved_tokens=reserved_tokens+? WHERE job_id=? AND reserved_calls<96
@@ -58,10 +85,19 @@ async def node(run, client, version, level, index, items):
             (cost, run.jid, cost),
         ).rowcount:
             raise StageFailure(False, code="summary_budget_exceeded")
+        call_key = f"summary:{run.jid}:v{version}:l{level}:n{index}:c1"
+        budget.reserve(
+            c,
+            settings,
+            job_id=run.jid,
+            stage="summary",
+            call_key=call_key,
+            cost_micros=budget.llm_quote_micros(settings, SYSTEM, payload),
+            now=run.repo.clock(),
+        )
         c.execute(
             """INSERT INTO mobile_summary_nodes(job_id,version,level,node_index,input_digest,
-            start_ms,end_ms,state,calls) VALUES(?,?,?,?,?,?,?,'calling',1)
-            ON CONFLICT(job_id,version,level,node_index) DO UPDATE SET state='calling',calls=calls+1""",
+            start_ms,end_ms,state,calls) VALUES(?,?,?,?,?,?,?,'calling',1)""",
             (
                 *args,
                 key,
@@ -69,19 +105,27 @@ async def node(run, client, version, level, index, items):
                 max(x["end_ms"] for x in items),
             ),
         )
-        return None
+        return None, call_key
 
-    cached = await run.db(reserve)
-    if cached:
+    cached, call_key = await run.db(reserve)
+    if call_key is None:
         return cached
 
     def save(c, state, value):
+        spent = _usage.get()
         c.execute(
-            """UPDATE mobile_summary_nodes SET state=?,payload_json=? WHERE job_id=? AND version=?
-            AND level=? AND node_index=?""",
-            (state, encode(value) if value else None, *args),
+            """UPDATE mobile_summary_nodes SET state=?,payload_json=?,usage_json=?
+            WHERE job_id=? AND version=? AND level=? AND node_index=?""",
+            (state, encode(value) if value else None, encode(spent) if spent else None, *args),
         )
+        actual = budget.usage_actual_micros(settings, spent)
+        if actual is None:
+            budget.freeze_key(c, call_key, run.repo.clock())
+        else:
+            budget.settle_key(c, call_key, actual, run.repo.clock())
 
+    _usage.set({})
+    _status.set(None)
     try:
         answer = Outline.model_validate(
             await client.chat_json(
@@ -105,12 +149,15 @@ async def node(run, client, version, level, index, items):
         chapters.sort(key=lambda x: x["start_ms"])
         result = {"overview": answer.overview, "chapters": chapters}
     except (ValidationError, KeyError, ValueError, AppError) as exc:
-        unknown = isinstance(exc, AppError) and isinstance(
-            exc.__cause__, httpx.RequestError
+        status = _status.get()
+        unknown = (
+            (isinstance(exc, AppError) and isinstance(exc.__cause__, httpx.RequestError))
+            or isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.RequestError))
+            or (status is not None and status >= 500)
         )
         await run.db(save, "unknown" if unknown else "failed", None)
         raise StageFailure(
-            not unknown,
+            False,
             code="summary_outcome_unknown" if unknown else "summary_invalid",
         ) from exc
     await run.db(save, "done", result)
@@ -148,7 +195,11 @@ def timeline(nodes):
 async def summarize(adapter, run, plan):
     version = plan["transcript_version"]
     settings = adapter.settings.model_copy(
-        update={"external_retry_attempts": 1, "llm_max_output_tokens": 2048}
+        update={
+            "external_retry_attempts": 1,
+            "llm_max_output_tokens": 2048,
+            "llm_token_limit_field": "max_completion_tokens",
+        }
     )
 
     def read(c, cursor):
@@ -159,7 +210,9 @@ async def summarize(adapter, run, plan):
             (run.jid, version, *cursor),
         ).fetchall()
 
-    async with httpx.AsyncClient(transport=adapter.transport, trust_env=False) as http:
+    async with httpx.AsyncClient(
+        transport=adapter.transport, trust_env=False, event_hooks={"response": [record_usage]}
+    ) as http:
         client = OpenAICompatibleClient(settings, http)
         cursor = (-1, -1)
         batch = []
