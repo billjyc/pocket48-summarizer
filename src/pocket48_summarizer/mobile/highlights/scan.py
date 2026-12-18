@@ -168,7 +168,11 @@ def diagnostic(exc, status):
 async def scan(adapter, run, record, blocks):
     key = (run.jid, record["scan_digest"])
     settings = adapter.settings.model_copy(
-        update={"external_retry_attempts": 1, "llm_max_output_tokens": 1536}
+        update={
+            "external_retry_attempts": 1,
+            "llm_max_output_tokens": 1536,
+            "llm_token_limit_field": "max_completion_tokens",
+        }
     )
     timeout = min(
         settings.mobile_highlight_timeout_seconds, settings.llm_timeout_seconds

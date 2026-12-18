@@ -92,6 +92,7 @@ class Provider:
     def __init__(self, settings):
         self.settings = settings
         self.calls = []
+        self.bodies = []
         self.transcriptions = 0
         self.summaries = 0
         self.highlights = 0
@@ -145,7 +146,9 @@ class Provider:
                 request=request,
             )
         assert path.endswith("/chat/completions")
-        rows = json.loads(json.loads(request.content)["messages"][1]["content"])
+        body = json.loads(request.content)
+        self.bodies.append(body)
+        rows = json.loads(body["messages"][1]["content"])
         if rows and isinstance(rows[0], dict) and "main" in rows[0]:
             self.highlights += 1
             if self.highlight_responder:
@@ -587,6 +590,21 @@ async def test_asr_poll_resume_and_duplicate_retry_never_resubmit(paid):
     assert snap["ledger"]["reserved_micros"] == 0
     asr = [c for c in snap["calls"] if c["stage"] == "asr"]
     assert len(asr) == 1 and asr[0]["state"] == "unknown"
+
+
+async def test_mobile_llm_requests_use_provider_enforced_max_completion_tokens(paid):
+    client, service, settings, provider, store, repository = paid
+    path = await _create(client, service, highlights=True)
+    await _run(service, 5)
+    assert (await client.get(path)).json()["status"] == "completed"
+    assert len(provider.bodies) == 2
+    limits = sorted(body["max_completion_tokens"] for body in provider.bodies)
+    assert limits == [1536, 2048]
+    assert all("max_tokens" not in body for body in provider.bodies)
+    snap = _assert_budget_consistent(service.repo.db)
+    # Summary/highlight reservations use requested max_completion_tokens + 10 tolerance.
+    assert snap["ledger"]["spent_micros"] > 0
+    assert snap["ledger"]["spent_micros"] < 1_000_000
 
 
 async def test_app_recovery_and_duplicate_actions_do_not_issue_new_requests(paid):

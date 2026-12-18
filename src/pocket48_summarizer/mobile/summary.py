@@ -193,7 +193,11 @@ def timeline(nodes):
 async def summarize(adapter, run, plan):
     version = plan["transcript_version"]
     settings = adapter.settings.model_copy(
-        update={"external_retry_attempts": 1, "llm_max_output_tokens": 2048}
+        update={
+            "external_retry_attempts": 1,
+            "llm_max_output_tokens": 2048,
+            "llm_token_limit_field": "max_completion_tokens",
+        }
     )
 
     def read(c, cursor):

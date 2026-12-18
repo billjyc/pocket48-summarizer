@@ -44,6 +44,7 @@ def _settings(tmp_path, **overrides):
         llm_api_key="test-llm",
         llm_model="test-model",
         external_retry_attempts=1,
+        llm_token_limit_field="max_completion_tokens",
         **overrides,
     )
 
@@ -87,8 +88,9 @@ def test_single_call_quotes_are_conservative_and_bounded(tmp_path):
     # ASR reserves the protocol maximum duration (5 hours) * 0.00008 CNY/s.
     assert budget.asr_quote_micros(settings) == 1_440_000
     assert budget.asr_actual_micros(settings, 900_000) == 72_000
-    # LLM input tokens are bounded by UTF-8 bytes + fixed overhead; output by the cap.
-    assert budget.llm_quote_micros(settings, "s", "u") == 16_388 + 524_288
+    # LLM input tokens are bounded by UTF-8 bytes + fixed overhead; output by the
+    # provider-enforced max_completion_tokens limit + documented 10-token tolerance.
+    assert budget.llm_quote_micros(settings, "s", "u") == 16_388 + (32_768 + 10) * 8
     usage = {"prompt_tokens": 1000, "completion_tokens": 2000}
     assert budget.usage_actual_micros(settings, usage) == 1000 * 2 + 2000 * 8
     assert budget.usage_actual_micros(settings, {"total_tokens": 81}) is None
@@ -112,6 +114,13 @@ def test_budget_cannot_exceed_five_cny_or_use_unbounded_llm(tmp_path):
     )
     with pytest.raises(StageFailure) as exc:
         budget.llm_quote_micros(settings, "s", "u")
+    assert exc.value.code == "budget_call_unbounded"
+    # max_tokens does not bound reasoning tokens; mobile quotes require max_completion_tokens.
+    legacy = _settings(tmp_path).model_copy(
+        update={"llm_token_limit_field": "max_tokens"}
+    )
+    with pytest.raises(StageFailure) as exc:
+        budget.llm_quote_micros(legacy, "s", "u")
     assert exc.value.code == "budget_call_unbounded"
 
 
@@ -488,8 +497,11 @@ async def test_mock_http_asr_then_llm_reserves_before_send_and_settles(mobile_bu
     llm_snap = observed["llm_at_send"]
     llm_calls = [c for c in llm_snap["calls"] if c["stage"] == "summary"]
     assert len(llm_calls) == 1 and llm_calls[0]["state"] == "calling"
+    summary_settings = settings.model_copy(
+        update={"llm_max_output_tokens": 2048, "llm_token_limit_field": "max_completion_tokens"}
+    )
     assert llm_calls[0]["reserved_micros"] == budget.llm_quote_micros(
-        settings, *observed["llm_prompt"]
+        summary_settings, *observed["llm_prompt"]
     )
     snap = _snapshot(service.repo.db)
     by_stage = {c["stage"]: c for c in snap["calls"]}
@@ -581,7 +593,10 @@ async def test_mock_http_budget_exceeded_blocks_llm_before_send(mobile_budget):
     assert await service.worker.run_one()
     snap = _snapshot(service.repo.db)
     remaining = snap["available_micros"]
-    quote = budget.llm_quote_micros(settings, "x", "y")
+    summary_settings = settings.model_copy(
+        update={"llm_max_output_tokens": 2048, "llm_token_limit_field": "max_completion_tokens"}
+    )
+    quote = budget.llm_quote_micros(summary_settings, "x", "y")
     # Reserve a dummy call leaving less than one LLM quote but keeping guard healthy.
     dummy_cost = remaining - quote + 1
     _reserve(service.repo.db, settings, "highlight:dummy", dummy_cost, stage="highlight", job="dummy")

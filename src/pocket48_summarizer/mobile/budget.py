@@ -21,6 +21,10 @@ MICROS_PER_CNY = Decimal(1_000_000)
 LLM_INPUT_OVERHEAD_BYTES = 8192
 # Upload/Create schemas cap declared durations at MAX_MS; reserve the protocol maximum.
 MAX_ASR_BILLABLE_MS = MAX_MS
+# Model Studio OpenAI-compatible Chat docs (qwen3.7-plus): max_completion_tokens
+# caps chain-of-thought + answer, and actual output can exceed the requested value
+# by at most 10 tokens. Reserve that provider tolerance in every single-call quote.
+LLM_PROVIDER_OUTPUT_TOLERANCE_TOKENS = 10
 
 
 def _fail(code: str):
@@ -67,15 +71,19 @@ def _llm_output_price_per_token(settings) -> Decimal:
 
 
 def llm_quote_micros(settings, system_prompt: str, user_prompt: str) -> int:
-    billable_output = settings.mobile_llm_max_billable_output_tokens
+    request_limit = settings.llm_max_output_tokens
     if (
-        type(billable_output) is not int
-        or billable_output <= 0
-        or settings.llm_max_output_tokens > billable_output
-        or settings.llm_truncation_retry_max_tokens > billable_output
+        settings.llm_token_limit_field != "max_completion_tokens"
+        or settings.external_retry_attempts != 1
+        or type(request_limit) is not int
+        or request_limit <= 0
+        or request_limit + LLM_PROVIDER_OUTPUT_TOLERANCE_TOKENS
+        > settings.mobile_llm_max_billable_output_tokens
     ):
-        # Without a conservative provider output cap the single-call maximum is unknown.
+        # A provider-enforced combined output limit is required; max_tokens only caps
+        # the answer and leaves reasoning tokens uncapped.
         _fail("budget_call_unbounded")
+    billable_output = request_limit + LLM_PROVIDER_OUTPUT_TOLERANCE_TOKENS
     input_bytes = (
         len(system_prompt.encode("utf-8"))
         + len(user_prompt.encode("utf-8"))

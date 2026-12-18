@@ -112,7 +112,9 @@ class Settings(BaseSettings):
     mobile_llm_output_price_cny_per_million_tokens: float = Field(
         default=8.0, gt=0
     )
-    # Conservative per-call billable output cap; covers reasoning tokens beyond max_tokens.
+    # Application ceiling for the provider-enforced max_completion_tokens quote
+    # (requested limit + 10-token provider tolerance); not a substitute for the
+    # provider's own output limit.
     mobile_llm_max_billable_output_tokens: int = Field(
         default=65536, ge=1, le=1_000_000
     )
