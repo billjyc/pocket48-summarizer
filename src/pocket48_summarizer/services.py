@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .annual_report import AnnualReportRepository, AnnualReportWorker
-from .flip_report import FlipReportRepository, FlipReportWorker, flip_reports_configured
 from .auth import AuthService
 from .clients.dashscope import DashScopeClient
 from .clients.llm import OpenAICompatibleClient
@@ -13,19 +12,20 @@ from .clients.oss_store import OSSStore
 from .clients.pocket48 import Pocket48Client
 from .clients.seedream import SeedreamClient
 from .config import Settings
+from .flip_report import FlipReportRepository, FlipReportWorker, flip_reports_configured
 from .glossary import MemberCatalogService
-from .media.clips import VideoClipService
 from .media.ai_covers import AICoverService
+from .media.clips import VideoClipService
 from .media.ffmpeg import FFmpegRunner
 from .media.hls import HLSInspector
-from .mobile.api import MobileService
+from .mobile.api import MobileService, create_mobile_service
 from .pipeline import ReplayPipeline
 from .repository import JobRepository
+from .room_voice_messages import RoomVoiceMessageService
 from .room_voice_processing import (
     RoomVoiceProcessingService,
     RoomVoiceSummaryRepository,
 )
-from .room_voice_messages import RoomVoiceMessageService
 from .summarization.service import SummarizationService
 from .translation import SubtitleTranslationService
 from .vocabulary import VocabularyManager
@@ -56,11 +56,9 @@ class ApplicationServices:
 
     def configure_mobile(self, settings: Settings) -> None:
         if settings.mobile_api_enabled and self.mobile is None:
-            self.mobile = MobileService(settings, self.repository.database)
-
-    async def start_mobile(self) -> None:
-        if self.mobile and self.mobile.worker:
-            await self.mobile.worker.start()
+            self.mobile = create_mobile_service(
+                settings, self.repository.database
+            )
 
     async def close(self) -> None:
         if self.mobile and self.mobile.worker:

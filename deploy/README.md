@@ -208,3 +208,51 @@ sudo ls -lh /var/backups/pocket48-summarizer
 ```
 
 备份保留 14 天。`active-slot` 和 `previous-slot` 位于 `/var/lib/pocket48-summarizer/deploy/`；Caddy 当前上游位于 `/etc/caddy/pocket48-upstream.caddy`。
+
+## 8. 移动 Worker 部署与运行
+
+`pocket48-worker` 默认 `WORKER_MODE=all`，保持生产原有行为：运行 Web `DurableWorker`、已启用的年报/翻牌 Worker，并在 `MOBILE_API_ENABLED=true` 且移动 OSS/适配器配置完整时同一进程启动 `MobileWorker`。可通过环境变量选择角色：
+
+| `WORKER_MODE` | 行为 | 配置要求 |
+|---|---|---|
+| `all`（默认） | Web `DurableWorker` + 已启用 Web 辅助 Worker + 已配置的 `MobileWorker` | 完整 Web 处理配置 |
+| `web` | 仅 Web `DurableWorker` 与辅助 Worker，不启动 `MobileWorker` | 完整 Web 处理配置 |
+| `mobile` | 仅 `MobileWorker`，不创建/不启动旧 Web `DurableWorker` | `MOBILE_API_ENABLED=true`、`AUTH_REQUIRED=true`、`MOBILE_OSS_VERIFIED=true` 及经校验的移动 OSS 配置；启用分析时另需有效的 DashScope/LLM 配置 |
+
+专用入口：`pocket48-mobile-worker`（或 `python -m pocket48_summarizer.worker_cli` 配合 `WORKER_MODE=mobile`）始终以移动独立模式启动。隔离联调配置 `deploy/mobile-integration.env.example` 已设置 `WORKER_MODE=mobile`。Worker 必须与 API 使用同一份 `.env`（相同 `DATA_DIR`/`DATABASE_NAME`/`MAINTENANCE_DIR`），两者都通过同一 `Settings` 与 `create_mobile_service` 装配，共享同一个 SQLite 数据库与预算账本。
+
+API 进程 `pocket48-summarizer` 永远不会启动 `MobileWorker`；即使 `ENABLE_WORKER=true`，API 也只启动旧 Web `DurableWorker`，移动分析只能由独立 Worker 进程执行，避免第二个处理实例。移动 Worker 缺少 OSS/分析配置、账本完整性校验失败或锁被占用时会启动失败、记录错误并以非零退出码结束，不会写入 ready 标记。
+
+生命周期与单实例约束：
+
+- 启动：初始化数据库迁移、装配移动服务、`budget.recover_after_restart` 冻结上次中断遗留的 `calling` 调用（已有 `remote_id` 的 ASR 提交仅继续轮询同一任务，不重新提交），随后启动清理循环与（启用分析时）任务循环。
+- 单实例：`MobileWorker.start()` 对 `MAINTENANCE_DIR/mobile-worker-instance.lock` 获取非阻塞排他 `flock`；同配置第二个实例立即失败（`Another MobileWorker instance is already running`，退出码 1），且不会覆盖/删除正在运行的 ready 标记。数据库 `mobile_slots` 租约继续保证同一时刻只有一个任务被领取。
+- Ready：仅在锁获取和 `worker.start()` 成功后原子写入 `MAINTENANCE_DIR/mobile-worker-ready`（内容为 release 工作目录），SIGINT/SIGTERM 正常退出、启动失败或后台任务意外退出时由本进程清理（仅删除内容匹配的标记）。Web Worker 继续使用 `worker-ready`。
+- 信号：SIGINT/SIGTERM 触发 `stop_event`，取消并等待后台任务、释放锁、清理 ready 后以 0 退出；后台循环任务意外结束由 `MobileWorker.wait()` 抛出错误，主进程清理后以 1 退出，适合 systemd `Restart=on-failure`。
+- 重启不重放：已写入 `mobile_budget_calls`/节点/块调用记录的付费请求不会再发；`calling` 预算调用在重启时转为 `unknown` 冻结，不自动释放或重新提交。
+
+## 9. HTTPS 反向代理安全配置
+
+- 默认 `APP_HOST=127.0.0.1`；非回环绑定必须同时设置 `ALLOW_REMOTE_BIND=true`。Client 不得直接公网访问 API 端口，生产只开放 Caddy 的 80/443。Worker 不监听任何端口。
+- API 入口以 `proxy_headers=False` 启动 uvicorn，关闭 uvicorn 对 `X-Forwarded-Proto`/`X-Forwarded-For` 的隐式信任；由 `TrustedProxyMiddleware` 按显式 `TRUSTED_PROXY_IPS` 白名单处理转发头。该配置为逗号分隔的 IP 或 CIDR（不带通配符；含 `/0` 或非法值会在配置校验阶段拒绝）。空值（默认）表示不信任任何转发头。
+- 只有连接对端地址命中 `TRUSTED_PROXY_IPS` 时：单个 `X-Forwarded-Proto: http|https` 才改变 ASGI 协议；重复 `X-Forwarded-Proto` 头、逗号拼接值或其他值一律忽略并保持连接本身协议。单个 `X-Forwarded-For` 头的最右有效 IP 会成为 `request.client`（用于移动登录限流）；非法值、重复头忽略。标准 `Forwarded` 头不被信任。
+- 移动 API 要求有效 HTTPS（`https_required`）。明文直连即使伪造 `X-Forwarded-Proto: https`，因对端不在白名单仍返回 `403 https_required`；可信代理缺失转发头时明文请求也返回 `403`。
+- 生产部署迁移：当前 Caddy 与本机 API 同机，`deploy/app.env.example` 已设置 `TRUSTED_PROXY_IPS=127.0.0.1`。升级到本版本前，必须先在 `/etc/pocket48-summarizer/app.env` 显式加入该值与 `WORKER_MODE=all`（或显式 `web`），否则真实客户端 IP 恢复与移动 HTTPS 判定会按未信任处理。禁止使用 `*` 或 `0.0.0.0/0`。
+- Host 校验：`TRUSTED_HOSTS` 为显式主机白名单，配置中出现 `*` 会被拒绝并导致启动失败；`Host: evil.example` 在任何代理头处理前返回 400。生产模板保留 `p48.ruokezhang.com,127.0.0.1,localhost`。
+- Cookie：`AUTH_REQUIRED=true` 且 `APP_HOST` 非回环时必须设置 `SESSION_COOKIE_SECURE=true`，否则配置校验失败。Web 登录的 session/CSRF Cookie 按 `SESSION_COOKIE_SECURE` 设置 `Secure`（session 另含 `HttpOnly`、`SameSite=Lax`）；本地回环开发可显式使用非 Secure。移动端使用 Bearer Token，不使用 Cookie。
+- TLS 证书校验：应用不提供关闭证书校验的开关；HTTPS 由生产 Caddy 或可信反代终止，必须使用有效证书。`/tmp` 本地自签测试证书仅用于隔离测试，不得用于生产。
+- 安全假设与残余风险：IP 白名单信任“来自该地址的本机进程”。API 端口必须只绑定回环并由本机可信反代访问；若同机存在不可信进程能直连 API 并伪造 `X-Forwarded-Proto`，需要改用独立代理源地址/网络命名空间或防火墙隔离。
+
+## 10. Mobile Preflight 与 WAL 一致性
+
+`scripts/mobile-preflight.sh` 是只读安全门禁（不重启、不改配置）；现由同目录 `scripts/mobile_preflight.py` 执行 SQLite 检查（优先使用 release `.venv/bin/python`，否则 `python3`，可用 `MOBILE_PREFLIGHT_PYTHON` 指定）。退出码：0 安全；2 存在活动任务、租约、未决付费调用或账本 fail_closed；3 数据库缺失/不可读/被锁/损坏/不是 Pocket48 数据库/预算账本不一致；64 参数错误；69 缺少 `python3`。
+
+WAL 与并发行为：
+
+- 使用 SQLite URI `mode=ro` 只读连接、`PRAGMA query_only=ON` 与 `BEGIN` 建立单一读快照，通过 SQLite 读取已提交的 WAL 帧，包含主库未 checkpoint 的数据；不删除 `-wal`/`-shm`，不强制 checkpoint，不把读取失败或数据库锁定当作 0。
+- 未提交事务中的活动任务不会出现在快照中（符合隔离语义）；已提交的活动任务在并发写入期间仍会被检测为不安全。`busy_timeout=2000ms`，锁超时或任何 SQLite 错误均按退出码 3 fail closed。
+- 在干净关闭的 WAL 数据库上只读打开可能在可写目录生成空的 `-shm/-wal` 侧文件（SQLite WAL 读取机制）；主数据库文件字节保持不变。`Database.initialize()` 已显式关闭迁移连接，使正常运行结束时可完成 checkpoint。
+- 检查范围：`mobile_jobs` 活动状态与未过期租约；`mobile_stages` 的 `submitting/submitted/unknown`；`mobile_summary_nodes` 与 `mobile_highlight_calls` 的 `calling/unknown`；迁移 043 后同时检查 `mobile_budget_calls` 的 `calling/unknown`。表不存在（早于对应迁移）时输出 `=absent` 而不计为活动。
+- 预算账本一致性：有 `mobile_budget`/`mobile_budget_calls` 表时要求两边同时存在；存在账本行时校验 `CNY`、正整数限额、非负计数及 `calling.reserved=ledger.reserved`、`unknown.reserved=ledger.unknown`、`settled.actual=ledger.spent`；不一致返回 3，`guard_state='ok'` 以外返回 2。只有迁移尚未产生账本行且没有任何调用记录时才视为安全（应用启动会创建并校验账本）；有调用但缺账本行返回 3。
+- 实例路径防误判：要求 `schema_migrations` 有记录且存在 `users` 核心表，否则按“不是初始化的 Pocket48 数据库/错误路径”返回 3。`--first-deploy` 仅接受缺失文件、空文件或未初始化空库，不会隐藏已有活动工作。
+- API 与 Worker 共享同一 WAL 数据库；连接先设置 `busy_timeout=10000` 再设置其他 PRAGMA，写入使用 `BEGIN IMMEDIATE`。部署/切换槽位前仍需保证服务空闲或按脚本退出码等待排空。

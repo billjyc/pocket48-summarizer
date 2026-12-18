@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import secrets
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from typing import Protocol
 
 from pydantic import TypeAdapter, ValidationError
@@ -172,22 +174,87 @@ class MobileWorker:
         self.adapter = adapter
         self.owner = secrets.token_hex(16)
         self.tasks = []
+        self._lock_handle = None
         budget.ensure(self.repo.db, settings, self.repo.clock())
 
+    def _acquire_instance_lock(self):
+        path: Path = self.settings.mobile_worker_lock_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise RuntimeError(
+                "Another MobileWorker instance is already running"
+            ) from exc
+        return handle
+
+    def _release_instance_lock(self):
+        handle = self._lock_handle
+        if handle is None:
+            return
+        self._lock_handle = None
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
     async def start(self):
-        if not self.tasks:
+        if self.tasks:
+            return
+        lock = self._acquire_instance_lock()
+        try:
             await asyncio.to_thread(
                 budget.recover_after_restart, self.repo.db, self.repo.clock()
             )
-            self.tasks = [asyncio.create_task(self._loop(self.cleanup, 600))]
+            tasks = [
+                asyncio.create_task(
+                    self._loop(self.cleanup, 600),
+                    name="pocket48-mobile-cleanup",
+                )
+            ]
             if self.adapter:
-                self.tasks.append(asyncio.create_task(self._loop(self.run_one, 2)))
+                tasks.append(
+                    asyncio.create_task(
+                        self._loop(self.run_one, 2),
+                        name="pocket48-mobile-worker",
+                    )
+                )
+        except BaseException:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock.close()
+            raise
+        self._lock_handle = lock
+        self.tasks = tasks
 
     async def stop(self):
-        for task in self.tasks:
+        tasks = list(self.tasks)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
+        self._release_instance_lock()
+
+    async def wait(self):
+        if not self.tasks:
+            raise RuntimeError("Mobile worker has not been started")
+        done, _ = await asyncio.wait(
+            self.tasks, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in done:
+            if task.cancelled():
+                raise RuntimeError(
+                    "Mobile worker task was cancelled unexpectedly"
+                )
+            exception = task.exception()
+            if exception is not None:
+                raise RuntimeError(
+                    "Mobile worker task exited unexpectedly"
+                ) from exception
+        raise RuntimeError("Mobile worker task exited unexpectedly")
 
     async def _loop(self, operation, idle):
         while True:

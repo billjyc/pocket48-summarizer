@@ -18,8 +18,29 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import ConfigurationError
 
-
 VOICE_MONITOR_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def parse_trusted_proxy_networks(
+    value: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in value.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            network = ipaddress.ip_network(token, strict=False)
+        except ValueError as exc:
+            raise ValueError(
+                "TRUSTED_PROXY_IPS must contain only IP addresses or CIDR networks"
+            ) from exc
+        if network.prefixlen == 0:
+            raise ValueError(
+                "TRUSTED_PROXY_IPS must not trust every address"
+            )
+        networks.append(network)
+    return tuple(networks)
 
 
 class AdditionalRoomVoiceTarget(BaseModel):
@@ -58,7 +79,7 @@ class AdditionalRoomVoiceTarget(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def validate_room_ids(self) -> "AdditionalRoomVoiceTarget":
+    def validate_room_ids(self) -> AdditionalRoomVoiceTarget:
         if (self.channel_id is None) != (self.server_id is None):
             raise ValueError(
                 "additional room voice target channel_id and server_id "
@@ -83,6 +104,14 @@ class Settings(BaseSettings):
     app_release: str = "development"
     allow_remote_bind: bool = False
     trusted_hosts: str = "localhost,127.0.0.1,testserver"
+    # Comma-separated IP addresses or CIDR networks of reverse proxies whose
+    # X-Forwarded-Proto / X-Forwarded-For headers are trusted. Empty (default)
+    # trusts no forwarded header, so plain HTTP cannot claim to be HTTPS.
+    trusted_proxy_ips: str = ""
+    # Standalone worker role: "all" keeps the legacy Web worker and the mobile
+    # worker, "web" disables the mobile worker, "mobile" starts only MobileWorker
+    # without requiring legacy Web processing credentials.
+    worker_mode: Literal["all", "web", "mobile"] = "all"
     enable_worker: bool = True
     enable_clipper: bool = True
     data_dir: Path = Path("./data")
@@ -328,8 +357,16 @@ class Settings(BaseSettings):
     # More flips than this need an admin, who generates without the limits.
     flip_report_max_flips: int = Field(default=200, ge=1, le=5000)
 
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, value: str) -> str:
+        parse_trusted_proxy_networks(value)
+        return ",".join(
+            part.strip() for part in value.split(",") if part.strip()
+        )
+
     @model_validator(mode="after")
-    def validate_bind_address(self) -> "Settings":
+    def validate_bind_address(self) -> Settings:
         if not VOICE_MONITOR_ID_RE.fullmatch(
             self.pocket48_voice_monitor_id
         ):
@@ -416,12 +453,15 @@ class Settings(BaseSettings):
                 "MOBILE_LLM_MAX_BILLABLE_OUTPUT_TOKENS must cover the configured "
                 "LLM output limits"
             )
-        if self.auth_required and not self.session_cookie_secure:
-            if self.app_host not in {"127.0.0.1", "localhost", "::1"}:
-                raise ValueError(
-                    "SESSION_COOKIE_SECURE must be true when authentication "
-                    "is enabled outside localhost"
-                )
+        if (
+            self.auth_required
+            and not self.session_cookie_secure
+            and self.app_host not in {"127.0.0.1", "localhost", "::1"}
+        ):
+            raise ValueError(
+                "SESSION_COOKIE_SECURE must be true when authentication "
+                "is enabled outside localhost"
+            )
         if (
             self.enable_ai_covers
             and self.ark_api_key
@@ -474,7 +514,15 @@ class Settings(BaseSettings):
         ]
         if not hosts:
             raise ConfigurationError("TRUSTED_HOSTS 至少需要一个主机名")
+        if any(host == "*" for host in hosts):
+            raise ConfigurationError("TRUSTED_HOSTS 不允许通配符 *")
         return hosts
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        return parse_trusted_proxy_networks(self.trusted_proxy_ips)
 
     @property
     def pocket48_voice_stream_host_list(self) -> set[str]:
@@ -520,7 +568,7 @@ class Settings(BaseSettings):
             return root / "room-voice-monitor-ready"
         return root / f"room-voice-monitor-{self.pocket48_voice_monitor_id}-ready"
 
-    def room_voice_monitor_settings(self) -> tuple["Settings", ...]:
+    def room_voice_monitor_settings(self) -> tuple[Settings, ...]:
         primary = self.model_copy(
             update={"pocket48_voice_monitor_id": "primary"}
         )
@@ -584,6 +632,17 @@ class Settings(BaseSettings):
     @property
     def worker_ready_path(self) -> Path:
         return (self.maintenance_dir or self.data_dir) / "worker-ready"
+
+    @property
+    def mobile_worker_ready_path(self) -> Path:
+        return (self.maintenance_dir or self.data_dir) / "mobile-worker-ready"
+
+    @property
+    def mobile_worker_lock_path(self) -> Path:
+        return (
+            (self.maintenance_dir or self.data_dir)
+            / "mobile-worker-instance.lock"
+        )
 
     def prepare_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
