@@ -9,6 +9,7 @@ from pathlib import Path
 from pocket48_summarizer.db import Database
 
 ROOT = Path(__file__).parents[1]
+MIGRATIONS = ROOT / "src" / "pocket48_summarizer" / "migrations"
 PREFLIGHT = ROOT / "scripts" / "mobile-preflight.sh"
 
 
@@ -24,6 +25,33 @@ def preflight(path: Path, *args: str) -> subprocess.CompletedProcess:
 def migrated(tmp_path: Path, name: str = "mobile.sqlite3") -> Path:
     path = tmp_path / "data" / name
     Database(path).initialize()
+    return path
+
+
+def migrated_without_043(tmp_path: Path, name: str = "mobile-042.sqlite3") -> Path:
+    """Build a real pre-043 schema using migrations 001 through 042 only."""
+    path = tmp_path / "data" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+            )"""
+        )
+        for migration in sorted(MIGRATIONS.glob("*.sql")):
+            if migration.name.startswith("043"):
+                continue
+            connection.executescript(migration.read_text(encoding="utf-8"))
+            connection.execute(
+                "INSERT INTO schema_migrations (version, applied_at) "
+                "VALUES (?, datetime('now'))",
+                (migration.name,),
+            )
+        connection.commit()
+    finally:
+        connection.close()
     return path
 
 
@@ -218,6 +246,101 @@ def test_preflight_rejects_inconsistent_or_failed_closed_budget(tmp_path):
     result = preflight(guard)
     assert result.returncode == 2
     assert "fail_closed" in result.stderr
+
+
+def test_preflight_blocks_database_with_only_migration_042(tmp_path):
+    path = migrated_without_043(tmp_path)
+    result = preflight(path)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "043" in result.stderr
+    assert preflight(path, "--first-deploy").returncode == 3
+
+
+def test_preflight_blocks_missing_043_without_budget_tables(tmp_path):
+    path = migrated(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "DELETE FROM schema_migrations WHERE version = '043_mobile_budget.sql'"
+        )
+        connection.execute("DROP TABLE mobile_budget_calls")
+        connection.execute("DROP TABLE mobile_budget")
+        connection.commit()
+    finally:
+        connection.close()
+    result = preflight(path)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "043" in result.stderr
+
+
+def test_preflight_blocks_missing_043_even_if_budget_tables_exist(tmp_path):
+    path = migrated(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        _ledger(connection)
+        connection.execute(
+            "DELETE FROM schema_migrations WHERE version = '043_mobile_budget.sql'"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    result = preflight(path)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "043" in result.stderr
+
+
+def test_preflight_blocks_043_rows_without_budget_tables(tmp_path):
+    path = migrated(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("DROP TABLE mobile_budget_calls")
+        connection.execute("DROP TABLE mobile_budget")
+        connection.commit()
+    finally:
+        connection.close()
+    result = preflight(path)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "missing after migration 043" in result.stderr
+
+
+def test_preflight_with_043_blocks_inconsistent_ledger(tmp_path):
+    path = migrated(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        _ledger(connection, reserved=0)
+        _budget_call(connection, "calling", reserved=100)
+        connection.commit()
+    finally:
+        connection.close()
+    result = preflight(path)
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "inconsistent" in result.stderr
+
+
+def test_preflight_with_043_and_consistent_ledger_is_allowed(tmp_path):
+    path = migrated(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        _ledger(connection)
+        connection.commit()
+    finally:
+        connection.close()
+    result = preflight(path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mobile_budget_calls_calling_or_unknown=0" in result.stdout
+
+
+def test_preflight_with_043_runs_existing_active_job_checks(tmp_path):
+    path = migrated(tmp_path)
+    connection = sqlite3.connect(path)
+    try:
+        _job(connection, "transcribing")
+        connection.commit()
+    finally:
+        connection.close()
+    result = preflight(path)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "mobile_jobs_active=1" in result.stdout
 
 
 def test_preflight_rejects_wrong_instance_schema(tmp_path):

@@ -252,7 +252,7 @@ WAL 与并发行为：
 - 使用 SQLite URI `mode=ro` 只读连接、`PRAGMA query_only=ON` 与 `BEGIN` 建立单一读快照，通过 SQLite 读取已提交的 WAL 帧，包含主库未 checkpoint 的数据；不删除 `-wal`/`-shm`，不强制 checkpoint，不把读取失败或数据库锁定当作 0。
 - 未提交事务中的活动任务不会出现在快照中（符合隔离语义）；已提交的活动任务在并发写入期间仍会被检测为不安全。`busy_timeout=2000ms`，锁超时或任何 SQLite 错误均按退出码 3 fail closed。
 - 在干净关闭的 WAL 数据库上只读打开可能在可写目录生成空的 `-shm/-wal` 侧文件（SQLite WAL 读取机制）；主数据库文件字节保持不变。`Database.initialize()` 已显式关闭迁移连接，使正常运行结束时可完成 checkpoint。
-- 检查范围：`mobile_jobs` 活动状态与未过期租约；`mobile_stages` 的 `submitting/submitted/unknown`；`mobile_summary_nodes` 与 `mobile_highlight_calls` 的 `calling/unknown`；迁移 043 后同时检查 `mobile_budget_calls` 的 `calling/unknown`。表不存在（早于对应迁移）时输出 `=absent` 而不计为活动。
-- 预算账本一致性：有 `mobile_budget`/`mobile_budget_calls` 表时要求两边同时存在；存在账本行时校验 `CNY`、正整数限额、非负计数及 `calling.reserved=ledger.reserved`、`unknown.reserved=ledger.unknown`、`settled.actual=ledger.spent`；不一致返回 3，`guard_state='ok'` 以外返回 2。只有迁移尚未产生账本行且没有任何调用记录时才视为安全（应用启动会创建并校验账本）；有调用但缺账本行返回 3。
+- 检查范围：`schema_migrations` 必须已包含 043 迁移记录；缺少 043 的旧数据库（含仅迁移到 042）一律 exit 3 fail closed，不能用缺少预算表推断预算为零，且 Preflight 不执行自动迁移。`mobile_jobs` 活动状态与未过期租约；`mobile_stages` 的 `submitting/submitted/unknown`；`mobile_summary_nodes` 与 `mobile_highlight_calls` 的 `calling/unknown`；`mobile_budget_calls` 的 `calling/unknown`。038–041 的可选表不存在（早于对应迁移但已具备 043 的异常库）仍输出 `=absent` 而不计为活动。
+- 预算账本一致性：043 已应用时 `mobile_budget`/`mobile_budget_calls` 必须同时存在，否则 exit 3；存在账本行时校验 `CNY`、正整数限额、非负计数及 `calling.reserved=ledger.reserved`、`unknown.reserved=ledger.unknown`、`settled.actual=ledger.spent`；不一致返回 3，`guard_state='ok'` 以外返回 2。迁移 043 后尚未初始化的空账本表（无账本行且无调用）允许通过（应用启动会创建并校验账本）；有调用但缺账本行返回 3。
 - 实例路径防误判：要求 `schema_migrations` 有记录且存在 `users` 核心表，否则按“不是初始化的 Pocket48 数据库/错误路径”返回 3。`--first-deploy` 仅接受缺失文件、空文件或未初始化空库，不会隐藏已有活动工作。
 - API 与 Worker 共享同一 WAL 数据库；连接先设置 `busy_timeout=10000` 再设置其他 PRAGMA，写入使用 `BEGIN IMMEDIATE`。部署/切换槽位前仍需保证服务空闲或按脚本退出码等待排空。

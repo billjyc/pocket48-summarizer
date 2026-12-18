@@ -115,6 +115,14 @@ def run(database_path: str, first_deploy: bool) -> None:
             unsafe(
                 "file exists but is not an initialized Pocket48 database (wrong path?)"
             )
+        versions = {
+            str(row[0])
+            for row in connection.execute("SELECT version FROM schema_migrations")
+        }
+        if not any(
+            version == "043" or version.startswith("043_") for version in versions
+        ):
+            unsafe("migration 043_mobile_budget.sql has not been applied")
 
         now_ms = time.time_ns() // 1_000_000
         checks = (
@@ -173,43 +181,42 @@ def run(database_path: str, first_deploy: bool) -> None:
 
         budget_present = has_table("mobile_budget")
         calls_present = has_table("mobile_budget_calls")
-        if budget_present != calls_present:
-            unsafe("budget ledger tables are incomplete")
+        if not budget_present or not calls_present:
+            unsafe("budget ledger tables are missing after migration 043")
         guard_blocked = False
-        if budget_present:
-            ledger = connection.execute(
-                "SELECT * FROM mobile_budget WHERE id = 1"
+        ledger = connection.execute(
+            "SELECT * FROM mobile_budget WHERE id = 1"
+        ).fetchone()
+        call_count = connection.execute(
+            "SELECT COUNT(*) FROM mobile_budget_calls"
+        ).fetchone()[0]
+        if ledger is None:
+            if call_count:
+                unsafe("budget ledger row is missing while calls exist")
+        else:
+            if (
+                ledger["currency"] != "CNY"
+                or ledger["limit_micros"] <= 0
+                or ledger["spent_micros"] < 0
+                or ledger["reserved_micros"] < 0
+                or ledger["unknown_micros"] < 0
+                or ledger["guard_state"] not in ("ok", "fail_closed")
+            ):
+                unsafe("budget ledger is invalid")
+            sums = connection.execute(
+                """SELECT
+                coalesce(sum(CASE WHEN state='calling' THEN reserved_micros ELSE 0 END),0),
+                coalesce(sum(CASE WHEN state='unknown' THEN reserved_micros ELSE 0 END),0),
+                coalesce(sum(CASE WHEN state='settled' THEN actual_micros ELSE 0 END),0)
+                FROM mobile_budget_calls"""
             ).fetchone()
-            call_count = connection.execute(
-                "SELECT COUNT(*) FROM mobile_budget_calls"
-            ).fetchone()[0]
-            if ledger is None:
-                if call_count:
-                    unsafe("budget ledger row is missing while calls exist")
-            else:
-                if (
-                    ledger["currency"] != "CNY"
-                    or ledger["limit_micros"] <= 0
-                    or ledger["spent_micros"] < 0
-                    or ledger["reserved_micros"] < 0
-                    or ledger["unknown_micros"] < 0
-                    or ledger["guard_state"] not in ("ok", "fail_closed")
-                ):
-                    unsafe("budget ledger is invalid")
-                sums = connection.execute(
-                    """SELECT
-                    coalesce(sum(CASE WHEN state='calling' THEN reserved_micros ELSE 0 END),0),
-                    coalesce(sum(CASE WHEN state='unknown' THEN reserved_micros ELSE 0 END),0),
-                    coalesce(sum(CASE WHEN state='settled' THEN actual_micros ELSE 0 END),0)
-                    FROM mobile_budget_calls"""
-                ).fetchone()
-                if (
-                    sums[0] != ledger["reserved_micros"]
-                    or sums[1] != ledger["unknown_micros"]
-                    or sums[2] != ledger["spent_micros"]
-                ):
-                    unsafe("budget ledger is inconsistent with calls")
-                guard_blocked = ledger["guard_state"] != "ok"
+            if (
+                sums[0] != ledger["reserved_micros"]
+                or sums[1] != ledger["unknown_micros"]
+                or sums[2] != ledger["spent_micros"]
+            ):
+                unsafe("budget ledger is inconsistent with calls")
+            guard_blocked = ledger["guard_state"] != "ok"
 
         print(" ".join(report))
         if guard_blocked:
