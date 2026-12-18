@@ -41,7 +41,7 @@ def migrated_without_043(tmp_path: Path, name: str = "mobile-042.sqlite3") -> Pa
             )"""
         )
         for migration in sorted(MIGRATIONS.glob("*.sql")):
-            if migration.name.startswith("043"):
+            if migration.name[:3] >= "043":
                 continue
             connection.executescript(migration.read_text(encoding="utf-8"))
             connection.execute(

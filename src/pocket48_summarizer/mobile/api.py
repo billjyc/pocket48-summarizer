@@ -355,7 +355,13 @@ def mobile_app(service: MobileService, auth: AuthService):
         profile = service.require_analysis()
         if data.options.highlights and not service.adapter.highlights:
             raise Problem(422, "unsupported_feature", "高光分析尚未启用")
-        return repo.create(user, key, data, profile)
+        return repo.create(
+            user,
+            key,
+            data,
+            profile,
+            one_job_gate_enabled=service.settings.mobile_single_job_gate_enabled,
+        )
 
     @app.post(
         "/analysis-jobs/{id}/highlight-runs",

@@ -121,6 +121,10 @@ class Settings(BaseSettings):
     ffprobe_path: str = "ffprobe"
     auth_required: bool = False
     mobile_api_enabled: bool = False
+    # G4-B durable one-shot job authorization gate. Off by default so normal
+    # mobile deployments keep existing behavior; the isolated G4-B execution
+    # profile sets it true.
+    mobile_single_job_gate_enabled: bool = False
     mobile_analysis_enabled: bool = False
     mobile_highlights_enabled: bool = False
     mobile_highlight_reanalysis_enabled: bool = False
