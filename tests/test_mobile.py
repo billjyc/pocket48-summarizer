@@ -968,3 +968,103 @@ async def test_highlight_pipeline(mobile, settings, scenario):
     assert await result() == latest
     assert not await service.worker.run_one()
     assert len(calls) == expected
+
+
+# G2 transport fault injection: upload-only mode, mock OSS, no job and no ASR.
+def _job_count(service):
+    with closing(service.repo.db.connect()) as c:
+        return c.execute("SELECT count(*) FROM mobile_jobs").fetchone()[0]
+
+
+def _upload_state(service, upload_id):
+    with closing(service.repo.db.connect()) as c:
+        return c.execute(
+            "SELECT state FROM mobile_uploads WHERE id=?", (upload_id,)
+        ).fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content-md5", "BBBBBBBBBBBBBBBBBBBBBB=="),
+        ("x-oss-meta-sha256", "0" * 64),
+        ("content-type", "audio/wav"),
+        ("x-oss-meta-upload-id", "up_other"),
+    ],
+)
+async def test_g2_object_mismatch_is_rejected_without_job(upload_only, field, value):
+    client, service = upload_only
+    grant = await reserve(client)
+    key = grant["object_key"]
+    service.store.put(key)
+    service.store.objects[key][field] = value
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    response = await client.post(path)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "object_mismatch"
+    assert _upload_state(service, grant["upload_id"]) == "rejected"
+    # Replaying a rejected upload never verifies it and never reaches OSS again.
+    heads = service.store.heads
+    assert (await client.post(path)).status_code == 410
+    assert service.store.heads == heads
+    assert _job_count(service) == 0
+    assert service.worker.adapter is None
+
+
+async def test_g2_size_mismatch_is_rejected(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    service.store.put(grant["object_key"], size=1)
+    response = await client.post(f"uploads/audio/{grant['upload_id']}/complete")
+    assert response.status_code == 422
+    assert _upload_state(service, grant["upload_id"]) == "rejected"
+    assert _job_count(service) == 0
+
+
+async def test_g2_missing_object_and_oss_outage_are_retryable(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    missing = await client.post(path)
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "upload_missing"
+    assert missing.json()["error"]["retryable"] is True
+    real_head = service.store.head
+
+    async def broken(key):
+        raise OSError("network down")
+
+    service.store.head = broken
+    outage = await client.post(path)
+    assert outage.status_code == 503
+    assert outage.json()["error"]["retryable"] is True
+    assert "network down" not in outage.text
+    assert _upload_state(service, grant["upload_id"]) == "issued"
+    service.store.head = real_head
+    service.store.put(grant["object_key"])
+    assert (await client.post(path)).status_code == 200
+    assert _upload_state(service, grant["upload_id"]) == "verified"
+    assert _job_count(service) == 0
+
+
+async def test_g2_complete_replay_is_idempotent_and_reads_oss_once(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    service.store.put(grant["object_key"])
+    path = f"uploads/audio/{grant['upload_id']}/complete"
+    first = (await client.post(path)).json()
+    second = (await client.post(path)).json()
+    assert first == second
+    assert service.store.heads == 1
+    assert _job_count(service) == 0
+
+
+async def test_g2_cancel_before_put_cleans_up_and_blocks_complete(upload_only):
+    client, service = upload_only
+    grant = await reserve(client)
+    path = f"uploads/audio/{grant['upload_id']}"
+    assert (await client.delete(path)).status_code == 204
+    service.store.put(grant["object_key"])
+    late = await client.post(path + "/complete")
+    assert late.status_code in (404, 410)
+    assert _job_count(service) == 0
