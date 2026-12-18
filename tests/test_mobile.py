@@ -397,17 +397,15 @@ async def test_safe_retry_budget_and_retention(mobile):
         raise StageFailure(True, safe_to_repeat=True)
 
     service.adapter.execute = temporary_failure
-    for delay in (6000, 31000):
-        assert await service.worker.run_one()
-        assert (await client.get(path)).json()["status"] == "queued"
-        assert not await service.worker.run_one()
-        now += delay
     assert await service.worker.run_one()
-    assert (await client.get(path)).json()["status"] == "failed"
+    failed = (await client.get(path)).json()
+    assert failed["status"] == "failed" and failed["error"]["retryable"]
+    assert not await service.worker.run_one()
     service.adapter.execute = original
     assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
-    for _ in range(4):
-        assert await service.worker.run_one()
+    for _ in range(6):
+        if not await service.worker.run_one():
+            break
     assert (await client.get(path)).json()["status"] == "completed"
     now += 31 * DAY
     await service.worker.cleanup()
@@ -690,9 +688,13 @@ async def test_real_mobile_analysis_with_mock_http(mobile, settings, mode):
         return
     assert await service.worker.run_one()
     if mode == "retry":
-        assert (await state())["status"] == "partial_failed"
-        assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
-        await service.worker.run_one()
+        status = await state()
+        assert status["status"] == "partial_failed"
+        assert status["error"]["code"] == "summary_invalid"
+        assert not status["error"]["retryable"]
+        assert (await client.post(path + "/retry", headers=KEY)).status_code == 409
+        assert sum(x.endswith("/chat/completions") for x in calls) == 1
+        return
     status = await state()
     assert status["status"] == "completed", status
     result = (await client.get(path + "/result")).json()
@@ -870,20 +872,26 @@ async def test_highlight_pipeline(mobile, settings, scenario):
         req["allow_paid_scan"] = True
         assert (await rerank(req)).status_code == 202
     assert await service.worker.run_one()
-    if scenario == "limited":
-        assert (await client.get(path)).json()["status"] == "queued"
-        now = service.repo.clock()
-        service.repo.clock = lambda: now + 10000
-        assert await service.worker.run_one()
     status = (await client.get(path)).json()
     snapshot = await result()
     assert snapshot["summary"]["overview"] == "概述"
-    if scenario in ("bad", "unknown", "unavailable", "deadline"):
+    if scenario in (
+        "bad",
+        "unknown",
+        "unavailable",
+        "deadline",
+        "limited",
+        "repair",
+    ):
         assert status["status"] == "partial_failed"
         assert status["error"]["code"] == (
-            "highlight_invalid" if scenario == "bad" else "highlight_outcome_unknown"
+            "highlight_rate_limited"
+            if scenario == "limited"
+            else "highlight_invalid"
+            if scenario in ("bad", "repair")
+            else "highlight_outcome_unknown"
         )
-        assert len(calls) == (6 if scenario == "bad" else 5)
+        assert len(calls) == 5
         assert "no_candidates" not in snapshot["warnings"]
         assert not status["error"]["retryable"]
         assert (await client.post(path + "/retry", headers=KEY)).status_code == 409
@@ -894,11 +902,14 @@ async def test_highlight_pipeline(mobile, settings, scenario):
                     "SELECT http_status,provider_request_id,failure_code FROM mobile_highlight_diagnostics"
                 )
             ]
+        assert len(observed) == 1
         if scenario == "bad":
-            assert observed == [(200, "provider_123", "reference_outside_block")] * 2
+            assert observed == [(200, "provider_123", "reference_outside_block")]
         elif scenario == "unavailable":
             assert observed == [(503, None, "http_error")]
-        else:
+        elif scenario == "limited":
+            assert observed == [(429, None, "http_error")]
+        elif scenario in ("unknown", "deadline"):
             assert observed == [(None, None, "timeout")]
         return
     assert status["status"] == "completed", status
@@ -927,7 +938,7 @@ async def test_highlight_pipeline(mobile, settings, scenario):
     assert updated["highlights"][0]["score"] > pick["score"]
     assert not updated["highlights"][0]["evidence_danmaku_ids"]
     assert (await rerank(req, "stale")).status_code == 409
-    expected = 6 if scenario in ("limited", "repair") else 5
+    expected = 5
     assert len(calls) == expected
     if scenario != "rank":
         return

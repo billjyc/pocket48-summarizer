@@ -407,21 +407,6 @@ class MobileWorker:
             modules = json.loads(row["modules_json"])
             warnings = json.loads(row["warnings_json"])
             error = None
-            if (
-                failure
-                and failure.retryable
-                and failure.safe_to_repeat
-                and attempt <= 2
-            ):
-                modules[MODULE[stage]] = "pending"
-                delay = (5000 if attempt == 1 else 30000) + secrets.randbelow(1000)
-                c.execute(
-                    """UPDATE mobile_jobs SET state='queued',modules_json=?,
-                    revision=revision+1,updated_ms=?,next_run_ms=?,lease_owner=NULL,lease_until_ms=NULL
-                    WHERE id=?""",
-                    (encode(modules), now, now + delay, jid),
-                )
-                return
             current = latest(c, jid) if stage == "highlighting" else None
             rerun = current and current["base_version"] > 0
             if stage == "summarizing" and inputs["normalizing"].get("count") == 0:

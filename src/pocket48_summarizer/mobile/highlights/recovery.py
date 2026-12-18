@@ -1,4 +1,9 @@
-"""Select independent work without replaying a possibly billed request."""
+"""Select independent work without replaying a possibly billed request.
+
+Every logical block may produce at most one provider request. Any block that
+already has a call row (done without payload, failed, calling or unknown) is
+terminal for dispatch purposes and is never sent again.
+"""
 
 from dataclasses import dataclass
 
@@ -12,28 +17,25 @@ class Pending:
 
 
 def classify(c, key, missing):
-    attempts = {}
-    frozen = set()
+    states = {}
     for i, state in c.execute(
         """SELECT block_no,state FROM mobile_highlight_calls
               WHERE job_id=? AND scan_digest=?""",
         key,
     ):
-        attempts[i] = attempts.get(i, 0) + 1
         if state in ("calling", "unknown"):
-            frozen.add(i)
-        elif state == "done":
-            # A lost successful payload cannot safely be regenerated.
-            attempts[i] = 2
+            states[i] = "unknown"
+        elif i not in states:
+            states[i] = state
     pending = Pending([], [], [], [])
     for i in missing:
-        if i in frozen:
-            pending.unknown.append(i)
-        elif i not in attempts:
+        state = states.get(i)
+        if state is None:
             pending.fresh.append(i)
-        elif attempts[i] == 1:
-            pending.retry.append(i)
+        elif state == "unknown":
+            pending.unknown.append(i)
         else:
+            # failed, or done without a cached payload: terminal, never replay.
             pending.exhausted.append(i)
     return pending
 
@@ -56,4 +58,4 @@ def can_resume(c, jid):
         )
     ]
     pending = classify(c, key, missing)
-    return bool(pending.fresh or pending.retry)
+    return bool(pending.fresh) and not pending.unknown and not pending.exhausted

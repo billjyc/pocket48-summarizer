@@ -14,15 +14,19 @@ from .repository import digest, encode
 from .schemas import Id, Model
 from .worker import StageFailure
 
-# Per-node token usage. Each node runs in its own task (asyncio.gather), so the response hook
-# adds to that node's dict only. Several requests (schema retries) are summed.
+# Per-node token usage and last HTTP status. Each node runs in its own task
+# (asyncio.gather), so the hook only touches that node's context.
 _usage: ContextVar[dict | None] = ContextVar("summary_usage", default=None)
+_status: ContextVar[int | None] = ContextVar("summary_status", default=None)
 _USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
 async def record_usage(response):
+    if not response.url.path.endswith("/chat/completions"):
+        return
+    _status.set(response.status_code)
     spent = _usage.get()
-    if spent is None or not response.url.path.endswith("/chat/completions"):
+    if spent is None:
         return
     await response.aread()
     try:
@@ -69,10 +73,9 @@ async def node(run, client, version, level, index, items):
                 raise StageFailure(False, code="plan_unavailable")
             if row["state"] == "done":
                 return json.loads(row["payload_json"]), None
-            if row["calls"] >= 3:
-                raise StageFailure(False, code="summary_budget_exceeded")
-            if row["state"] != "failed":
-                raise StageFailure(False, code="summary_outcome_unknown")
+            if row["state"] == "failed":
+                raise StageFailure(False, code="summary_invalid")
+            raise StageFailure(False, code="summary_outcome_unknown")
         if not c.execute(
             """UPDATE mobile_analysis_plans SET reserved_calls=reserved_calls+1,
             reserved_tokens=reserved_tokens+? WHERE job_id=? AND reserved_calls<96
@@ -80,10 +83,7 @@ async def node(run, client, version, level, index, items):
             (cost, run.jid, cost),
         ).rowcount:
             raise StageFailure(False, code="summary_budget_exceeded")
-        call_number = (row["calls"] if row else 0) + 1
-        call_key = (
-            f"summary:{run.jid}:v{version}:l{level}:n{index}:c{call_number}"
-        )
+        call_key = f"summary:{run.jid}:v{version}:l{level}:n{index}:c1"
         budget.reserve(
             c,
             settings,
@@ -95,8 +95,7 @@ async def node(run, client, version, level, index, items):
         )
         c.execute(
             """INSERT INTO mobile_summary_nodes(job_id,version,level,node_index,input_digest,
-            start_ms,end_ms,state,calls) VALUES(?,?,?,?,?,?,?,'calling',1)
-            ON CONFLICT(job_id,version,level,node_index) DO UPDATE SET state='calling',calls=calls+1""",
+            start_ms,end_ms,state,calls) VALUES(?,?,?,?,?,?,?,'calling',1)""",
             (
                 *args,
                 key,
@@ -124,6 +123,7 @@ async def node(run, client, version, level, index, items):
             budget.settle_key(c, call_key, actual, run.repo.clock())
 
     _usage.set({})
+    _status.set(None)
     try:
         answer = Outline.model_validate(
             await client.chat_json(
@@ -147,12 +147,15 @@ async def node(run, client, version, level, index, items):
         chapters.sort(key=lambda x: x["start_ms"])
         result = {"overview": answer.overview, "chapters": chapters}
     except (ValidationError, KeyError, ValueError, AppError) as exc:
-        unknown = isinstance(exc, AppError) and isinstance(
-            exc.__cause__, httpx.RequestError
+        status = _status.get()
+        unknown = (
+            (isinstance(exc, AppError) and isinstance(exc.__cause__, httpx.RequestError))
+            or isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.RequestError))
+            or (status is not None and status >= 500)
         )
         await run.db(save, "unknown" if unknown else "failed", None)
         raise StageFailure(
-            not unknown,
+            False,
             code="summary_outcome_unknown" if unknown else "summary_invalid",
         ) from exc
     await run.db(save, "done", result)

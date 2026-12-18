@@ -46,26 +46,50 @@ def checkpoint():
         yield db, blocks
 
 
+def _complete_prior(db, indices=(9, 11, 22)):
+    for i in indices:
+        db.execute(
+            "UPDATE mobile_highlight_blocks SET payload_json='[]' WHERE block_no=?", (i,)
+        )
+
+
 @pytest.mark.parametrize("frozen", ["unknown", "calling"])
-def test_recovery_only_schedules_independent_blocks(checkpoint, frozen):
+def test_prior_failed_or_frozen_blocks_are_terminal(checkpoint, frozen):
     db, blocks = checkpoint
     db.execute("UPDATE mobile_highlight_calls SET state=? WHERE block_no=22", (frozen,))
-    cached, todo = prepare(db, ("j", "scan"), blocks, [6000] * 43)
-    assert len(cached) == 21 and todo == [*range(24, 43), 9, 11]
-    assert can_resume(db, "j")
-    db.execute(
-        "UPDATE mobile_highlight_blocks SET payload_json='[]' WHERE block_no!=22"
-    )
-    assert not can_resume(db, "j")
-    with pytest.raises(StageFailure) as failure:
+    with pytest.raises(StageFailure) as error:
         prepare(db, ("j", "scan"), blocks, [6000] * 43)
-    assert failure.value.code == "highlight_outcome_unknown"
+    assert error.value.code == "highlight_outcome_unknown"
+    assert not can_resume(db, "j")
+    # Failed attempts are terminal even when unknown blocks are resolved.
+    _complete_prior(db, (22,))
+    with pytest.raises(StageFailure) as error:
+        prepare(db, ("j", "scan"), blocks, [6000] * 43)
+    assert error.value.code == "highlight_invalid"
+    assert not can_resume(db, "j")
+
+
+def test_only_fresh_blocks_are_eligible_and_done_without_payload_is_terminal(checkpoint):
+    db, blocks = checkpoint
+    _complete_prior(db)
+    cached, todo = prepare(db, ("j", "scan"), blocks, [6000] * 43)
+    assert len(cached) == 24 and todo == list(range(24, 43))
+    assert can_resume(db, "j")
+    # A successful call whose payload was lost must never be regenerated.
+    db.execute(
+        "UPDATE mobile_highlight_blocks SET payload_json=NULL WHERE block_no=0"
+    )
+    with pytest.raises(StageFailure) as error:
+        prepare(db, ("j", "scan"), blocks, [6000] * 43)
+    assert error.value.code == "highlight_invalid"
+    assert not can_resume(db, "j")
 
 
 def test_existing_budget_and_input_digests_are_enforced(checkpoint):
     db, blocks = checkpoint
+    _complete_prior(db)
     with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [25000] * 43)
+        prepare(db, ("j", "scan"), blocks, [40000] * 43)
     assert error.value.code == "highlight_budget_exceeded"
     blocks[0] = ("changed", {}, set())
     with pytest.raises(StageFailure) as error:
@@ -73,7 +97,7 @@ def test_existing_budget_and_input_digests_are_enforced(checkpoint):
     assert error.value.code == "plan_unavailable"
 
 
-async def test_slow_block_does_not_hold_other_slots():
+async def test_dispatch_drains_peers_and_stops_launching_after_failure():
     release = asyncio.Event()
     seen = []
     active = peak = 0
@@ -84,19 +108,21 @@ async def test_slow_block_does_not_hold_other_slots():
         active += 1
         peak = max(active, peak)
         try:
-            if i == 0:
+            if i == 1:
                 await asyncio.wait_for(release.wait(), 2)
-                raise StageFailure(False, code="highlight_outcome_unknown")
-            await asyncio.sleep(0)
-            if i == 2:
                 raise StageFailure(False, code="highlight_invalid")
-            if i == 8:
+            if i == 0:
+                await asyncio.sleep(0.02)
                 release.set()
+            await asyncio.sleep(0.03)
         finally:
             active -= 1
 
-    await dispatch(range(9), one)
-    assert sorted(seen) == list(range(9)) and peak == 3 and active == 0
+    with pytest.raises(StageFailure) as error:
+        await dispatch(range(9), one)
+    assert error.value.code == "highlight_invalid"
+    # Only the initial three slots were ever started; peers drained to completion.
+    assert sorted(seen) == [0, 1, 2] and peak == 3 and active == 0
 
 
 async def test_repeated_unknown_outcomes_pause_dispatch():

@@ -96,12 +96,11 @@ def prepare(c, key, blocks, costs):
     ).fetchone():
         raise StageFailure(False, code="highlight_outcome_unknown")
     pending = classify(c, key, missing)
-    missing = pending.fresh + pending.retry
-    if not missing:
-        if pending.unknown:
-            raise StageFailure(False, code="highlight_outcome_unknown")
-        if pending.exhausted:
-            raise StageFailure(False, code="highlight_invalid")
+    if pending.unknown:
+        raise StageFailure(False, code="highlight_outcome_unknown")
+    if pending.exhausted:
+        raise StageFailure(False, code="highlight_invalid")
+    missing = pending.fresh
     count, total = c.execute(
         "SELECT count(*),coalesce(sum(reserved),0) FROM mobile_highlight_calls WHERE job_id=?",
         (key[0],),
@@ -112,32 +111,31 @@ def prepare(c, key, blocks, costs):
 
 
 async def dispatch(indices, one):
-    """Keep three slots busy, drain peers on global errors, stop on repeated outages."""
+    """Run each block at most once with three slots, drain active peers on failure."""
     todo = iter(indices)
     active = set()
-    unknown = 0
+    failure = None
     try:
         while True:
-            while len(active) < 3:
+            while failure is None and len(active) < 3:
                 index = next(todo, None)
                 if index is None:
                     break
                 active.add(asyncio.create_task(one(index)))
             if not active:
-                return
+                break
             done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 active.remove(task)
                 try:
                     task.result()
-                except StageFailure as exc:
-                    if exc.code == "highlight_invalid":
-                        continue
-                    if exc.code != "highlight_outcome_unknown":
-                        raise
-                    unknown += 1
-                    if unknown >= 3:
-                        raise StageFailure(False, code=exc.code) from exc
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
+        if failure is not None:
+            raise failure
     except asyncio.CancelledError:
         for task in active:
             task.cancel()
@@ -201,11 +199,11 @@ async def scan(adapter, run, record, blocks):
                 args,
             )
         ]
-        if any(state != "failed" for state in states):
-            raise StageFailure(False, code="highlight_outcome_unknown")
-        attempt = len(states) + 1
-        if attempt > 2:
-            raise StageFailure(False, code="highlight_budget_exceeded")
+        if states:
+            if any(state in ("calling", "unknown") for state in states):
+                raise StageFailure(False, code="highlight_outcome_unknown")
+            raise StageFailure(False, code="highlight_invalid")
+        attempt = 1
         call_key = (
             f"highlight:{run.jid}:{key[1]}:b{i}:a{attempt}:r{record['run_no']}"
         )
@@ -316,15 +314,11 @@ async def scan(adapter, run, record, blocks):
                 )
                 if unknown:
                     raise StageFailure(False, code="highlight_outcome_unknown") from exc
-                if http_status not in (200, 429):
-                    raise StageFailure(False, code="highlight_request_failed") from exc
                 if http_status == 429:
-                    raise StageFailure(
-                        attempt < 2, safe_to_repeat=True, code="highlight_rate_limited"
-                    ) from exc
-                if attempt >= 2:
-                    raise StageFailure(False, code="highlight_invalid") from exc
-                return
+                    raise StageFailure(False, code="highlight_rate_limited") from exc
+                if http_status != 200:
+                    raise StageFailure(False, code="highlight_request_failed") from exc
+                raise StageFailure(False, code="highlight_invalid") from exc
             await run.db(
                 finish,
                 i,
@@ -338,26 +332,27 @@ async def scan(adapter, run, record, blocks):
                 None,
             )
 
-        for cycle in range(3):
-            failures = await run.db(previous_failures) if use_indices else {}
-            requests = [
-                request_for(block, failures.get(i)) if use_indices else None
-                for i, block in enumerate(blocks)
-            ]
-            costs = [
-                overhead + len(req.system.encode()) + len(req.payload.encode())
-                if req
-                else overhead + len(SYSTEM.encode()) + len(blocks[i][0].encode())
-                for i, req in enumerate(requests)
-            ]
-            cached, missing = await run.db(prepare, key, blocks, costs)
-            if not missing:
-                return [event for i in range(len(blocks)) for event in cached[i]]
-            if not record["paid"] or cycle == 2:
-                raise StageFailure(False, code="plan_unavailable")
-            if cycle:
-                await asyncio.sleep(1)
-            await dispatch(missing, one)
+        failures = await run.db(previous_failures) if use_indices else {}
+        requests = [
+            request_for(block, failures.get(i)) if use_indices else None
+            for i, block in enumerate(blocks)
+        ]
+        costs = [
+            overhead + len(req.system.encode()) + len(req.payload.encode())
+            if req
+            else overhead + len(SYSTEM.encode()) + len(blocks[i][0].encode())
+            for i, req in enumerate(requests)
+        ]
+        cached, missing = await run.db(prepare, key, blocks, costs)
+        if not missing:
+            return [event for i in range(len(blocks)) for event in cached[i]]
+        if not record["paid"]:
+            raise StageFailure(False, code="plan_unavailable")
+        await dispatch(missing, one)
+        cached, missing = await run.db(prepare, key, blocks, costs)
+        if missing:
+            raise StageFailure(False, code="highlight_invalid")
+        return [event for i in range(len(blocks)) for event in cached[i]]
 
 
 async def highlight(adapter, run, plan):
