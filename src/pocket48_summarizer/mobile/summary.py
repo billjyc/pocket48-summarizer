@@ -33,6 +33,8 @@ async def record_usage(response):
         data = response.json().get("usage") or {}
     except (ValueError, AttributeError):
         return
+    if not isinstance(data, dict):
+        return
     for key in _USAGE_KEYS:
         if type(data.get(key)) is int:
             spent[key] = spent.get(key, 0) + data[key]

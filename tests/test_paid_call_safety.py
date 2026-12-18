@@ -67,7 +67,18 @@ class AsyncTransport(httpx.AsyncBaseTransport):
         return await self.handler(request)
 
 
-def _llm(request, answer, *, usage=(60, 21), finish_reason="stop", status=200):
+_UNSET = object()
+
+
+def _llm(
+    request,
+    answer,
+    *,
+    usage=(60, 21),
+    raw_usage=_UNSET,
+    finish_reason="stop",
+    status=200,
+):
     if status != 200:
         return httpx.Response(status, json={}, request=request)
     content = answer if isinstance(answer, str) else json.dumps(answer)
@@ -79,7 +90,9 @@ def _llm(request, answer, *, usage=(60, 21), finish_reason="stop", status=200):
             }
         ]
     }
-    if usage is not None:
+    if raw_usage is not _UNSET:
+        body["usage"] = raw_usage
+    elif usage is not None:
         body["usage"] = {
             "prompt_tokens": usage[0],
             "completion_tokens": usage[1],
@@ -101,6 +114,7 @@ class Provider:
         ]
         self.remote_calls = 0
         self.remote_first_503 = False
+        self.transcription_error = None
         self.summary_responder = None
         self.highlight_responder = None
         self.transport = AsyncTransport(self.handle)
@@ -110,6 +124,8 @@ class Provider:
         self.calls.append(path)
         if path.endswith("/transcription"):
             self.transcriptions += 1
+            if self.transcription_error is not None:
+                raise self.transcription_error
             return httpx.Response(
                 200,
                 json={"output": {"task_id": "remote1", "task_status": "PENDING"}},
@@ -605,6 +621,271 @@ async def test_mobile_llm_requests_use_provider_enforced_max_completion_tokens(p
     # Summary/highlight reservations use requested max_completion_tokens + 10 tolerance.
     assert snap["ledger"]["spent_micros"] > 0
     assert snap["ledger"]["spent_micros"] < 1_000_000
+
+
+def _summary_answer(rows):
+    return {
+        "overview": "概述",
+        "chapters": [
+            {"title": "介绍", "description": "示例", "evidence": [rows[0]["id"]]}
+        ],
+    }
+
+
+def _highlight_answer(rows):
+    main = next(r["id"] for r in rows if r.get("main"))
+    return {
+        "events": [
+            {
+                "title": "问答",
+                "category": "interaction",
+                "reason": "回答",
+                "refs": [main],
+                "has_setup": True,
+                "has_outcome": True,
+                "interest": 3,
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "usage_mode",
+    ["missing_usage", "usage_wrong_type", "field_wrong_type", "missing_completion"],
+)
+@pytest.mark.parametrize("target", ["summary", "highlight"])
+async def test_missing_or_invalid_usage_freezes_budget_and_never_resends(
+    paid, target, usage_mode
+):
+    client, service, settings, provider, store, repository = paid
+
+    def usage_kwargs():
+        if usage_mode == "missing_usage":
+            return {"usage": None}
+        if usage_mode == "usage_wrong_type":
+            return {"raw_usage": "invalid"}
+        if usage_mode == "field_wrong_type":
+            return {
+                "raw_usage": {
+                    "prompt_tokens": "60",
+                    "completion_tokens": 21,
+                    "total_tokens": 81,
+                }
+            }
+        return {"raw_usage": {"prompt_tokens": 60, "total_tokens": 81}}
+
+    if target == "summary":
+
+        async def responder(request, rows):
+            return _llm(request, _summary_answer(rows), **usage_kwargs())
+
+        provider.summary_responder = responder
+    else:
+
+        async def responder(request, rows):
+            return _llm(request, _highlight_answer(rows), **usage_kwargs())
+
+        provider.highlight_responder = responder
+
+    path = await _create(client, service, highlights=target == "highlight")
+    await _run(service, 5)
+    status = (await client.get(path)).json()
+    assert status["status"] == "completed"
+    assert provider.transcriptions == 1
+    assert provider.summaries == 1
+    if target == "summary":
+        assert provider.highlights == 0
+        assert provider.calls.count("/v1/chat/completions") == 1
+    else:
+        assert provider.highlights == 1
+        assert provider.calls.count("/v1/chat/completions") == 2
+    with closing(service.repo.db.connect()) as db:
+        if target == "summary":
+            nodes = db.execute("SELECT state FROM mobile_summary_nodes").fetchall()
+            assert [r[0] for r in nodes] == ["done"]
+            calls = db.execute(
+                "SELECT stage,state FROM mobile_budget_calls ORDER BY id"
+            ).fetchall()
+            assert [tuple(r) for r in calls] == [
+                ("asr", "settled"),
+                ("summary", "unknown"),
+            ]
+        else:
+            calls = db.execute(
+                "SELECT state FROM mobile_highlight_calls"
+            ).fetchall()
+            assert [r[0] for r in calls] == ["done"]
+            cached = db.execute(
+                "SELECT count(*) FROM mobile_highlight_blocks WHERE payload_json IS NOT NULL"
+            ).fetchone()[0]
+            assert cached >= 1
+            budget_rows = db.execute(
+                "SELECT stage,state FROM mobile_budget_calls ORDER BY id"
+            ).fetchall()
+            assert [tuple(r) for r in budget_rows] == [
+                ("asr", "settled"),
+                ("summary", "settled"),
+                ("highlight", "unknown"),
+            ]
+    snap = _assert_budget_consistent(service.repo.db)
+    ledger = snap["ledger"]
+    target_row = [c for c in snap["calls"] if c["stage"] == target]
+    assert len(target_row) == 1
+    assert target_row[0]["state"] == "unknown"
+    assert target_row[0]["actual_micros"] is None
+    assert ledger["reserved_micros"] == 0
+    assert ledger["unknown_micros"] == target_row[0]["reserved_micros"]
+    asr_actual = budget.asr_actual_micros(settings, 901_000)
+    if target == "summary":
+        assert ledger["spent_micros"] == asr_actual
+    else:
+        assert ledger["spent_micros"] > asr_actual
+    # Repeated worker execution / retry never re-contacts the provider or releases unknown.
+    unknown_before = ledger["unknown_micros"]
+    before = list(provider.calls)
+    assert not await service.worker.run_one()
+    assert (
+        await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})
+    ).status_code == 409
+    assert provider.calls == before
+    again = _assert_budget_consistent(service.repo.db)
+    assert again["ledger"]["unknown_micros"] == unknown_before
+    assert again["ledger"]["reserved_micros"] == 0
+
+
+@pytest.mark.parametrize("target", ["summary", "highlight"])
+async def test_generic_transport_error_is_unknown_and_never_resends(paid, target):
+    client, service, settings, provider, store, repository = paid
+
+    async def failing(request, rows):
+        raise httpx.ConnectError("connection refused")
+
+    if target == "summary":
+        provider.summary_responder = failing
+    else:
+        provider.highlight_responder = failing
+    path = await _create(client, service, highlights=target == "highlight")
+    await _run(service, 4)
+    status = (await client.get(path)).json()
+    assert status["status"] == "partial_failed"
+    assert status["error"]["code"] == (
+        "summary_outcome_unknown"
+        if target == "summary"
+        else "highlight_outcome_unknown"
+    )
+    assert not status["error"]["retryable"]
+    assert provider.transcriptions == 1
+    assert provider.calls.count("/v1/chat/completions") == (
+        1 if target == "summary" else 2
+    )
+    with closing(service.repo.db.connect()) as db:
+        if target == "summary":
+            rows = db.execute("SELECT state FROM mobile_summary_nodes").fetchall()
+            assert [r[0] for r in rows] == ["unknown"]
+        else:
+            rows = db.execute("SELECT state FROM mobile_highlight_calls").fetchall()
+            assert [r[0] for r in rows] == ["unknown"]
+    snap = _assert_budget_consistent(service.repo.db)
+    target_row = [c for c in snap["calls"] if c["stage"] == target]
+    assert len(target_row) == 1 and target_row[0]["state"] == "unknown"
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] == target_row[0]["reserved_micros"]
+    before = list(provider.calls)
+    assert not await service.worker.run_one()
+    assert (
+        await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})
+    ).status_code == 409
+    assert provider.calls == before
+    assert _assert_budget_consistent(service.repo.db)["ledger"]["unknown_micros"] == snap["ledger"]["unknown_micros"]
+
+
+async def test_asr_unknown_submit_without_remote_id_survives_restart_without_resubmit(paid):
+    client, service, settings, provider, store, repository = paid
+    provider.transcription_error = httpx.ConnectError("connection refused")
+    clock = [service.repo.clock()]
+    service.repo.clock = lambda: clock[0]
+    path = await _create(client, service, highlights=False)
+    assert await service.worker.run_one()
+    status = (await client.get(path)).json()
+    assert status["status"] == "failed"
+    assert status["error"]["code"] == "remote_outcome_unknown"
+    assert not status["error"]["retryable"]
+    assert provider.transcriptions == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("unknown", None)
+    snap = _assert_budget_consistent(service.repo.db)
+    asr = [c for c in snap["calls"] if c["stage"] == "asr"]
+    assert len(asr) == 1 and asr[0]["state"] == "unknown"
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] == asr[0]["reserved_micros"]
+    assert snap["ledger"]["spent_micros"] == 0
+    # Worker restart and recovery must not release unknown or submit a second ASR task.
+    clock[0] += 100_000
+    budget.recover_after_restart(service.repo.db, clock[0])
+    restarted = MobileWorker(settings, service.repo, service.store, service.worker.adapter)
+    assert not await restarted.run_one()
+    assert provider.transcriptions == 1
+    assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
+    again = _assert_budget_consistent(service.repo.db)
+    assert again["ledger"]["unknown_micros"] == snap["ledger"]["unknown_micros"]
+    assert again["ledger"]["reserved_micros"] == 0
+    assert again["ledger"]["spent_micros"] == 0
+
+
+async def test_asr_worker_restart_resumes_same_remote_task_without_new_submission(paid):
+    client, service, settings, provider, store, repository = paid
+    original_handle = provider.handle
+    remote_entered = asyncio.Event()
+    remote_gets = 0
+
+    async def handler(request):
+        nonlocal remote_gets
+        if request.url.path.endswith("/remote1"):
+            remote_gets += 1
+            if remote_gets == 1:
+                remote_entered.set()
+                await asyncio.Event().wait()
+        return await original_handle(request)
+
+    provider.transport = AsyncTransport(handler)
+    service.worker.adapter.transport = provider.transport
+    clock = [service.repo.clock()]
+    service.repo.clock = lambda: clock[0]
+    path = await _create(client, service, highlights=False)
+    task = asyncio.create_task(service.worker.run_one())
+    await asyncio.wait_for(remote_entered.wait(), 5)
+    assert provider.transcriptions == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("submitted", "remote1")
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snap = _assert_budget_consistent(service.repo.db)
+    assert snap["ledger"]["reserved_micros"] > 0 and snap["ledger"]["unknown_micros"] == 0
+    clock[0] += 100_000
+    budget.recover_after_restart(service.repo.db, clock[0])
+    mid = _assert_budget_consistent(service.repo.db)
+    assert mid["ledger"]["reserved_micros"] > 0 and mid["ledger"]["unknown_micros"] == 0
+    restarted = MobileWorker(settings, service.repo, service.store, service.worker.adapter)
+    for _ in range(5):
+        if not await restarted.run_one():
+            break
+    assert (await client.get(path)).json()["status"] == "completed"
+    assert provider.transcriptions == 1
+    assert remote_gets == 2
+    assert provider.summaries == 1
+    final = _assert_budget_consistent(service.repo.db)
+    asr = [c for c in final["calls"] if c["stage"] == "asr"]
+    assert len(asr) == 1 and asr[0]["state"] == "settled"
+    assert final["ledger"]["reserved_micros"] == 0
+    assert not await restarted.run_one()
+    assert provider.transcriptions == 1
 
 
 async def test_app_recovery_and_duplicate_actions_do_not_issue_new_requests(paid):
