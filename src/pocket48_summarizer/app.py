@@ -192,4 +192,14 @@ def create_app(
     return app
 
 
-app = create_app()
+def __getattr__(name: str):
+    """Lazily build the ASGI app when ``pocket48_summarizer.app:app`` is resolved.
+
+    Importing this module (tests, workers, type checks) must never initialize a
+    database or read ``.env``. Production ``pocket48-summarizer`` CLI passes an
+    explicit Settings into create_app(); uvicorn's ``module:app`` access still
+    works through this lazy attribute.
+    """
+    if name == "app":
+        return create_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

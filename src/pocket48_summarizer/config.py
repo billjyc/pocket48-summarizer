@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import shutil
 from pathlib import Path
@@ -90,7 +91,9 @@ class AdditionalRoomVoiceTarget(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # POCKET48_ENV_FILE lets the test harness point at an empty env file
+        # before any module imports; production keeps the default ".env".
+        env_file=os.environ.get("POCKET48_ENV_FILE", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
