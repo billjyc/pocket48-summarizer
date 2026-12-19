@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import textwrap
 from contextlib import closing
 from pathlib import Path
 
@@ -879,7 +881,7 @@ async def test_generic_transport_error_is_unknown_and_never_resends(paid, target
 
 async def test_asr_unknown_submit_without_remote_id_survives_restart_without_resubmit(paid):
     client, service, settings, provider, _store, _repository = paid
-    provider.transcription_error = httpx.ConnectError("connection refused")
+    provider.transcription_error = httpx.ReadTimeout("response timeout after submit")
     clock = [service.repo.clock()]
     service.repo.clock = lambda: clock[0]
     path = await _create(client, service, highlights=False)
@@ -964,6 +966,379 @@ async def test_asr_worker_restart_resumes_same_remote_task_without_new_submissio
     assert final["ledger"]["reserved_micros"] == 0
     assert not await restarted.run_one()
     assert provider.transcriptions == 1
+
+
+def _hanging_asr_transport(provider, entered):
+    original_handle = provider.handle
+    counter = {"transcriptions": 0}
+
+    async def handler(request):
+        if request.url.path.endswith("/transcription"):
+            counter["transcriptions"] += 1
+            provider.transcriptions = counter["transcriptions"]
+            provider.calls.append(request.url.path)
+            entered.set()
+            await asyncio.Event().wait()
+        return await original_handle(request)
+
+    return AsyncTransport(handler), counter
+
+
+# 以下两个测试限定在进程内协程范围：stop() 模拟 Worker 优雅停止路径，
+# run_one().cancel() 模拟进程内任务丢失；它们不能证明操作系统级 SIGTERM/SIGKILL。
+# 真实子进程信号覆盖见 test_worker_process_signal_during_asr_submit_*。
+async def test_worker_graceful_stop_during_asr_submit_recovers_unknown_without_resubmit(paid):
+    """In-process graceful stop (worker.stop) during ASR submit; not an OS signal test."""
+    client, service, settings, provider, _store, _repository = paid
+    entered = asyncio.Event()
+    transport, counter = _hanging_asr_transport(provider, entered)
+    provider.transport = transport
+    service.worker.adapter.transport = transport
+    clock = [service.repo.clock()]
+    service.repo.clock = lambda: clock[0]
+    path = await _create(client, service, highlights=False)
+
+    await service.worker.start()
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with closing(service.repo.db.connect()) as db:
+            stage = db.execute(
+                "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+            ).fetchone()
+        assert tuple(stage) == ("submitting", None)
+        assert _assert_budget_consistent(service.repo.db)["ledger"]["reserved_micros"] > 0
+        await service.worker.stop()
+    finally:
+        await service.worker.stop()
+
+    assert counter["transcriptions"] == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("submitting", None)
+
+    clock[0] += 100_000
+    restarted = MobileWorker(settings, service.repo, service.store, service.worker.adapter)
+    await restarted.start()
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                status = (await client.get(path)).json()
+                if status["status"] == "failed":
+                    break
+                await asyncio.sleep(0.025)
+    finally:
+        await restarted.stop()
+
+    assert status["error"]["code"] == "remote_outcome_unknown"
+    assert status["error"]["retryable"] is False
+    assert counter["transcriptions"] == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("unknown", None)
+    assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
+    snap = _assert_budget_consistent(service.repo.db)
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] > 0
+    assert not await restarted.run_one()
+    assert counter["transcriptions"] == 1
+
+
+async def test_worker_killed_during_asr_submit_recovers_unknown_without_resubmit(paid):
+    """In-process abrupt task cancellation during ASR submit; not an OS SIGKILL test."""
+    client, service, settings, provider, _store, _repository = paid
+    entered = asyncio.Event()
+    transport, counter = _hanging_asr_transport(provider, entered)
+    provider.transport = transport
+    service.worker.adapter.transport = transport
+    clock = [service.repo.clock()]
+    service.repo.clock = lambda: clock[0]
+    path = await _create(client, service, highlights=False)
+
+    task = asyncio.create_task(service.worker.run_one())
+    await asyncio.wait_for(entered.wait(), 5)
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("submitting", None)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert counter["transcriptions"] == 1
+
+    clock[0] += 100_000
+    budget.recover_after_restart(service.repo.db, clock[0])
+    restarted = MobileWorker(settings, service.repo, service.store, service.worker.adapter)
+    assert await restarted.run_one()
+    status = (await client.get(path)).json()
+    assert status["status"] == "failed"
+    assert status["error"]["code"] == "remote_outcome_unknown"
+    assert status["error"]["retryable"] is False
+    assert counter["transcriptions"] == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("unknown", None)
+    assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
+    snap = _assert_budget_consistent(service.repo.db)
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] > 0
+    assert not await restarted.run_one()
+    assert counter["transcriptions"] == 1
+
+
+_WORKER_CHILD_SCRIPT = textwrap.dedent(
+    """
+    import asyncio
+    import json
+    import os
+    import sys
+    from contextlib import closing
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import httpx
+
+    from pocket48_summarizer import worker_cli
+    from pocket48_summarizer.config import Settings
+    from pocket48_summarizer.db import Database
+    from pocket48_summarizer.mobile.analysis import MobileAnalysis
+    from pocket48_summarizer.mobile.repository import MobileRepository
+    from pocket48_summarizer.mobile.worker import MobileWorker
+
+    data_dir, database_name, maintenance_dir, marker, call_marker = sys.argv[1:6]
+    settings = Settings(
+        _env_file=None,
+        data_dir=Path(data_dir),
+        database_name=database_name,
+        maintenance_dir=Path(maintenance_dir),
+        ffmpeg_path=sys.executable,
+        enable_worker=False,
+        aliyun_access_key_id="test-id",
+        aliyun_access_key_secret="test-secret",
+        aliyun_oss_endpoint="https://oss-cn-beijing.aliyuncs.com",
+        aliyun_oss_bucket="test-bucket",
+        dashscope_api_key="test-dashscope",
+        llm_base_url="https://llm.example/v1",
+        llm_api_key="test-llm",
+        llm_model="test-model",
+        external_retry_attempts=1,
+        mobile_api_enabled=True,
+        auth_required=True,
+        mobile_oss_verified=True,
+        mobile_oss_region="cn-beijing",
+        mobile_analysis_enabled=True,
+        worker_mode="mobile",
+    )
+    settings.prepare_directories()
+    database = Database(settings.database_path)
+    database.initialize()
+
+    class Store:
+        def sign_read(self, key):
+            return "https://media.example.invalid/test"
+
+        async def head(self, key):
+            with closing(database.connect()) as c:
+                row = c.execute(
+                    "SELECT u.id, u.size_bytes, u.created_ms, j.audio_json "
+                    "FROM mobile_uploads u JOIN mobile_jobs j ON j.upload_id=u.id "
+                    "WHERE u.object_key=?",
+                    (key,),
+                ).fetchone()
+            if not row:
+                return None
+            audio = json.loads(row["audio_json"])
+            return {
+                "content-length": str(row["size_bytes"]),
+                "x-oss-meta-upload-id": row["id"],
+                "x-oss-meta-sha256": audio["audio_sha256"],
+                "content-type": "audio/mp4",
+            }
+
+        async def delete(self, key):
+            pass
+
+    store = Store()
+    adapter = MobileAnalysis(settings, store)
+    marker_path = Path(marker)
+    call_marker_path = Path(call_marker)
+
+    async def handler(request):
+        if request.url.path.endswith("/transcription"):
+            with call_marker_path.open("a", encoding="utf-8") as f:
+                f.write(str(os.getpid()) + "\\n")
+            if not marker_path.exists():
+                marker_path.write_text(str(os.getpid()), encoding="utf-8")
+                await asyncio.Event().wait()
+            return httpx.Response(503, json={}, request=request)
+        return httpx.Response(500, json={}, request=request)
+
+    adapter.transport = httpx.MockTransport(handler)
+    worker = MobileWorker(settings, MobileRepository(database), store, adapter)
+    worker_cli.create_mobile_service = lambda s, d: SimpleNamespace(worker=worker)
+    try:
+        asyncio.run(worker_cli.run_worker(settings, mode="mobile"))
+    except KeyboardInterrupt:
+        pass
+    """
+)
+
+
+def _child_env() -> dict[str, str]:
+    root = Path(__file__).parents[1]
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "PYTHONPATH": str(root / "src"),
+        "PYTHONUNBUFFERED": "1",
+    }
+
+
+async def _wait_for_file(path: Path, proc, log_path: Path, timeout: float = 10.0) -> str:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+        if proc.returncode is not None:
+            raise AssertionError(
+                f"worker exited early rc={proc.returncode}: {log_path.read_text(errors='replace')}"
+            )
+        await asyncio.sleep(0.05)
+    proc.kill()
+    await proc.wait()
+    raise AssertionError(f"marker timeout: {log_path.read_text(errors='replace')}")
+
+
+async def _wait_for_job_failed(service, job_id: str, proc, log_path: Path, timeout: float = 10.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        with closing(service.repo.db.connect()) as c:
+            row = c.execute("SELECT state FROM mobile_jobs WHERE id=?", (job_id,)).fetchone()
+        if row and row[0] == "failed":
+            return
+        if proc.returncode is not None:
+            raise AssertionError(
+                f"worker exited early rc={proc.returncode}: {log_path.read_text(errors='replace')}"
+            )
+        await asyncio.sleep(0.05)
+    proc.kill()
+    await proc.wait()
+    raise AssertionError(f"job did not fail: {log_path.read_text(errors='replace')}")
+
+
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGKILL"])
+async def test_worker_process_signal_during_asr_submit_recovers_unknown_without_resubmit(
+    paid, tmp_path, signal_name
+):
+    """Real OS process signal while ASR submit is in flight (provider transport mocked)."""
+    client, service, settings, _provider, _store, _repository = paid
+    path = await _create(client, service, highlights=False)
+    job_id = path.rsplit("/", 1)[-1]
+    script = tmp_path / "worker_child.py"
+    script.write_text(_WORKER_CHILD_SCRIPT, encoding="utf-8")
+    marker = tmp_path / "submit_in_flight"
+    call_marker = tmp_path / "provider_submit_calls"
+    data_dir = str(settings.data_dir)
+    maintenance_dir = str(settings.maintenance_dir or settings.data_dir)
+    args = [data_dir, settings.database_name, maintenance_dir, str(marker), str(call_marker)]
+
+    log1 = tmp_path / "worker1.log"
+    log2 = tmp_path / "worker2.log"
+    proc1 = proc2 = None
+    try:
+        with log1.open("ab") as out1:
+            proc1 = await asyncio.create_subprocess_exec(
+                sys.executable,
+                str(script),
+                *args,
+                cwd=str(tmp_path),
+                env=_child_env(),
+                stdout=out1,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        await _wait_for_file(marker, proc1, log1)
+        with closing(service.repo.db.connect()) as c:
+            stage = c.execute(
+                "SELECT submit_state,remote_id FROM mobile_stages WHERE job_id=? AND stage='transcribing'",
+                (job_id,),
+            ).fetchone()
+            ledger_row = c.execute(
+                "SELECT reserved_micros,unknown_micros,spent_micros FROM mobile_budget WHERE id=1"
+            ).fetchone()
+        assert tuple(stage) == ("submitting", None)
+        assert ledger_row[0] > 0 and ledger_row[1] == 0 and ledger_row[2] == 0
+        reserved_before_signal = ledger_row[0]
+        assert call_marker.read_text(encoding="utf-8").count("\n") == 1
+
+        if signal_name == "SIGTERM":
+            proc1.terminate()
+            expected_rc = 0
+        else:
+            proc1.kill()
+            expected_rc = -9
+        await asyncio.wait_for(proc1.wait(), 10)
+        assert proc1.returncode == expected_rc, log1.read_text(errors="replace")
+        proc1 = None
+
+        # Abrupt death leaves stage submitting + budget calling; a real restart must recover
+        # fail-closed to UNKNOWN without another provider submission.
+        with closing(service.repo.db.connect()) as c:
+            stage = c.execute(
+                "SELECT submit_state,remote_id FROM mobile_stages WHERE job_id=? AND stage='transcribing'",
+                (job_id,),
+            ).fetchone()
+            assert tuple(stage) == ("submitting", None)
+            c.execute("UPDATE mobile_slots SET lease_until_ms=0 WHERE id=1")
+            c.execute("UPDATE mobile_jobs SET lease_until_ms=0 WHERE id=?", (job_id,))
+            c.commit()
+
+        with log2.open("ab") as out2:
+            proc2 = await asyncio.create_subprocess_exec(
+                sys.executable,
+                str(script),
+                *args,
+                cwd=str(tmp_path),
+                env=_child_env(),
+                stdout=out2,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        await _wait_for_job_failed(service, job_id, proc2, log2)
+        proc2.terminate()
+        await asyncio.wait_for(proc2.wait(), 10)
+        assert proc2.returncode == 0, log2.read_text(errors="replace")
+        proc2 = None
+
+        status = (await client.get(path)).json()
+        assert status["status"] == "failed"
+        assert status["error"]["code"] == "remote_outcome_unknown"
+        assert status["error"]["retryable"] is False
+        with closing(service.repo.db.connect()) as c:
+            stage = c.execute(
+                "SELECT submit_state,remote_id FROM mobile_stages WHERE job_id=? AND stage='transcribing'",
+                (job_id,),
+            ).fetchone()
+        assert tuple(stage) == ("unknown", None)
+        # Restarted process never called /transcription again.
+        assert call_marker.read_text(encoding="utf-8").count("\n") == 1
+        snap = _assert_budget_consistent(service.repo.db)
+        assert snap["ledger"]["reserved_micros"] == 0
+        assert snap["ledger"]["unknown_micros"] == reserved_before_signal
+        assert snap["ledger"]["spent_micros"] == 0
+        asr = [c for c in snap["calls"] if c["stage"] == "asr"]
+        assert len(asr) == 1 and asr[0]["state"] == "unknown"
+        assert asr[0]["reserved_micros"] == snap["ledger"]["unknown_micros"]
+        assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
+    finally:
+        for proc in (proc1, proc2):
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
 
 async def test_app_recovery_and_duplicate_actions_do_not_issue_new_requests(paid):

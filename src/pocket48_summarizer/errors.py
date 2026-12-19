@@ -33,3 +33,12 @@ class ProviderRejectedError(ExternalServiceError):
     http_status: int = 0
     provider_code: str = ""
     task_id_present: bool = False
+
+
+class ProviderRequestNotSentError(ExternalServiceError):
+    """The HTTP request was definitely never sent (DNS/connect/pool/protocol before send).
+
+    This is structured evidence of non-acceptance: no remote task can have been created.
+    Exceptions that may happen after bytes were written (read/write errors/timeouts,
+    remote protocol errors, malformed responses) must stay ExternalServiceError/unknown.
+    """
