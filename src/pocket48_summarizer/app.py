@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -9,6 +8,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from . import logsafe
 from .annual_report import AnnualReportRepository
 from .auth import AuthRepository, AuthService
 from .clients.member_catalog import MemberCatalogClient
@@ -188,7 +188,8 @@ def create_app(
             status_code=status,
         )
 
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # Issue #52：无论通过 CLI 还是 uvicorn 入口构建应用，API 进程都启用日志脱敏。
+    logsafe.install()
     return app
 
 
