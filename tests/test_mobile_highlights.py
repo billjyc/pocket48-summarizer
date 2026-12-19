@@ -219,7 +219,7 @@ def test_budget_includes_prior_calls_and_unknown_blocks():
         db.executescript(sql.read_text())
         blocks = windows(rows(1))
         db.execute(
-            "INSERT INTO mobile_highlight_calls VALUES('job','previous',0,1,1,1,'done',599999,0,0,NULL)"
+            "INSERT INTO mobile_highlight_calls VALUES('job','previous',0,1,1,1,'done',1199999,0,0,NULL)"
         )
         with pytest.raises(StageFailure) as exc:
             prepare(db, ("job", "next"), blocks, [2])

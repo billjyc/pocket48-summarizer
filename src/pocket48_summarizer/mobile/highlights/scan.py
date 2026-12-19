@@ -21,6 +21,10 @@ from .storage import SYSTEM, config, initial, mapped
 _http_status = ContextVar("highlight_status", default=None)
 _request_id = ContextVar("highlight_request_id", default=None)
 _usage = ContextVar("highlight_usage", default=None)
+# Reasoning tokens count toward max_completion_tokens; 1536 truncated both R2 blocks.
+HIGHLIGHT_MAX_OUTPUT_TOKENS = 8192
+# Keep the 64-block job cap reachable with the raised per-block output reservation.
+HIGHLIGHT_MAX_RESERVED_TOKENS = 1_200_000
 
 
 async def usage(response):
@@ -105,7 +109,10 @@ def prepare(c, key, blocks, costs):
         "SELECT count(*),coalesce(sum(reserved),0) FROM mobile_highlight_calls WHERE job_id=?",
         (key[0],),
     ).fetchone()
-    if count + len(missing) > 64 or total + sum(costs[i] for i in missing) > 600000:
+    if (
+        count + len(missing) > 64
+        or total + sum(costs[i] for i in missing) > HIGHLIGHT_MAX_RESERVED_TOKENS
+    ):
         raise StageFailure(False, code="highlight_budget_exceeded")
     return cached, missing
 
@@ -170,7 +177,7 @@ async def scan(adapter, run, record, blocks):
     settings = adapter.settings.model_copy(
         update={
             "external_retry_attempts": 1,
-            "llm_max_output_tokens": 1536,
+            "llm_max_output_tokens": HIGHLIGHT_MAX_OUTPUT_TOKENS,
             "llm_token_limit_field": "max_completion_tokens",
         }
     )
@@ -181,7 +188,7 @@ async def scan(adapter, run, record, blocks):
         json.loads(record["config_json"])["scan"].get("evidence") == "indexed-v2"
     )
     model = IndexedScan if use_indices else Scan
-    overhead = 1536 + 256
+    overhead = HIGHLIGHT_MAX_OUTPUT_TOKENS + 256
     if settings.llm_response_format == "json_schema":
         overhead += len(encode(model.model_json_schema()).encode())
 

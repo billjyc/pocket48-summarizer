@@ -676,9 +676,26 @@ async def test_mobile_llm_requests_use_provider_enforced_max_completion_tokens(p
     assert (await client.get(path)).json()["status"] == "completed"
     assert len(provider.bodies) == 2
     limits = sorted(body["max_completion_tokens"] for body in provider.bodies)
-    assert limits == [1536, 8192]
+    assert limits == [8192, 8192]
     assert all("max_tokens" not in body for body in provider.bodies)
     snap = _assert_budget_consistent(service.repo.db)
+    highlight_body = next(
+        body
+        for body in provider.bodies
+        if "main" in json.loads(body["messages"][1]["content"])[0]
+    )
+    highlight_call = next(c for c in snap["calls"] if c["stage"] == "highlight")
+    highlight_settings = _settings.model_copy(
+        update={
+            "llm_max_output_tokens": 8192,
+            "llm_token_limit_field": "max_completion_tokens",
+        }
+    )
+    assert highlight_call["reserved_micros"] == budget.llm_quote_micros(
+        highlight_settings,
+        highlight_body["messages"][0]["content"],
+        highlight_body["messages"][1]["content"],
+    )
     # Summary/highlight reservations use requested max_completion_tokens + 10 tolerance.
     assert snap["ledger"]["spent_micros"] > 0
     assert snap["ledger"]["spent_micros"] < 1_000_000
