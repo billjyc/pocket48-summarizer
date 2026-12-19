@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from ..db import Database
+from .asr_refusals import is_definite_refusal
 
 _ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _CODE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -34,10 +35,12 @@ class Evidence:
     def validate(self) -> None:
         if not _ID.match(self.provider_request_id):
             raise ReconcileRefused("provider_request_id is required (provider-issued id)")
-        if not 400 <= self.provider_status <= 499:
-            raise ReconcileRefused("only a 4xx provider refusal can prove non-acceptance")
         if not _CODE.match(self.provider_code):
             raise ReconcileRefused("provider_code is required")
+        if not is_definite_refusal(self.provider_status, self.provider_code):
+            raise ReconcileRefused(
+                "only a documented provider refusal proves non-acceptance"
+            )
         if not 1 <= len(self.note) <= 1000 or not 1 <= len(self.operator) <= 64:
             raise ReconcileRefused("note and operator are required")
 

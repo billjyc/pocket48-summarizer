@@ -10,37 +10,13 @@ import httpx
 import ijson
 
 from ..clients.dashscope import DashScopeClient
-from ..errors import AppError, ProviderRejectedError
+from ..errors import AppError
 from . import budget
+from .asr_refusals import definite_rejection
 from .repository import HOUR, digest, encode
 from .schemas import Provenance
 from .summary import summarize
 from .worker import StageFailure
-
-# Documented DashScope refusals that are decided before a transcription task is accepted.
-# Only these (exact HTTP status + provider code, complete JSON body, no task id) prove the
-# submission was not accepted. Everything else - other 4xx, 429, 5xx, disconnects, timeouts,
-# unparsable bodies, or any body carrying a task id - stays remote_outcome_unknown.
-DEFINITE_ASR_REJECTIONS = frozenset(
-    {
-        (400, "InvalidParameter"),
-        (401, "InvalidApiKey"),
-        (403, "AccessDenied"),
-        (403, "AccessDenied.Unpurchased"),
-        (403, "AllocationQuota.FreeTierOnly"),
-        (404, "ModelNotFound"),
-    }
-)
-
-
-def definite_rejection(exc: BaseException) -> str | None:
-    """Return an audit code when exc proves the ASR submission was not accepted."""
-    if not isinstance(exc, ProviderRejectedError) or exc.task_id_present:
-        return None
-    if (exc.http_status, exc.provider_code) not in DEFINITE_ASR_REJECTIONS:
-        return None
-    code = re.sub(r"[^A-Za-z0-9._-]", "", exc.provider_code)[:60]
-    return f"rejected:{exc.http_status}:{code}"
 
 
 class Run:
