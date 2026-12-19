@@ -387,19 +387,37 @@ async def test_highlight_failures_make_exactly_one_provider_request(
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected_code", "expected_state", "expected_error"),
+    ("mode", "expected_code", "expected_state", "expected_error", "expected_diagnostic"),
     [
-        ("429", "summary_invalid", "failed", "summary_invalid"),
-        ("json", "summary_invalid", "failed", "summary_invalid"),
-        ("schema", "summary_invalid", "failed", "summary_invalid"),
-        ("semantic", "summary_invalid", "failed", "summary_invalid"),
-        ("truncated", "summary_invalid", "failed", "summary_invalid"),
-        ("timeout", "summary_outcome_unknown", "unknown", "summary_outcome_unknown"),
-        ("5xx", "summary_outcome_unknown", "unknown", "summary_outcome_unknown"),
+        ("429", "summary_invalid", "failed", "summary_invalid", "http_429"),
+        ("json", "summary_invalid", "failed", "summary_invalid", "llm_invalid_json"),
+        ("schema", "summary_invalid", "failed", "summary_invalid", "schema_invalid"),
+        ("semantic", "summary_invalid", "failed", "summary_invalid", "evidence_invalid"),
+        (
+            "truncated",
+            "summary_invalid",
+            "failed",
+            "summary_invalid",
+            "llm_output_truncated",
+        ),
+        (
+            "timeout",
+            "summary_outcome_unknown",
+            "unknown",
+            "summary_outcome_unknown",
+            "timeout",
+        ),
+        (
+            "5xx",
+            "summary_outcome_unknown",
+            "unknown",
+            "summary_outcome_unknown",
+            "http_503",
+        ),
     ],
 )
 async def test_summary_failures_make_exactly_one_provider_request(
-    paid, mode, expected_code, expected_state, expected_error
+    paid, mode, expected_code, expected_state, expected_error, expected_diagnostic, caplog
 ):
     client, service, _settings, provider, _store, _repository = paid
 
@@ -443,8 +461,16 @@ async def test_summary_failures_make_exactly_one_provider_request(
     assert not await service.worker.run_one()
     assert provider.summaries == 1
     with closing(service.repo.db.connect()) as db:
-        nodes = db.execute("SELECT state FROM mobile_summary_nodes").fetchall()
+        nodes = db.execute(
+            "SELECT state,error_code FROM mobile_summary_nodes"
+        ).fetchall()
     assert [r[0] for r in nodes] == [expected_state]
+    assert [r[1] for r in nodes] == [expected_diagnostic]
+    assert any(
+        f"Mobile stage failed: stage=summarizing code={expected_error}"
+        in record.getMessage()
+        for record in caplog.records
+    )
     snap = _assert_budget_consistent(service.repo.db)
     summary_budget = [c for c in snap["calls"] if c["stage"] == "summary"]
     assert len(summary_budget) == 1

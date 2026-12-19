@@ -683,6 +683,13 @@ class MobileWorker:
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+        if failure:
+            log.warning(
+                "Mobile stage failed: stage=%s code=%s retryable=%s",
+                stage,
+                failure.code or f"{stage}_failed",
+                failure.retryable,
+            )
         try:
             await asyncio.to_thread(self.finish, claim, inputs, output, failure)
         except StageFailure as exc:

@@ -42,6 +42,25 @@ async def record_usage(response):
             spent[key] = spent.get(key, 0) + data[key]
 
 
+def diagnostic(exc, status):
+    """Safe failure code for the node row; never includes provider payloads."""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or isinstance(
+        exc.__cause__, httpx.TimeoutException
+    ):
+        return "timeout"
+    if isinstance(exc.__cause__, httpx.RequestError) or isinstance(
+        exc, httpx.RequestError
+    ):
+        return "transport"
+    if status is not None and status != 200:
+        return f"http_{status}"
+    if isinstance(exc, ValidationError):
+        return "schema_invalid"
+    if isinstance(exc, AppError):
+        return exc.code
+    return "evidence_invalid"
+
+
 class Topic(Model):
     title: Id
     description: str = Field(min_length=1, max_length=160)
@@ -113,12 +132,18 @@ async def node(run, client, version, level, index, items):
     if call_key is None:
         return cached
 
-    def save(c, state, value):
+    def save(c, state, value, error_code=None):
         spent = _usage.get()
         c.execute(
-            """UPDATE mobile_summary_nodes SET state=?,payload_json=?,usage_json=?
-            WHERE job_id=? AND version=? AND level=? AND node_index=?""",
-            (state, encode(value) if value else None, encode(spent) if spent else None, *args),
+            """UPDATE mobile_summary_nodes SET state=?,payload_json=?,usage_json=?,
+            error_code=? WHERE job_id=? AND version=? AND level=? AND node_index=?""",
+            (
+                state,
+                encode(value) if value else None,
+                encode(spent) if spent else None,
+                error_code,
+                *args,
+            ),
         )
         actual = budget.usage_actual_micros(settings, spent)
         if actual is None:
@@ -157,7 +182,12 @@ async def node(run, client, version, level, index, items):
             or isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.RequestError))
             or (status is not None and status >= 500)
         )
-        await run.db(save, "unknown" if unknown else "failed", None)
+        await run.db(
+            save,
+            "unknown" if unknown else "failed",
+            None,
+            diagnostic(exc, status),
+        )
         raise StageFailure(
             False,
             code="summary_outcome_unknown" if unknown else "summary_invalid",
