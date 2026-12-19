@@ -4,7 +4,12 @@ import httpx
 import pytest
 
 from pocket48_summarizer.clients.dashscope import DashScopeClient
-from pocket48_summarizer.errors import ExternalServiceError
+from pocket48_summarizer.errors import (
+    AppError,
+    ExternalServiceError,
+    ProviderRequestNotSentError,
+)
+from pocket48_summarizer.mobile.asr_refusals import definite_rejection
 
 
 @pytest.mark.asyncio
@@ -113,4 +118,44 @@ async def test_vocabulary_lifecycle_and_asr_submission(settings):
         == "vocab-p48-test"
     )
     assert transcription.headers["X-DashScope-Async"] == "enable"
+    await http_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,definite",
+    [
+        (httpx.ConnectError("[Errno -2] Name or service not known"), True),
+        (httpx.ConnectTimeout("connect timeout"), True),
+        (httpx.PoolTimeout("pool timeout"), True),
+        (httpx.UnsupportedProtocol("bad scheme"), True),
+        (httpx.ReadTimeout("read timeout"), False),
+        (httpx.RemoteProtocolError("disconnect"), False),
+        (httpx.WriteError("write failed"), False),
+    ],
+    ids=[
+        "dns",
+        "connect-timeout",
+        "pool-timeout",
+        "unsupported-protocol",
+        "read-timeout",
+        "remote-protocol",
+        "write-error",
+    ],
+)
+async def test_post_transport_error_classification(settings, error, definite):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = DashScopeClient(settings, client=http_client)
+    with pytest.raises(AppError) as excinfo:
+        await client._post("https://dashscope.invalid/submit", json={})
+    if definite:
+        assert isinstance(excinfo.value, ProviderRequestNotSentError)
+        assert definite_rejection(excinfo.value) == "rejected:not_sent"
+    else:
+        assert isinstance(excinfo.value, ExternalServiceError)
+        assert not isinstance(excinfo.value, ProviderRequestNotSentError)
+        assert definite_rejection(excinfo.value) is None
     await http_client.aclose()

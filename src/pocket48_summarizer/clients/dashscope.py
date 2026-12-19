@@ -12,8 +12,25 @@ from ..errors import (
     ConfigurationError,
     ExternalServiceError,
     ProviderRejectedError,
+    ProviderRequestNotSentError,
 )
 from ..security import redact_url
+
+
+# Transport errors that prove the request never reached the provider:
+# DNS/connect/TLS/pool exhaustion fail during connection acquisition, and an unsupported
+# protocol fails before dispatch. Read/write timeouts/errors, remote protocol errors,
+# proxy errors and malformed responses may happen after bytes were sent -> stay unknown.
+_REQUEST_NOT_SENT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.UnsupportedProtocol,
+)
+
+
+def _definitely_not_sent(exc: httpx.RequestError) -> bool:
+    return isinstance(exc, _REQUEST_NOT_SENT_ERRORS)
 
 
 class DashScopeClient:
@@ -357,6 +374,12 @@ class DashScopeClient:
                 url, headers=headers or self.headers, **kwargs
             )
         except httpx.RequestError as exc:
+            if _definitely_not_sent(exc):
+                raise ProviderRequestNotSentError(
+                    "dashscope_request_not_sent",
+                    "连接 DashScope 失败，请求未发出",
+                    False,
+                ) from exc
             raise ExternalServiceError(
                 "dashscope_request_failed",
                 "连接 DashScope 失败",

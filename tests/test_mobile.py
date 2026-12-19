@@ -9,6 +9,7 @@ import pytest
 
 from pocket48_summarizer.app import create_app
 from pocket48_summarizer.auth import AuthRepository, hash_password
+from pocket48_summarizer.mobile import budget
 from pocket48_summarizer.mobile.api import MobileService
 from pocket48_summarizer.mobile.repository import DAY, HOUR
 from pocket48_summarizer.mobile.schemas import Provenance
@@ -1240,6 +1241,56 @@ async def test_definite_asr_refusal_fails_job_and_next_queued_job_runs(mobile, s
 
 
 @pytest.mark.parametrize(
+    "first",
+    [
+        httpx.ConnectError("[Errno -2] Name or service not known"),
+        httpx.ConnectTimeout("connect timeout"),
+    ],
+    ids=["dns", "connect-timeout"],
+)
+async def test_asr_request_definitely_not_sent_fails_job_releases_queue_and_settles_budget(
+    mobile, settings, first
+):
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(first, calls, settings.mobile_result_host))
+    first_job = await _queued_job(client, service, "a")
+    second_job = await _queued_job(client, service, "b")
+    await _drain(service)
+
+    one = (await client.get("analysis-jobs/" + first_job)).json()
+    two = (await client.get("analysis-jobs/" + second_job)).json()
+    assert one["status"] == "failed" and one["error"]["code"] == "asr_submit_rejected"
+    assert one["error"]["retryable"] is False
+    assert [(r["submit_state"], r["remote_id"], r["error_code"]) for r in _stage_rows(service, first_job)] == [
+        ("failed", None, "rejected:not_sent")
+    ]
+    assert two["status"] == "completed", two
+    # Job A used one submission attempt; job B used one; job A was never resubmitted.
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+    snap = budget.snapshot(service.repo.db)
+    asr_a = next(
+        c
+        for c in snap["calls"]
+        if first_job in c["call_key"] and c["stage"] == "asr"
+    )
+    assert asr_a["state"] == "settled" and asr_a["actual_micros"] == 0
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] == 0
+    assert snap["ledger"]["spent_micros"] > 0
+
+    await service.worker.stop()
+    await service.worker.start()
+    try:
+        await asyncio.sleep(0.05)
+    finally:
+        await service.worker.stop()
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+    assert (await client.get("analysis-jobs/" + first_job)).json()["error"]["code"] == "asr_submit_rejected"
+    assert (await client.get("analysis-jobs/" + second_job)).json()["status"] == "completed"
+
+
+@pytest.mark.parametrize(
     "status,code,audit",
     [
         (400, "InvalidParameter", "rejected:400:InvalidParameter"),
@@ -1292,8 +1343,8 @@ async def test_allowlisted_asr_refusals_fail_closed_and_survive_worker_restart(
     "first",
     [
         httpx.ReadTimeout("timeout"),
-        httpx.ConnectError("[Errno -2] Name or service not known"),
         httpx.RemoteProtocolError("disconnect"),
+        httpx.WriteError("write failed"),
         httpx.Response(500, json={"code": "InternalError", "message": "x"}),
         httpx.Response(503, text="unavailable"),
         httpx.Response(429, json={"code": "Throttling", "message": "x"}),
@@ -1302,7 +1353,7 @@ async def test_allowlisted_asr_refusals_fail_closed_and_survive_worker_restart(
         httpx.Response(403, json={"code": "AllocationQuota.FreeTierOnly", "output": {"task_id": "late1"}}),
         httpx.Response(200, json={"output": {}}),
     ],
-    ids=["timeout", "dns", "disconnect", "500", "503-text", "429", "403-unlisted", "400-nonjson", "403-with-task-id", "200-no-task-id"],
+    ids=["timeout", "disconnect", "write-error", "500", "503-text", "429", "403-unlisted", "400-nonjson", "403-with-task-id", "200-no-task-id"],
 )
 async def test_uncertain_asr_outcomes_stay_unknown_block_queue_and_never_resubmit(mobile, settings, first):
     client, service = mobile
@@ -1441,7 +1492,7 @@ async def test_p1_joint_regression_isolation_idempotency_refusal_unknown_and_acc
         service,
         settings,
         _asr_remote(
-            httpx.ConnectError("[Errno -2] Name or service not known"),
+            httpx.ReadTimeout("response timeout may be after submit"),
             unknown_calls,
             settings.mobile_result_host,
         ),
