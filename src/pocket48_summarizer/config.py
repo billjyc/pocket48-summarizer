@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import shutil
 from pathlib import Path
@@ -90,11 +91,26 @@ class AdditionalRoomVoiceTarget(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # POCKET48_ENV_FILE lets the test harness point at an isolated env file
+        # before any module imports; production keeps the default ".env".
+        env_file=os.environ.get("POCKET48_ENV_FILE", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
     )
+
+    def __init__(self, **values: Any) -> None:
+        explicit_data_dir = "data_dir" in values
+        explicit_maintenance_dir = "maintenance_dir" in values
+        super().__init__(**values)
+        if (
+            os.environ.get("POCKET48_TEST_ISOLATION") == "1"
+            and explicit_data_dir
+            and not explicit_maintenance_dir
+        ):
+            # Keep tests that pass Settings(data_dir=tmp_path) self-contained:
+            # inherited MAINTENANCE_DIR must not redirect their derived paths.
+            object.__setattr__(self, "maintenance_dir", None)
 
     app_host: str = "127.0.0.1"
     app_port: int = Field(default=8000, ge=1, le=65535)
@@ -121,6 +137,10 @@ class Settings(BaseSettings):
     ffprobe_path: str = "ffprobe"
     auth_required: bool = False
     mobile_api_enabled: bool = False
+    # G4-B durable one-shot job authorization gate. Off by default so normal
+    # mobile deployments keep existing behavior; the isolated G4-B execution
+    # profile sets it true.
+    mobile_single_job_gate_enabled: bool = False
     mobile_analysis_enabled: bool = False
     mobile_highlights_enabled: bool = False
     mobile_highlight_reanalysis_enabled: bool = False

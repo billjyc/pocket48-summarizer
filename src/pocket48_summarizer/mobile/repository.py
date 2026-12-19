@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
@@ -125,6 +126,106 @@ def check_queue(c, owner):
     ).fetchone()
     if total >= 10 or (own or 0) >= 2:
         raise Problem(429, "queue_full", "任务队列已满", True)
+
+
+ONE_JOB_GATE_POLICY = "g4b-one-job-v1"
+
+
+def _gate_unavailable() -> Problem:
+    return Problem(
+        503,
+        "authorization_gate_unavailable",
+        "一次性任务授权记录缺失或状态不一致",
+        False,
+    )
+
+
+def _load_one_job_gate(c) -> sqlite3.Row:
+    try:
+        present = c.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name='mobile_g4b_authorization'"
+        ).fetchone()[0]
+        if not present:
+            raise _gate_unavailable()
+        rows = c.execute("SELECT * FROM mobile_g4b_authorization").fetchall()
+        if len(rows) != 1:
+            raise _gate_unavailable()
+        row = rows[0]
+        if row["id"] != 1 or row["policy"] != ONE_JOB_GATE_POLICY:
+            raise _gate_unavailable()
+        state = row["state"]
+        if state == "available":
+            if (
+                row["job_id"] is not None
+                or row["owner_id"] is not None
+                or row["claimed_ms"] is not None
+            ):
+                raise _gate_unavailable()
+        elif state == "consumed":
+            if (
+                row["job_id"] is None
+                or row["owner_id"] is None
+                or row["claimed_ms"] is None
+            ):
+                raise _gate_unavailable()
+        else:
+            raise _gate_unavailable()
+        return row
+    except (sqlite3.Error, IndexError, KeyError) as exc:
+        raise _gate_unavailable() from exc
+
+
+def _verify_one_job_gate_replay(c, owner: str, jid: str) -> None:
+    row = _load_one_job_gate(c)
+    if (
+        row["state"] != "consumed"
+        or row["job_id"] != jid
+        or row["owner_id"] != owner
+    ):
+        raise _gate_unavailable()
+    try:
+        job = c.execute(
+            "SELECT owner_id FROM mobile_jobs WHERE id=?", (jid,)
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise _gate_unavailable() from exc
+    if job is None or job["owner_id"] != owner:
+        raise _gate_unavailable()
+
+
+def _claim_one_job_gate(c, owner: str, jid: str, now: int) -> None:
+    row = _load_one_job_gate(c)
+    if row["state"] == "consumed":
+        try:
+            job = c.execute(
+                "SELECT owner_id FROM mobile_jobs WHERE id=?", (row["job_id"],)
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise _gate_unavailable() from exc
+        if job is None or job["owner_id"] != row["owner_id"]:
+            raise _gate_unavailable()
+        raise Problem(
+            409,
+            "one_job_limit_reached",
+            "本次授权仅允许一个分析任务",
+            False,
+        )
+    try:
+        if c.execute("SELECT 1 FROM mobile_jobs LIMIT 1").fetchone():
+            # An available grant with pre-existing jobs is inconsistent: fail closed.
+            raise _gate_unavailable()
+        updated = c.execute(
+            """UPDATE mobile_g4b_authorization
+            SET state='consumed', job_id=?, owner_id=?, claimed_ms=?, updated_ms=?
+            WHERE id=1 AND policy=? AND state='available'
+              AND job_id IS NULL AND owner_id IS NULL AND claimed_ms IS NULL""",
+            (jid, owner, now, now, ONE_JOB_GATE_POLICY),
+        )
+    except sqlite3.Error as exc:
+        raise _gate_unavailable() from exc
+    if updated.rowcount != 1:
+        raise _gate_unavailable()
 
 
 class MobileRepository:
@@ -305,7 +406,15 @@ class MobileRepository:
             ).fetchone()
         )
 
-    def create(self, owner, key, data: Create, profile: Profile):
+    def create(
+        self,
+        owner,
+        key,
+        data: Create,
+        profile: Profile,
+        *,
+        one_job_gate_enabled: bool = False,
+    ):
         jid = "job_" + secrets.token_hex(16)
         items = data.danmaku.items if isinstance(data.danmaku, Inline) else []
         offset = getattr(data.danmaku, "offset_ms", 0)
@@ -317,6 +426,8 @@ class MobileRepository:
             now = self.clock()
             old = action(c, owner, "create", key, payload, jid, now)
             if old:
+                if one_job_gate_enabled:
+                    _verify_one_job_gate_replay(c, owner, old)
                 return status(self.job(c, owner, old))
             row = self.upload(c, owner, data.upload_id)
             if row["state"] == "bound":
@@ -332,6 +443,8 @@ class MobileRepository:
                 for k in ("format", "duration_ms", "audio_sha256")
             ):
                 raise Problem(422, "audio_mismatch", "音频声明不一致")
+            if one_job_gate_enabled:
+                _claim_one_job_gate(c, owner, jid, now)
             check_queue(c, owner)
             modules = {
                 "transcript": "pending",

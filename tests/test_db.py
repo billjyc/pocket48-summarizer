@@ -68,6 +68,7 @@ def test_concurrent_database_initialization_is_serialized(tmp_path):
         "041_mobile_highlight_diagnostics.sql",
         "042_mobile_reconciliations.sql",
         "043_mobile_budget.sql",
+        "044_mobile_g4b_one_job_gate.sql",
     ]
 
 
