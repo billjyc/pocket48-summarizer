@@ -80,6 +80,40 @@ def test_mobile_service_uses_same_config_and_database_as_api(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_upload_only_worker_cleans_expired_objects_without_model_credentials(tmp_path):
+    from pocket48_summarizer.auth import AuthRepository
+
+    settings = _mobile_settings(tmp_path)
+    assert settings.dashscope_api_key is None and settings.llm_api_key is None
+    database = _database(settings)
+    service = create_mobile_service(settings, database)
+    worker = service.worker
+    assert worker is not None and worker.adapter is None
+
+    user = AuthRepository(database).create_user("uploadonly", "uploadonly", "x", is_admin=False)
+    key = "mobile/v1/audio/expired-object"
+    now = worker.repo.clock()
+    with database.connect() as c, c:
+        c.execute(
+            """INSERT INTO mobile_uploads(id,owner_id,object_key,declaration_json,size_bytes,
+               state,created_ms,grant_until_ms,reserve_until_ms,cleanup_after_ms)
+               VALUES(?,?,?,?,?,'issued',?,?,?,?)""",
+            ("up_expired", user.id, key, "{}", 1024, now - 7_200_000, now - 3_600_000, now - 3_000_000, now - 1_000),
+        )
+
+    deleted = []
+
+    async def delete(object_key):
+        deleted.append(object_key)
+
+    service.store.delete = delete
+    await worker.cleanup()
+    assert deleted == [key]
+    with database.connect() as c:
+        assert c.execute("SELECT state FROM mobile_uploads WHERE id='up_expired'").fetchone()[0] == "deleted"
+
+
+@pytest.mark.asyncio
 async def test_mobile_worker_start_is_idempotent_and_single_instance(tmp_path):
     settings = _mobile_settings(tmp_path)
     database = _database(settings)

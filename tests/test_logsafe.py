@@ -62,6 +62,19 @@ def test_install_is_idempotent(captured):
     assert all(h.filters.count(logsafe._FILTER) <= 1 for h in root.handlers)
 
 
+def test_create_app_enables_log_hygiene_for_every_entry_point(settings, captured):
+    from pocket48_summarizer.app import create_app
+
+    for name in ("httpx", "httpcore", "oss2", "urllib3"):
+        logging.getLogger(name).setLevel(logging.INFO)
+    create_app(settings)
+    for name in ("httpx", "httpcore", "oss2", "urllib3"):
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
+    logging.getLogger("pocket48_summarizer.app_test").warning("GET %s", FAKE_URL)
+    out = captured.getvalue()
+    assert "Expires=" not in out and "LTAIFAKEFAKEFAKEFAKE" not in out and "FAKESIG" not in out
+
+
 async def test_post_keeps_structured_status_and_code(settings):
     settings.dashscope_api_key = __import__("pydantic").SecretStr("fake-key")
 

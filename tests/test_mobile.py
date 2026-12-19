@@ -275,6 +275,42 @@ def test_v4_offline(settings):
         store.sign("other/key", headers, 900)
 
 
+@pytest.mark.asyncio
+async def test_mobile_store_rejects_objects_outside_mobile_prefix(settings):
+    settings.mobile_oss_verified = True
+    settings.mobile_oss_region = "cn-beijing"
+    store = MobileOSS(settings)
+    for key in (
+        "pocket48-summarizer/report.json",
+        "pocket48-clips/clip.mp4",
+        "mobile/v1/other/audio.m4a",
+        "mobile/v1/audio",
+    ):
+        with pytest.raises(ValueError):
+            store.sign(key, {}, 900)
+        with pytest.raises(ValueError):
+            store.sign_read(key)
+        with pytest.raises(ValueError):
+            await store.head(key)
+        with pytest.raises(ValueError):
+            await store.delete(key)
+
+
+@pytest.mark.asyncio
+async def test_unknown_transcribing_stage_blocks_upload_cleanup(mobile, settings):
+    client, service = mobile
+    calls = []
+    _real_adapter(service, settings, _asr_remote(httpx.ReadTimeout("timeout"), calls, settings.mobile_result_host))
+    jid = await _queued_job(client, service, "a")
+    await _drain(service)
+    assert (await client.get("analysis-jobs/" + jid)).json()["error"]["code"] == "remote_outcome_unknown"
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + DAY
+    await service.worker.cleanup()
+    # 结果未知的转写阶段必须先人工核销，期间不得删除上传对象。
+    assert len(service.store.objects) == 1
+
+
 async def test_actual_openapi_matches_client_contract(mobile):
     client, _ = mobile
     response = await client.get("openapi.json")
@@ -1203,6 +1239,55 @@ async def test_definite_asr_refusal_fails_job_and_next_queued_job_runs(mobile, s
 
 
 @pytest.mark.parametrize(
+    "status,code,audit",
+    [
+        (400, "InvalidParameter", "rejected:400:InvalidParameter"),
+        (401, "InvalidApiKey", "rejected:401:InvalidApiKey"),
+        (403, "AccessDenied", "rejected:403:AccessDenied"),
+        (403, "AccessDenied.Unpurchased", "rejected:403:AccessDenied.Unpurchased"),
+        (404, "ModelNotFound", "rejected:404:ModelNotFound"),
+    ],
+)
+async def test_allowlisted_asr_refusals_fail_closed_and_survive_worker_restart(
+    mobile, settings, status, code, audit
+):
+    client, service = mobile
+    calls = []
+    refusal = httpx.Response(
+        status, json={"request_id": "req-51", "code": code, "message": "rejected"}
+    )
+    _real_adapter(service, settings, _asr_remote(refusal, calls, settings.mobile_result_host))
+    first = await _queued_job(client, service, "a")
+    second = await _queued_job(client, service, "b")
+
+    # 第一个任务被明确拒绝后立即失败；重启 Worker 后不得重投，后续排队任务继续执行。
+    assert await service.worker.run_one()
+    one = (await client.get("analysis-jobs/" + first)).json()
+    assert one["status"] == "failed" and one["error"]["code"] == "asr_submit_rejected"
+    assert one["error"]["retryable"] is False
+    assert [(r["submit_state"], r["remote_id"], r["error_code"]) for r in _stage_rows(service, first)] == [
+        ("failed", None, audit)
+    ]
+    with closing(service.repo.db.connect()) as c:
+        ledger = c.execute(
+            "SELECT state, actual_micros FROM mobile_budget_calls WHERE job_id=? AND stage='asr'",
+            (first,),
+        ).fetchall()
+    assert [tuple(r) for r in ledger] == [("settled", 0)]
+
+    await service.worker.stop()
+    await service.worker.start()
+    try:
+        async with asyncio.timeout(5):
+            while (await client.get("analysis-jobs/" + second)).json()["status"] != "completed":
+                await asyncio.sleep(0.025)
+    finally:
+        await service.worker.stop()
+    assert (await client.get("analysis-jobs/" + first)).json()["error"]["code"] == "asr_submit_rejected"
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+
+
+@pytest.mark.parametrize(
     "first",
     [
         httpx.ReadTimeout("timeout"),
@@ -1275,7 +1360,11 @@ async def test_manual_reconcile_needs_exact_target_and_evidence_and_is_audited(m
 
 
 async def test_reconcile_refuses_stage_with_remote_task_id(mobile, settings):
-    from pocket48_summarizer.mobile.reconcile import Evidence, ReconcileRefused, reconcile_rejected_submission
+    from pocket48_summarizer.mobile.reconcile import (
+        Evidence,
+        ReconcileRefused,
+        reconcile_rejected_submission,
+    )
 
     client, service = mobile
     jid = await create(client, service)
