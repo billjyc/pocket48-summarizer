@@ -1340,6 +1340,11 @@ async def test_manual_reconcile_needs_exact_target_and_evidence_and_is_audited(m
         (Evidence("", 403, "X", "n", "op"), (blocked, 1)),
         (Evidence("req", 500, "X", "n", "op"), (blocked, 1)),
         (Evidence("req", 403, "", "n", "op"), (blocked, 1)),
+        # 泛 4xx 或未列入文档允许清单的供应商 code 不得用于人工核销。
+        (Evidence("req", 403, "SomeUnlistedPolicy", "n", "op"), (blocked, 1)),
+        (Evidence("req", 403, "Arrearage", "n", "op"), (blocked, 1)),
+        (Evidence("req", 429, "Throttling", "n", "op"), (blocked, 1)),
+        (Evidence("req", 400, "InvalidParameter.Unknown", "n", "op"), (blocked, 1)),
         (good, (blocked, 2)),
         (good, (waiting, 1)),
     ):
