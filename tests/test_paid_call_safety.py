@@ -966,6 +966,125 @@ async def test_asr_worker_restart_resumes_same_remote_task_without_new_submissio
     assert provider.transcriptions == 1
 
 
+def _hanging_asr_transport(provider, entered):
+    original_handle = provider.handle
+    counter = {"transcriptions": 0}
+
+    async def handler(request):
+        if request.url.path.endswith("/transcription"):
+            counter["transcriptions"] += 1
+            provider.transcriptions = counter["transcriptions"]
+            provider.calls.append(request.url.path)
+            entered.set()
+            await asyncio.Event().wait()
+        return await original_handle(request)
+
+    return AsyncTransport(handler), counter
+
+
+async def test_worker_graceful_stop_during_asr_submit_recovers_unknown_without_resubmit(paid):
+    client, service, settings, provider, _store, _repository = paid
+    entered = asyncio.Event()
+    transport, counter = _hanging_asr_transport(provider, entered)
+    provider.transport = transport
+    service.worker.adapter.transport = transport
+    clock = [service.repo.clock()]
+    service.repo.clock = lambda: clock[0]
+    path = await _create(client, service, highlights=False)
+
+    await service.worker.start()
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with closing(service.repo.db.connect()) as db:
+            stage = db.execute(
+                "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+            ).fetchone()
+        assert tuple(stage) == ("submitting", None)
+        assert _assert_budget_consistent(service.repo.db)["ledger"]["reserved_micros"] > 0
+        await service.worker.stop()
+    finally:
+        await service.worker.stop()
+
+    assert counter["transcriptions"] == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("submitting", None)
+
+    clock[0] += 100_000
+    restarted = MobileWorker(settings, service.repo, service.store, service.worker.adapter)
+    await restarted.start()
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                status = (await client.get(path)).json()
+                if status["status"] == "failed":
+                    break
+                await asyncio.sleep(0.025)
+    finally:
+        await restarted.stop()
+
+    assert status["error"]["code"] == "remote_outcome_unknown"
+    assert status["error"]["retryable"] is False
+    assert counter["transcriptions"] == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("unknown", None)
+    assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
+    snap = _assert_budget_consistent(service.repo.db)
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] > 0
+    assert not await restarted.run_one()
+    assert counter["transcriptions"] == 1
+
+
+async def test_worker_killed_during_asr_submit_recovers_unknown_without_resubmit(paid):
+    client, service, settings, provider, _store, _repository = paid
+    entered = asyncio.Event()
+    transport, counter = _hanging_asr_transport(provider, entered)
+    provider.transport = transport
+    service.worker.adapter.transport = transport
+    clock = [service.repo.clock()]
+    service.repo.clock = lambda: clock[0]
+    path = await _create(client, service, highlights=False)
+
+    task = asyncio.create_task(service.worker.run_one())
+    await asyncio.wait_for(entered.wait(), 5)
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("submitting", None)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert counter["transcriptions"] == 1
+
+    clock[0] += 100_000
+    budget.recover_after_restart(service.repo.db, clock[0])
+    restarted = MobileWorker(settings, service.repo, service.store, service.worker.adapter)
+    assert await restarted.run_one()
+    status = (await client.get(path)).json()
+    assert status["status"] == "failed"
+    assert status["error"]["code"] == "remote_outcome_unknown"
+    assert status["error"]["retryable"] is False
+    assert counter["transcriptions"] == 1
+    with closing(service.repo.db.connect()) as db:
+        stage = db.execute(
+            "SELECT submit_state,remote_id FROM mobile_stages WHERE stage='transcribing'"
+        ).fetchone()
+    assert tuple(stage) == ("unknown", None)
+    assert (await client.post(path + "/retry", headers={"Idempotency-Key": "retry"})).status_code == 409
+    snap = _assert_budget_consistent(service.repo.db)
+    assert snap["ledger"]["reserved_micros"] == 0
+    assert snap["ledger"]["unknown_micros"] > 0
+    assert not await restarted.run_one()
+    assert counter["transcriptions"] == 1
+
+
 async def test_app_recovery_and_duplicate_actions_do_not_issue_new_requests(paid):
     client, service, _settings, provider, _store, _repository = paid
     path = await _create(client, service, highlights=True)

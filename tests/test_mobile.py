@@ -1219,6 +1219,7 @@ async def test_definite_asr_refusal_fails_job_and_next_queued_job_runs(mobile, s
     two = (await client.get("analysis-jobs/" + second)).json()
     assert one["status"] == "failed" and one["error"]["code"] == "asr_submit_rejected"
     assert one["error"]["retryable"] is False
+    assert "Free quota exhausted" not in json.dumps(one)
     rows = _stage_rows(service, first)
     assert [(r["submit_state"], r["remote_id"], r["error_code"]) for r in rows] == [
         ("failed", None, "rejected:403:AllocationQuota.FreeTierOnly")
@@ -1291,6 +1292,7 @@ async def test_allowlisted_asr_refusals_fail_closed_and_survive_worker_restart(
     "first",
     [
         httpx.ReadTimeout("timeout"),
+        httpx.ConnectError("[Errno -2] Name or service not known"),
         httpx.RemoteProtocolError("disconnect"),
         httpx.Response(500, json={"code": "InternalError", "message": "x"}),
         httpx.Response(503, text="unavailable"),
@@ -1300,7 +1302,7 @@ async def test_allowlisted_asr_refusals_fail_closed_and_survive_worker_restart(
         httpx.Response(403, json={"code": "AllocationQuota.FreeTierOnly", "output": {"task_id": "late1"}}),
         httpx.Response(200, json={"output": {}}),
     ],
-    ids=["timeout", "disconnect", "500", "503-text", "429", "403-unlisted", "400-nonjson", "403-with-task-id", "200-no-task-id"],
+    ids=["timeout", "dns", "disconnect", "500", "503-text", "429", "403-unlisted", "400-nonjson", "403-with-task-id", "200-no-task-id"],
 )
 async def test_uncertain_asr_outcomes_stay_unknown_block_queue_and_never_resubmit(mobile, settings, first):
     client, service = mobile
@@ -1362,6 +1364,121 @@ async def test_manual_reconcile_needs_exact_target_and_evidence_and_is_audited(m
     await _drain(service)
     assert (await client.get("analysis-jobs/" + waiting)).json()["status"] == "completed"
     assert sum(p.endswith("/transcription") for p in calls) == 2
+
+
+async def test_p1_joint_regression_isolation_idempotency_refusal_unknown_and_account_switch(
+    mobile, settings
+):
+    """联合回归（Mock OSS/ASR/LLM，零真实云调用）：登录→能力查询→上传→创建→超时重放→拒绝→恢复→重启→隔离。"""
+    client, service = mobile
+    assert (await client.get("capabilities")).status_code == 200
+
+    async def upload_and_declare(suffix: str):
+        declared = await client.post(
+            "uploads/audio", headers={"Idempotency-Key": f"joint-up-{suffix}"}, json=SAMPLE["Declare"]
+        )
+        assert declared.status_code == 200, declared.text
+        grant = declared.json()
+        service.store.put(grant["object_key"])
+        assert (
+            await client.post(f"uploads/audio/{grant['upload_id']}/complete")
+        ).status_code == 200
+        return {
+            **SAMPLE["Create"],
+            "upload_id": grant["upload_id"],
+            "options": {"language": "zh", "highlights": False},
+        }
+
+    # 创建任务 A；第二次相同键重放模拟“客户端请求超时后安全恢复原任务”。
+    payload_a = await upload_and_declare("a")
+    created_a = await client.post(
+        "analysis-jobs", headers={"Idempotency-Key": "joint-job-a"}, json=payload_a
+    )
+    assert created_a.status_code == 202, created_a.text
+    job_a = created_a.json()["job_id"]
+    replayed_a = await client.post(
+        "analysis-jobs", headers={"Idempotency-Key": "joint-job-a"}, json=payload_a
+    )
+    assert replayed_a.status_code in (200, 202), replayed_a.text
+    assert replayed_a.json()["job_id"] == job_a
+
+    payload_b = await upload_and_declare("b")
+    created_b = await client.post(
+        "analysis-jobs", headers={"Idempotency-Key": "joint-job-b"}, json=payload_b
+    )
+    assert created_b.status_code == 202, created_b.text
+    job_b = created_b.json()["job_id"]
+
+    calls = []
+    _real_adapter(service, settings, _asr_remote(QUOTA, calls, settings.mobile_result_host))
+    await _drain(service)
+
+    status_a = (await client.get("analysis-jobs/" + job_a)).json()
+    status_b = (await client.get("analysis-jobs/" + job_b)).json()
+    assert status_a["status"] == "failed"
+    assert status_a["error"]["code"] == "asr_submit_rejected"
+    assert status_a["error"]["retryable"] is False
+    assert status_b["status"] == "completed"
+    assert [(r["submit_state"], r["remote_id"], r["error_code"]) for r in _stage_rows(service, job_a)] == [
+        ("failed", None, "rejected:403:AllocationQuota.FreeTierOnly")
+    ]
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+
+    # Worker 重启后明确拒绝任务不重投，已完成任务结果保持稳定。
+    await service.worker.stop()
+    await service.worker.start()
+    try:
+        await asyncio.sleep(0.1)
+    finally:
+        await service.worker.stop()
+    assert sum(p.endswith("/transcription") for p in calls) == 2
+    assert (await client.get("analysis-jobs/" + job_a)).json()["error"]["code"] == "asr_submit_rejected"
+    assert (await client.get("analysis-jobs/" + job_b)).json()["status"] == "completed"
+
+    # 未知远端结果：任务失败为 remote_outcome_unknown；重启后不重复提交。
+    unknown_calls = []
+    _real_adapter(
+        service,
+        settings,
+        _asr_remote(
+            httpx.ConnectError("[Errno -2] Name or service not known"),
+            unknown_calls,
+            settings.mobile_result_host,
+        ),
+    )
+    payload_c = await upload_and_declare("c")
+    created_c = await client.post(
+        "analysis-jobs", headers={"Idempotency-Key": "joint-job-c"}, json=payload_c
+    )
+    assert created_c.status_code == 202, created_c.text
+    job_c = created_c.json()["job_id"]
+    await _drain(service)
+    status_c = (await client.get("analysis-jobs/" + job_c)).json()
+    assert status_c["status"] == "failed"
+    assert status_c["error"]["code"] == "remote_outcome_unknown"
+    assert status_c["error"]["retryable"] is False
+    assert [r["submit_state"] for r in _stage_rows(service, job_c)] == ["unknown"]
+    assert sum(p.endswith("/transcription") for p in unknown_calls) == 1
+
+    await service.worker.stop()
+    await service.worker.start()
+    try:
+        await asyncio.sleep(0.1)
+    finally:
+        await service.worker.stop()
+    assert sum(p.endswith("/transcription") for p in unknown_calls) == 1
+    assert (await client.get("analysis-jobs/" + job_c)).json()["error"]["code"] == "remote_outcome_unknown"
+
+    # 幂等重放未产生额外任务；退出并切换账号后无法读取原账号任务。
+    with closing(service.repo.db.connect()) as c:
+        assert c.execute("SELECT COUNT(*) FROM mobile_jobs").fetchone()[0] == 3
+        assert c.execute("SELECT COUNT(*) FROM mobile_stages WHERE stage='transcribing'").fetchone()[0] == 3
+    assert (await client.post("auth/logout")).status_code == 204
+    await login(client, "bob")
+    assert (await client.get("capabilities")).status_code == 200
+    for job in (job_a, job_b, job_c):
+        assert (await client.get("analysis-jobs/" + job)).status_code == 404
+        assert (await client.get("analysis-jobs/" + job + "/result")).status_code == 404
 
 
 async def test_reconcile_refuses_stage_with_remote_task_id(mobile, settings):
