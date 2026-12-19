@@ -27,23 +27,49 @@ _ISOLATED_ENV_FILE.write_text(
     "\n".join(
         [
             f"DATA_DIR={_ISOLATED_DATA}",
+            f"MAINTENANCE_DIR={_ISOLATED_RUN}",
             "DATABASE_NAME=pytest-isolated.sqlite3",
             "",
         ]
     ),
     encoding="utf-8",
 )
-# MAINTENANCE_DIR is intentionally left unset so Settings(data_dir=...)
-# derives maintenance paths under its own temp data_dir; default Settings()
-# uses isolated DATA_DIR below.
-# Settings reads POCKET48_ENV_FILE at import time; point it at the isolated env
-# file so repository .env is never opened unless a test passes _env_file=...
+# Explicitly override inherited process env BEFORE any business module import.
+# Pydantic Settings precedence is init kwargs > process env > dotenv, so
+# writing only a temp env file is not enough when a shell/IDE/CI exports hostile
+# path variables.
 os.environ["POCKET48_ENV_FILE"] = str(_ISOLATED_ENV_FILE)
+os.environ["POCKET48_TEST_ISOLATION"] = "1"
+os.environ["DATA_DIR"] = str(_ISOLATED_DATA)
+os.environ["DATABASE_NAME"] = "pytest-isolated.sqlite3"
+os.environ["MAINTENANCE_DIR"] = str(_ISOLATED_RUN)
+# Path-like Settings fields that could inherit hostile host values: clear them
+# so defaults (or explicit test settings) apply; production behavior unchanged.
+for _env_key in ("FFMPEG_PATH", "FFPROBE_PATH", "POCKET48_PROTECTED_DB"):
+    os.environ.pop(_env_key, None)
+
+# Evidence output may only go outside the repository; reject hostile paths.
+_raw_evidence_dir = os.environ.get("POCKET48_TEST_EVIDENCE_DIR")
+if _raw_evidence_dir:
+    try:
+        _evidence_path = Path(_raw_evidence_dir).resolve(strict=False)
+    except OSError as exc:
+        raise RuntimeError(
+            "POCKET48_TEST_EVIDENCE_DIR cannot be resolved (FAIL CLOSED)"
+        ) from exc
+    if not _evidence_path.is_absolute():
+        raise RuntimeError("POCKET48_TEST_EVIDENCE_DIR must be absolute (FAIL CLOSED)")
+    if _REPO_ROOT == _evidence_path or _REPO_ROOT in _evidence_path.parents:
+        raise RuntimeError(
+            "POCKET48_TEST_EVIDENCE_DIR must not point inside the repository "
+            "(FAIL CLOSED)"
+        )
 
 
 def _protected_db_path() -> Path:
-    override = os.environ.get("POCKET48_PROTECTED_DB")
-    path = Path(override) if override else _REPO_ROOT / "data" / "pocket48.sqlite3"
+    # Deterministic repository production Web DB path; ignore inherited
+    # overrides so a hostile env var cannot redirect the guard.
+    path = _REPO_ROOT / "data" / "pocket48.sqlite3"
     if not path.is_absolute():
         raise RuntimeError(
             "protected production DB path must be absolute (FAIL CLOSED)"

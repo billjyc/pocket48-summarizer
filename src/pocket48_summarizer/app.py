@@ -192,14 +192,20 @@ def create_app(
     return app
 
 
+_cached_app: FastAPI | None = None
+
+
 def __getattr__(name: str):
-    """Lazily build the ASGI app when ``pocket48_summarizer.app:app`` is resolved.
+    """Lazily build and cache the ASGI app when ``pocket48_summarizer.app:app`` is resolved.
 
     Importing this module (tests, workers, type checks) must never initialize a
     database or read ``.env``. Production ``pocket48-summarizer`` CLI passes an
     explicit Settings into create_app(); uvicorn's ``module:app`` access still
-    works through this lazy attribute.
+    works through this lazy attribute and returns the same cached instance.
     """
+    global _cached_app
     if name == "app":
-        return create_app()
+        if _cached_app is None:
+            _cached_app = create_app()
+        return _cached_app
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
