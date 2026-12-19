@@ -650,7 +650,7 @@ async def test_mobile_llm_requests_use_provider_enforced_max_completion_tokens(p
     assert (await client.get(path)).json()["status"] == "completed"
     assert len(provider.bodies) == 2
     limits = sorted(body["max_completion_tokens"] for body in provider.bodies)
-    assert limits == [1536, 2048]
+    assert limits == [1536, 8192]
     assert all("max_tokens" not in body for body in provider.bodies)
     snap = _assert_budget_consistent(service.repo.db)
     # Summary/highlight reservations use requested max_completion_tokens + 10 tolerance.

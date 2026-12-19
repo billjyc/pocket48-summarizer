@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 import threading
@@ -498,7 +497,7 @@ async def test_mock_http_asr_then_llm_reserves_before_send_and_settles(mobile_bu
     llm_calls = [c for c in llm_snap["calls"] if c["stage"] == "summary"]
     assert len(llm_calls) == 1 and llm_calls[0]["state"] == "calling"
     summary_settings = settings.model_copy(
-        update={"llm_max_output_tokens": 2048, "llm_token_limit_field": "max_completion_tokens"}
+        update={"llm_max_output_tokens": 8192, "llm_token_limit_field": "max_completion_tokens"}
     )
     assert llm_calls[0]["reserved_micros"] == budget.llm_quote_micros(
         summary_settings, *observed["llm_prompt"]
@@ -594,7 +593,7 @@ async def test_mock_http_budget_exceeded_blocks_llm_before_send(mobile_budget):
     snap = _snapshot(service.repo.db)
     remaining = snap["available_micros"]
     summary_settings = settings.model_copy(
-        update={"llm_max_output_tokens": 2048, "llm_token_limit_field": "max_completion_tokens"}
+        update={"llm_max_output_tokens": 8192, "llm_token_limit_field": "max_completion_tokens"}
     )
     quote = budget.llm_quote_micros(summary_settings, "x", "y")
     # Reserve a dummy call leaving less than one LLM quote but keeping guard healthy.

@@ -19,6 +19,8 @@ from .worker import StageFailure
 _usage: ContextVar[dict | None] = ContextVar("summary_usage", default=None)
 _status: ContextVar[int | None] = ContextVar("summary_status", default=None)
 _USAGE_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+# Reasoning tokens count toward max_completion_tokens; 2048 truncated long chunks.
+SUMMARY_MAX_OUTPUT_TOKENS = 8192
 
 
 async def record_usage(response):
@@ -60,7 +62,7 @@ chapters 为按时间排序的章节数组，每项含 title、description、evi
 async def node(run, client, version, level, index, items):
     payload = encode(items)
     key = digest([SYSTEM, payload])
-    cost = len((SYSTEM + payload).encode()) + 4096
+    cost = len((SYSTEM + payload).encode()) + SUMMARY_MAX_OUTPUT_TOKENS + 2048
     args = (run.jid, version, level, index)
     settings = client.settings
 
@@ -197,7 +199,7 @@ async def summarize(adapter, run, plan):
     settings = adapter.settings.model_copy(
         update={
             "external_retry_attempts": 1,
-            "llm_max_output_tokens": 2048,
+            "llm_max_output_tokens": SUMMARY_MAX_OUTPUT_TOKENS,
             "llm_token_limit_field": "max_completion_tokens",
         }
     )

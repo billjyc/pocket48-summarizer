@@ -104,3 +104,53 @@ async def test_wave_cancellation_stops_all_requests(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not active
+
+
+async def test_summary_uses_raised_output_token_limit(monkeypatch):
+    rows = [
+        {
+            "segment_id": "s0",
+            "start_ms": 0,
+            "end_ms": 1000,
+            "ordinal": 0,
+            "text": "直播",
+        }
+    ]
+
+    async def db(fn, cursor):
+        return rows[cursor[1] + 1 : cursor[1] + 33]
+
+    captured = {}
+
+    def fake_client(settings, http):
+        captured["settings"] = settings
+        return object()
+
+    async def fake_node(run, client, version, level, index, items):
+        return {
+            "overview": "概述",
+            "chapters": [
+                {
+                    "title": "章节",
+                    "description": "内容",
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "evidence": ["s0"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(summary, "OpenAICompatibleClient", fake_client)
+    monkeypatch.setattr(summary, "node", fake_node)
+    adapter = SimpleNamespace(
+        settings=Settings(_env_file=None, mobile_summary_concurrency=1),
+        transport=None,
+    )
+    result = await summary.summarize(
+        adapter, SimpleNamespace(db=db), {"transcript_version": 1}
+    )
+    settings = captured["settings"]
+    assert settings.llm_max_output_tokens == 8192
+    assert settings.llm_token_limit_field == "max_completion_tokens"
+    assert settings.external_retry_attempts == 1
+    assert result["overview"] == "概述"
