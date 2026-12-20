@@ -530,22 +530,21 @@ class MobileWorker:
                     or (stage == "summarizing" and modules["highlights"] == "skipped")
                     else "queued"
                 )
-            if (stage == "normalizing" and (not failure or not failure.retryable)) or (
-                stage == "transcribing"
-                and failure
-                and failure.code
-                not in (
-                    "remote_outcome_unknown",
-                    "asr_poll_timeout",
-                    "result_fetch_failed",
-                )
+            # 音频对象只在 transcribing 阶段使用；normalizing 结束后（无论成功或可重试失败）
+            # 后续阶段都只依赖已落库的 ASR 产物，可以立即清理，避免可重试失败留下无期限残留。
+            cleanup_at = None
+            if stage == "normalizing":
+                cleanup_at = now
+            elif stage == "transcribing" and failure and failure.code not in (
+                "remote_outcome_unknown",
+                "asr_poll_timeout",
+                "result_fetch_failed",
             ):
+                cleanup_at = now + DAY if failure.retryable else now
+            if cleanup_at is not None:
                 c.execute(
                     "UPDATE mobile_uploads SET cleanup_after_ms=? WHERE id=?",
-                    (
-                        now + DAY if failure and failure.retryable else now,
-                        row["upload_id"],
-                    ),
+                    (cleanup_at, row["upload_id"]),
                 )
             version = row["result_version"]
             if modules["summary"] == "completed" and not (
@@ -701,7 +700,7 @@ class MobileWorker:
         with self.repo.transaction() as c:
             now = self.repo.clock()
             rows = c.execute(
-                """SELECT id,object_key,delete_attempts FROM mobile_uploads
+                """SELECT id,object_key,delete_attempts,state FROM mobile_uploads
                 WHERE cleanup_after_ms<=? AND grant_until_ms+300000<=?
                 AND coalesce(retain_until_ms,0)<=?
                 AND NOT EXISTS(SELECT 1 FROM mobile_jobs j JOIN mobile_stages s ON j.id=s.job_id
@@ -721,16 +720,19 @@ class MobileWorker:
         with self.repo.transaction() as c:
             now = self.repo.clock()
             delay = min(HOUR, 60000 * 2 ** min(row["delete_attempts"], 6))
-            # A PUT accepted shortly before expiration can finish after the first DELETE.
-            recheck = now + DAY if row["delete_attempts"] == 0 else None
+            # 首次成功删除后安排一次 +1 天的迟到 PUT 复查；复查删除成功后停止调度，
+            # 避免已删除记录被 cleanup 循环无限重复 DELETE。
+            was_recheck = row["state"] == "deleted"
+            if success:
+                next_state = "deleted"
+                next_cleanup = None if was_recheck else now + DAY
+            else:
+                next_state = "deleted" if was_recheck else "deleting"
+                next_cleanup = now + delay
             c.execute(
                 """UPDATE mobile_uploads SET state=?,delete_attempts=delete_attempts+1,
                 cleanup_after_ms=? WHERE id=? AND state='deleting'""",
-                (
-                    "deleted" if success else "deleting",
-                    recheck if success else now + delay,
-                    row["id"],
-                ),
+                (next_state, next_cleanup, row["id"]),
             )
 
     def expire_data(self):

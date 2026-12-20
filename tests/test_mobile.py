@@ -235,6 +235,78 @@ async def test_partial_failure_retry_and_cleanup(mobile, caplog):
     assert "sensitive" not in caplog.text
 
 
+async def test_deleted_upload_rechecks_once_then_stops_cleanup_churn(mobile):
+    client, service = mobile
+    path = await create(client, service)
+    for _ in range(5):
+        if not await service.worker.run_one():
+            break
+    assert (await client.get(path)).json()["status"] == "completed"
+    calls = []
+    original_delete = service.store.delete
+
+    async def counting_delete(key):
+        calls.append(key)
+        await original_delete(key)
+
+    service.store.delete = counting_delete
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + HOUR
+    await service.worker.cleanup()
+    assert len(calls) == 1
+    assert not service.store.objects
+    with closing(service.repo.db.connect()) as c:
+        rows = c.execute("SELECT state,cleanup_after_ms FROM mobile_uploads").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["state"] == "deleted"
+    assert rows[0]["cleanup_after_ms"] == now + HOUR + DAY
+
+    service.repo.clock = lambda: now + HOUR + DAY + 1
+    await service.worker.cleanup()
+    assert len(calls) == 2
+    with closing(service.repo.db.connect()) as c:
+        rows = c.execute("SELECT state,cleanup_after_ms FROM mobile_uploads").fetchall()
+    assert rows[0]["state"] == "deleted"
+    assert rows[0]["cleanup_after_ms"] is None
+
+    service.repo.clock = lambda: now + 30 * DAY
+    await service.worker.cleanup()
+    assert len(calls) == 2
+
+
+async def test_retryable_normalizing_failure_still_schedules_upload_cleanup(mobile):
+    client, service = mobile
+    scheduled = False
+    original = service.adapter.execute
+
+    async def fail_normalizing_once(stage, operation_id, inputs):
+        nonlocal scheduled
+        if stage == "normalizing" and not scheduled:
+            scheduled = True
+            raise StageFailure(True)
+        return await original(stage, operation_id, inputs)
+
+    service.adapter.execute = fail_normalizing_once
+    path = await create(client, service)
+    assert await service.worker.run_one()  # transcribing
+    assert await service.worker.run_one()  # normalizing fails retryable
+    failed = (await client.get(path)).json()
+    assert failed["status"] == "failed" and failed["error"]["retryable"]
+    with closing(service.repo.db.connect()) as c:
+        cleanup_after = c.execute("SELECT cleanup_after_ms FROM mobile_uploads").fetchone()[0]
+    assert cleanup_after is not None
+
+    now = service.repo.clock()
+    service.repo.clock = lambda: now + 20 * 60_000
+    await service.worker.cleanup()
+    assert not service.store.objects
+    assert (await client.post(path + "/retry", headers=KEY)).status_code == 202
+    for _ in range(5):
+        if not await service.worker.run_one():
+            break
+    assert (await client.get(path)).json()["status"] == "completed"
+
+
 async def test_lease_loss_and_late_cancel(mobile, settings):
     client, service = mobile
     path = await create(client, service)
