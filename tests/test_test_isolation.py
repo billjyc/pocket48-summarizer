@@ -204,7 +204,7 @@ print(json.dumps({
     assert env_maintenance_dir == isolated_root / "run"
     assert "/p48-pytest-isolated-" in str(isolated_root)
     assert payload["db_exists"] is True
-    assert payload["migrations"] == 44
+    assert payload["migrations"] == 45
 
     assert paths["data_dir"] == isolated_root / "data"
     assert paths["database_path"] == isolated_root / "data" / "pytest-isolated.sqlite3"
@@ -270,6 +270,7 @@ def test_create_app_uses_explicit_temp_dir_and_migration_044(
             ).fetchall()
         }
         assert "044_mobile_g4b_one_job_gate.sql" in versions
+        assert "045_mobile_upload_cleanup_recheck.sql" in versions
         rows = connection.execute("SELECT * FROM mobile_g4b_authorization").fetchall()
     assert rows == [(1, "g4b-one-job-v1", "available", None, None, None, 0, 0)]
     assert production_db_snapshot() == production_db_baseline
