@@ -235,13 +235,55 @@ async def test_partial_failure_retry_and_cleanup(mobile, caplog):
     assert "sensitive" not in caplog.text
 
 
-async def test_deleted_upload_rechecks_once_then_stops_cleanup_churn(mobile):
-    client, service = mobile
-    path = await create(client, service)
-    for _ in range(5):
-        if not await service.worker.run_one():
-            break
-    assert (await client.get(path)).json()["status"] == "completed"
+def _insert_cleanup_upload(
+    service,
+    uid,
+    *,
+    state,
+    cleanup_after_ms,
+    cleanup_recheck=0,
+    created_ms=None,
+):
+    now = service.repo.clock()
+    key = f"mobile/v1/audio/{uid}"
+    with closing(service.repo.db.connect()) as c, c:
+        owner = c.execute(
+            "SELECT id FROM users WHERE username='alice'"
+        ).fetchone()[0]
+        c.execute(
+            """INSERT INTO mobile_uploads(
+                id,owner_id,object_key,declaration_json,size_bytes,actual_bytes,
+                state,created_ms,grant_until_ms,reserve_until_ms,verified_ms,
+                cleanup_after_ms,cleanup_recheck)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                uid,
+                owner,
+                key,
+                "{}",
+                1024,
+                1024,
+                state,
+                now if created_ms is None else created_ms,
+                now - 600000,
+                now - 600000,
+                now if state in ("verified", "bound") else None,
+                cleanup_after_ms,
+                cleanup_recheck,
+            ),
+        )
+    return key
+
+
+def _upload_rows(service):
+    with closing(service.repo.db.connect()) as c:
+        return {
+            row["id"]: row
+            for row in c.execute("SELECT * FROM mobile_uploads").fetchall()
+        }
+
+
+def _track_deletes(service):
     calls = []
     original_delete = service.store.delete
 
@@ -250,28 +292,314 @@ async def test_deleted_upload_rechecks_once_then_stops_cleanup_churn(mobile):
         await original_delete(key)
 
     service.store.delete = counting_delete
+    return calls
+
+
+async def test_deleted_upload_rechecks_once_then_stops_cleanup_churn(mobile):
+    client, service = mobile
+    path = await create(client, service)
+    for _ in range(5):
+        if not await service.worker.run_one():
+            break
+    assert (await client.get(path)).json()["status"] == "completed"
+    calls = _track_deletes(service)
     now = service.repo.clock()
     service.repo.clock = lambda: now + HOUR
     await service.worker.cleanup()
     assert len(calls) == 1
     assert not service.store.objects
-    with closing(service.repo.db.connect()) as c:
-        rows = c.execute("SELECT state,cleanup_after_ms FROM mobile_uploads").fetchall()
+    rows = _upload_rows(service)
     assert len(rows) == 1
-    assert rows[0]["state"] == "deleted"
-    assert rows[0]["cleanup_after_ms"] == now + HOUR + DAY
+    row = next(iter(rows.values()))
+    assert row["state"] == "deleted"
+    assert row["cleanup_recheck"] == 1
+    assert row["cleanup_after_ms"] == now + HOUR + DAY
 
     service.repo.clock = lambda: now + HOUR + DAY + 1
     await service.worker.cleanup()
     assert len(calls) == 2
-    with closing(service.repo.db.connect()) as c:
-        rows = c.execute("SELECT state,cleanup_after_ms FROM mobile_uploads").fetchall()
-    assert rows[0]["state"] == "deleted"
-    assert rows[0]["cleanup_after_ms"] is None
+    row = next(iter(_upload_rows(service).values()))
+    assert row["state"] == "deleted"
+    assert row["cleanup_recheck"] == 0
+    assert row["cleanup_after_ms"] is None
 
     service.repo.clock = lambda: now + 30 * DAY
     await service.worker.cleanup()
     assert len(calls) == 2
+
+
+async def test_first_delete_failure_retry_success_still_rechecks_once(mobile):
+    client, service = mobile
+    now = service.repo.clock()
+    clock = [now]
+    service.repo.clock = lambda: clock[0]
+    key = _insert_cleanup_upload(
+        service, "up_first_fail", state="bound", cleanup_after_ms=clock[0]
+    )
+    service.store.objects[key] = {}
+    calls = _track_deletes(service)
+    service.store.delete_error = True
+    await service.worker.cleanup()
+    assert len(calls) == 1
+    row = _upload_rows(service)["up_first_fail"]
+    assert row["state"] == "deleting"
+    assert row["cleanup_recheck"] == 0
+    assert row["delete_attempts"] == 1
+    assert row["cleanup_after_ms"] == clock[0] + 60000
+    assert key in service.store.objects
+
+    clock[0] += 61000
+    service.store.delete_error = False
+    await service.worker.cleanup()
+    assert len(calls) == 2
+    assert key not in service.store.objects
+    row = _upload_rows(service)["up_first_fail"]
+    assert row["state"] == "deleted"
+    assert row["cleanup_recheck"] == 1
+    assert row["delete_attempts"] == 2
+    assert row["cleanup_after_ms"] == clock[0] + DAY
+
+    clock[0] = row["cleanup_after_ms"] + 1
+    await service.worker.cleanup()
+    assert len(calls) == 3
+    row = _upload_rows(service)["up_first_fail"]
+    assert row["state"] == "deleted"
+    assert row["cleanup_recheck"] == 0
+    assert row["delete_attempts"] == 3
+    assert row["cleanup_after_ms"] is None
+
+    clock[0] += 30 * DAY
+    await service.worker.cleanup()
+    assert len(calls) == 3
+
+
+async def test_recheck_delete_failure_backs_off_then_stops(mobile):
+    client, service = mobile
+    now = service.repo.clock()
+    clock = [now]
+    service.repo.clock = lambda: clock[0]
+    key = _insert_cleanup_upload(
+        service,
+        "up_recheck_fail",
+        state="deleted",
+        cleanup_after_ms=clock[0],
+        cleanup_recheck=1,
+    )
+    service.store.objects[key] = {}
+    calls = _track_deletes(service)
+    service.store.delete_error = True
+    await service.worker.cleanup()
+    assert len(calls) == 1
+    row = _upload_rows(service)["up_recheck_fail"]
+    assert row["state"] == "deleting"
+    assert row["cleanup_recheck"] == 1
+    assert row["delete_attempts"] == 1
+    assert row["cleanup_after_ms"] == clock[0] + 60000
+
+    clock[0] += 61000
+    service.store.delete_error = False
+    await service.worker.cleanup()
+    assert len(calls) == 2
+    assert key not in service.store.objects
+    row = _upload_rows(service)["up_recheck_fail"]
+    assert row["state"] == "deleted"
+    assert row["cleanup_recheck"] == 0
+    assert row["delete_attempts"] == 2
+    assert row["cleanup_after_ms"] is None
+
+    clock[0] += 30 * DAY
+    await service.worker.cleanup()
+    assert len(calls) == 2
+
+
+async def test_worker_restart_recovers_cleanup_phase_after_claim(mobile, settings):
+    client, service = mobile
+    now = service.repo.clock()
+    clock = [now]
+    service.repo.clock = lambda: clock[0]
+    recheck_key = _insert_cleanup_upload(
+        service,
+        "up_claim_recheck",
+        state="deleted",
+        cleanup_after_ms=clock[0],
+        cleanup_recheck=1,
+    )
+    first_key = _insert_cleanup_upload(
+        service,
+        "up_claim_first",
+        state="bound",
+        cleanup_after_ms=clock[0],
+        cleanup_recheck=0,
+    )
+    service.store.objects[recheck_key] = {}
+    service.store.objects[first_key] = {}
+    claimed = service.worker.due()
+    assert {row["id"] for row in claimed} == {"up_claim_recheck", "up_claim_first"}
+    assert {row["id"]: row["cleanup_recheck"] for row in claimed} == {
+        "up_claim_recheck": 1,
+        "up_claim_first": 0,
+    }
+    rows = _upload_rows(service)
+    assert rows["up_claim_recheck"]["state"] == "deleting"
+    assert rows["up_claim_recheck"]["cleanup_recheck"] == 1
+    assert rows["up_claim_first"]["state"] == "deleting"
+    assert rows["up_claim_first"]["cleanup_recheck"] == 0
+    assert rows["up_claim_recheck"]["cleanup_after_ms"] == clock[0] + 600000
+    assert service.store.objects
+
+    clock[0] += 600001
+    restarted = MobileWorker(settings, service.repo, service.store, service.adapter)
+    await restarted.cleanup()
+    rows = _upload_rows(service)
+    assert rows["up_claim_recheck"]["state"] == "deleted"
+    assert rows["up_claim_recheck"]["cleanup_recheck"] == 0
+    assert rows["up_claim_recheck"]["cleanup_after_ms"] is None
+    assert rows["up_claim_first"]["state"] == "deleted"
+    assert rows["up_claim_first"]["cleanup_recheck"] == 1
+    assert rows["up_claim_first"]["cleanup_after_ms"] == clock[0] + DAY
+    assert not service.store.objects
+
+    clock[0] += DAY + 1
+    await restarted.cleanup()
+    rows = _upload_rows(service)
+    assert rows["up_claim_first"]["cleanup_recheck"] == 0
+    assert rows["up_claim_first"]["cleanup_after_ms"] is None
+
+
+async def test_worker_restart_recovers_after_oss_delete_before_db_commit(
+    mobile, settings
+):
+    client, service = mobile
+    now = service.repo.clock()
+    clock = [now]
+    service.repo.clock = lambda: clock[0]
+    first_key = _insert_cleanup_upload(
+        service,
+        "up_delete_committed_oss_first",
+        state="bound",
+        cleanup_after_ms=clock[0],
+        cleanup_recheck=0,
+    )
+    recheck_key = _insert_cleanup_upload(
+        service,
+        "up_delete_committed_oss_recheck",
+        state="deleted",
+        cleanup_after_ms=clock[0],
+        cleanup_recheck=1,
+    )
+    service.store.objects[first_key] = {}
+    service.store.objects[recheck_key] = {}
+    claimed = service.worker.due()
+    assert {row["id"] for row in claimed} == {
+        "up_delete_committed_oss_first",
+        "up_delete_committed_oss_recheck",
+    }
+    # OSS DELETE 成功，但进程在数据库状态提交前退出。
+    for row in claimed:
+        await service.store.delete(row["object_key"])
+    assert not service.store.objects
+    rows = _upload_rows(service)
+    assert rows["up_delete_committed_oss_first"]["state"] == "deleting"
+    assert rows["up_delete_committed_oss_recheck"]["state"] == "deleting"
+
+    clock[0] += 600001
+    restarted = MobileWorker(settings, service.repo, service.store, service.adapter)
+    await restarted.cleanup()
+    rows = _upload_rows(service)
+    assert rows["up_delete_committed_oss_recheck"]["state"] == "deleted"
+    assert rows["up_delete_committed_oss_recheck"]["cleanup_recheck"] == 0
+    assert rows["up_delete_committed_oss_recheck"]["cleanup_after_ms"] is None
+    assert rows["up_delete_committed_oss_first"]["state"] == "deleted"
+    assert rows["up_delete_committed_oss_first"]["cleanup_recheck"] == 1
+    assert rows["up_delete_committed_oss_first"]["cleanup_after_ms"] == clock[0] + DAY
+
+    clock[0] += DAY + 1
+    await restarted.cleanup()
+    rows = _upload_rows(service)
+    assert rows["up_delete_committed_oss_first"]["cleanup_recheck"] == 0
+    assert rows["up_delete_committed_oss_first"]["cleanup_after_ms"] is None
+
+
+async def test_expire_data_keeps_uploads_with_unfinished_cleanup(mobile):
+    client, service = mobile
+    now = service.repo.clock()
+    clock = [now]
+    service.repo.clock = lambda: clock[0]
+    old = now - 91 * DAY
+    _insert_cleanup_upload(
+        service,
+        "up_old_recheck",
+        state="deleted",
+        cleanup_after_ms=clock[0] + DAY,
+        cleanup_recheck=1,
+        created_ms=old,
+    )
+    _insert_cleanup_upload(
+        service,
+        "up_old_deleting",
+        state="deleting",
+        cleanup_after_ms=clock[0] + 60000,
+        cleanup_recheck=0,
+        created_ms=old,
+    )
+    service.worker.expire_data()
+    rows = _upload_rows(service)
+    assert "up_old_recheck" in rows
+    assert "up_old_deleting" in rows
+    assert rows["up_old_recheck"]["cleanup_recheck"] == 1
+    assert rows["up_old_recheck"]["cleanup_after_ms"] == clock[0] + DAY
+
+
+async def test_expire_data_reclaims_only_fully_cleaned_unreferenced_uploads(mobile):
+    client, service = mobile
+    now = service.repo.clock()
+    old = now - 91 * DAY
+    _insert_cleanup_upload(
+        service,
+        "up_old_done",
+        state="deleted",
+        cleanup_after_ms=None,
+        cleanup_recheck=0,
+        created_ms=old,
+    )
+    _insert_cleanup_upload(
+        service,
+        "up_old_done_job",
+        state="deleted",
+        cleanup_after_ms=None,
+        cleanup_recheck=0,
+        created_ms=old,
+    )
+    with closing(service.repo.db.connect()) as c, c:
+        owner = c.execute(
+            "SELECT id FROM users WHERE username='alice'"
+        ).fetchone()[0]
+        c.execute(
+            """INSERT INTO mobile_jobs(
+                id,owner_id,upload_id,source_json,audio_json,options_json,
+                danmaku_offset_ms,state,modules_json,warnings_json,
+                created_ms,updated_ms,next_run_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "job_old_referenced",
+                owner,
+                "up_old_done_job",
+                "{}",
+                "{}",
+                "{}",
+                0,
+                "completed",
+                "{}",
+                "[]",
+                now,
+                now,
+                now,
+            ),
+        )
+    service.worker.expire_data()
+    rows = _upload_rows(service)
+    assert "up_old_done" not in rows
+    assert "up_old_done_job" in rows
 
 
 async def test_retryable_normalizing_failure_still_schedules_upload_cleanup(mobile):

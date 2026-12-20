@@ -69,6 +69,7 @@ def test_concurrent_database_initialization_is_serialized(tmp_path):
         "042_mobile_reconciliations.sql",
         "043_mobile_budget.sql",
         "044_mobile_g4b_one_job_gate.sql",
+        "045_mobile_upload_cleanup_recheck.sql",
     ]
 
 
@@ -625,3 +626,86 @@ def test_configurable_clip_migration_backfills_legacy_rows_idempotently(
     assert exports[0].subtitle_font_family == "sans"
     assert exports[0].landscape_theme == "cream"
     assert exports[0].status == "completed"
+
+
+def test_mobile_uploads_cleanup_recheck_migration_backfills_pending_deleted_rows(
+    tmp_path,
+):
+    database_path = tmp_path / "mobile-cleanup-recheck-migration.sqlite3"
+    migration_dir = (
+        Path(__file__).parents[1]
+        / "src"
+        / "pocket48_summarizer"
+        / "migrations"
+    )
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        """
+        CREATE TABLE schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    for migration in sorted(migration_dir.glob("*.sql")):
+        if migration.name == "045_mobile_upload_cleanup_recheck.sql":
+            break
+        connection.executescript(migration.read_text(encoding="utf-8"))
+        connection.execute(
+            """
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (?, datetime('now'))
+            """,
+            (migration.name,),
+        )
+    now = 1_800_000_000_000
+    day_ms = 24 * 3_600_000
+    old = now - 91 * day_ms
+    for uid, state, cleanup_after in (
+        ("up_legacy_pending", "deleted", now + day_ms),
+        ("up_legacy_done", "deleted", None),
+        ("up_legacy_deleting", "deleting", now + 60_000),
+    ):
+        connection.execute(
+            """INSERT INTO mobile_uploads(
+                id,owner_id,object_key,declaration_json,size_bytes,actual_bytes,
+                state,created_ms,grant_until_ms,reserve_until_ms,cleanup_after_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                uid,
+                "owner-legacy",
+                f"mobile/v1/audio/{uid}",
+                "{}",
+                1024,
+                1024,
+                state,
+                old,
+                now - 600000,
+                now - 600000,
+                cleanup_after,
+            ),
+        )
+    connection.commit()
+    connection.close()
+
+    Database(database_path).initialize()
+
+    with Database(database_path).connect() as migrated:
+        rows = {
+            row["id"]: row
+            for row in migrated.execute("SELECT * FROM mobile_uploads").fetchall()
+        }
+        versions = {
+            row["version"]
+            for row in migrated.execute(
+                "SELECT version FROM schema_migrations"
+            ).fetchall()
+        }
+    assert "045_mobile_upload_cleanup_recheck.sql" in versions
+    assert rows["up_legacy_pending"]["state"] == "deleted"
+    assert rows["up_legacy_pending"]["cleanup_recheck"] == 1
+    assert rows["up_legacy_done"]["cleanup_recheck"] == 0
+    # 旧库 deleting 记录无法判断首次/复查，保守从首次删除阶段恢复，
+    # 成功后仍安排一次迟到 PUT 复查。
+    assert rows["up_legacy_deleting"]["state"] == "deleting"
+    assert rows["up_legacy_deleting"]["cleanup_recheck"] == 0

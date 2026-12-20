@@ -700,7 +700,7 @@ class MobileWorker:
         with self.repo.transaction() as c:
             now = self.repo.clock()
             rows = c.execute(
-                """SELECT id,object_key,delete_attempts,state FROM mobile_uploads
+                """SELECT id,object_key,delete_attempts,cleanup_recheck FROM mobile_uploads
                 WHERE cleanup_after_ms<=? AND grant_until_ms+300000<=?
                 AND coalesce(retain_until_ms,0)<=?
                 AND NOT EXISTS(SELECT 1 FROM mobile_jobs j JOIN mobile_stages s ON j.id=s.job_id
@@ -720,19 +720,23 @@ class MobileWorker:
         with self.repo.transaction() as c:
             now = self.repo.clock()
             delay = min(HOUR, 60000 * 2 ** min(row["delete_attempts"], 6))
-            # 首次成功删除后安排一次 +1 天的迟到 PUT 复查；复查删除成功后停止调度，
-            # 避免已删除记录被 cleanup 循环无限重复 DELETE。
-            was_recheck = row["state"] == "deleted"
+            # 清理阶段持久化在 cleanup_recheck：首次成功删除后置 1 并安排一次 +1 天
+            # 迟到 PUT 复查；复查成功后清 0 并停止调度。进程重启时只看持久化状态，
+            # 不依赖仅在内存中保留的领取前 state。
+            was_recheck = bool(row["cleanup_recheck"])
             if success:
                 next_state = "deleted"
+                next_recheck = 0 if was_recheck else 1
                 next_cleanup = None if was_recheck else now + DAY
             else:
-                next_state = "deleted" if was_recheck else "deleting"
+                next_state = "deleting"
+                next_recheck = 1 if was_recheck else 0
                 next_cleanup = now + delay
             c.execute(
-                """UPDATE mobile_uploads SET state=?,delete_attempts=delete_attempts+1,
-                cleanup_after_ms=? WHERE id=? AND state='deleting'""",
-                (next_state, next_cleanup, row["id"]),
+                """UPDATE mobile_uploads SET state=?,cleanup_recheck=?,
+                delete_attempts=delete_attempts+1,cleanup_after_ms=?
+                WHERE id=? AND state='deleting'""",
+                (next_state, next_recheck, next_cleanup, row["id"]),
             )
 
     def expire_data(self):
@@ -782,7 +786,9 @@ class MobileWorker:
                     )
                     c.execute("DELETE FROM mobile_danmaku WHERE job_id=?", (row["id"],))
             c.execute(
-                """DELETE FROM mobile_uploads WHERE state='deleted' AND created_ms<=?
+                """DELETE FROM mobile_uploads WHERE state='deleted'
+                AND cleanup_recheck=0 AND cleanup_after_ms IS NULL
+                AND created_ms<=?
                 AND NOT EXISTS (SELECT 1 FROM mobile_jobs WHERE upload_id=mobile_uploads.id)""",
                 (now - 90 * DAY,),
             )
