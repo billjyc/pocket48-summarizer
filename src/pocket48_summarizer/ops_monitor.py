@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -30,7 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import logsafe
+from . import logsafe, ops_profile
+from .mobile.safety_gate import GATE_FILENAME
 
 log = logging.getLogger("pocket48_summarizer.ops_monitor")
 
@@ -62,6 +64,18 @@ RUNBOOK = {
     "budget_spend_anomaly": "deploy/OPERATIONS-RUNBOOK.md#budget",
     "monitor_interrupted": "deploy/OPERATIONS-RUNBOOK.md#monitoring",
     "monitor_state_corrupt": "deploy/OPERATIONS-RUNBOOK.md#monitoring",
+    "api_service_unhealthy": "deploy/OPERATIONS-RUNBOOK.md#api-service",
+    "api_worker_role_mismatch": "deploy/OPERATIONS-RUNBOOK.md#api-service",
+    "tls_cert_invalid": "deploy/OPERATIONS-RUNBOOK.md#tls-certificate",
+    "tls_cert_expiry_30": "deploy/OPERATIONS-RUNBOOK.md#tls-certificate",
+    "tls_cert_expiry_14": "deploy/OPERATIONS-RUNBOOK.md#tls-certificate",
+    "tls_cert_expiry_7": "deploy/OPERATIONS-RUNBOOK.md#tls-certificate",
+    "memory_pressure_low": "deploy/OPERATIONS-RUNBOOK.md#memory",
+    "oom_kill_detected": "deploy/OPERATIONS-RUNBOOK.md#memory",
+    "api_memory_high": "deploy/OPERATIONS-RUNBOOK.md#memory",
+    "worker_memory_high": "deploy/OPERATIONS-RUNBOOK.md#memory",
+    "restore_safety_gate_active": "deploy/OPERATIONS-RUNBOOK.md#restore-gate",
+    "monitor_stopped": "deploy/OPERATIONS-RUNBOOK.md#monitoring",
 }
 
 
@@ -98,6 +112,12 @@ class OpsConfig:
     metrics_url: str = "https://api.snh48stats.top/metrics"
     metrics_token: str = ""
     expected_release: str = ""
+    deploy_profile: str = "mobile"
+    app_env_file: str = "/etc/pocket48-mobile/app.env"
+    api_unit: str = "pocket48-mobile-api.service"
+    api_release_link: str = ""
+    api_release_dir: str = ""
+    api_worker_enabled_expected: bool | None = False
     active_slot_file: str = "/var/lib/pocket48-summarizer/deploy/active-slot"
     slots_dir: str = "/opt/pocket48-summarizer-slots"
     http_timeout_seconds: float = 5.0
@@ -107,25 +127,25 @@ class OpsConfig:
     api_4xx_threshold_ratio: float = 0.25
     api_window_seconds: int = 300
     api_min_requests: int = 20
-    worker_unit: str = "pocket48-worker.service"
+    worker_unit: str = "pocket48-mobile-worker.service"
     worker_expected: bool = True
-    maintenance_dir: str = "/run/pocket48-summarizer"
-    maintenance_file: str = ""
-    worker_ready_file: str = "/run/pocket48-summarizer/worker-ready"
-    worker_heartbeat_file: str = (
-        "/run/pocket48-summarizer/worker-heartbeat"
-    )
+    maintenance_dir: str = "/run/pocket48-mobile"
+    maintenance_file: str = "/run/pocket48-mobile/ops-maintenance"
+    worker_ready_file: str = "/run/pocket48-mobile/worker-ready"
+    worker_heartbeat_file: str = "/run/pocket48-mobile/worker-heartbeat"
     mobile_worker_ready_file: str = (
-        "/run/pocket48-summarizer/mobile-worker-ready"
+        "/run/pocket48-mobile/mobile-worker-ready"
     )
     mobile_worker_heartbeat_file: str = (
-        "/run/pocket48-summarizer/mobile-worker-heartbeat"
+        "/run/pocket48-mobile/mobile-worker-heartbeat"
     )
     worker_heartbeat_stale_seconds: int = 120
     systemctl_bin: str = "systemctl"
-    database_path: str = "/var/lib/pocket48-summarizer/pocket48.sqlite3"
-    backup_dir: str = "/var/backups/pocket48-summarizer"
+    database_path: str = ""
+    database_source: str = "unknown"
+    backup_dir: str = "/var/backups/pocket48-mobile"
     backup_max_age_hours: float = 26.0
+    backup_hash_verify_interval_seconds: int = 86400
     queue_backlog_threshold: int = 20
     queue_max_wait_seconds: int = 900
     db_wal_max_bytes: int = 256 * 1024 * 1024
@@ -136,7 +156,7 @@ class OpsConfig:
     budget_daily_spike_multiplier: float = 3.0
     budget_daily_spike_floor_micros: int = 500_000
     monitor_max_gap_seconds: int = 180
-    state_dir: str = "/var/lib/pocket48-summarizer/ops-monitor"
+    state_dir: str = "/var/lib/pocket48-mobile/ops-monitor"
     webhook_url: str = ""
     webhook_header: str = "Authorization"
     webhook_token: str = ""
@@ -153,6 +173,21 @@ class OpsConfig:
         "worker_heartbeat_stale",
         "queue_backlog",
     )
+    tls_cert_path: str = ""
+    tls_hostname: str = ""
+    tls_ca_file: str = ""
+    tls_cert_notice_days: int = 30
+    tls_cert_warn_days: int = 14
+    tls_cert_critical_days: int = 7
+    cert_check_timeout_seconds: float = 4.0
+    meminfo_path: str = "/proc/meminfo"
+    vmstat_path: str = "/proc/vmstat"
+    proc_root: str = "/proc"
+    memory_min_available_bytes: int = 300 * 1024 * 1024
+    memory_low_consecutive: int = 3
+    api_memory_max_bytes: int = 512 * 1024 * 1024
+    worker_memory_max_bytes: int = 1024 * 1024 * 1024
+    restore_gate_file: str = ""
     dry_run: bool = False
 
 
@@ -203,17 +238,61 @@ def _validate_probe_url(key: str, url: str) -> None:
     )
 
 
+def _env_optional_bool(env: dict[str, str], key: str, default: bool | None) -> bool | None:
+    if env.get(key) in (None, ""):
+        return default
+    return _env_bool(env, key, bool(default))
+
+
 def load_config(env: dict[str, str] | None = None) -> OpsConfig:
     env = dict(os.environ if env is None else env)
+    profile_name = env.get("OPS_DEPLOY_PROFILE", "mobile")
+    try:
+        profile = ops_profile.get_profile(profile_name)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    app_env_file = env.get("OPS_APP_ENV_FILE", profile.app_env_file)
+    app_env = ops_profile.read_env_file_if_present(app_env_file)
+    database_path, database_source = ops_profile.resolve_database_path(
+        profile,
+        explicit=env.get("OPS_DATABASE_PATH", ""),
+        app_env_path=app_env_file,
+        process_env=env,
+    )
+    if not database_path:
+        raise ConfigError(
+            "database path unknown: set OPS_DATABASE_PATH or provide "
+            f"DATA_DIR and DATABASE_NAME in {app_env_file}"
+        )
+    runtime_dir = env.get("OPS_RUNTIME_DIR", profile.default_runtime_dir)
+    health_url = env.get(
+        "OPS_HEALTH_URL", "https://api.snh48stats.top/healthz"
+    )
+    health_host = urllib.parse.urlsplit(health_url).hostname or ""
+    tls_hostname = env.get("OPS_TLS_HOSTNAME", "")
+    if not tls_hostname and health_host not in LOOPBACK_HOSTS:
+        tls_hostname = health_host
+    state_dir = env.get(
+        "OPS_STATE_DIR", str(Path(profile.default_data_dir) / "ops-monitor")
+    )
     config = OpsConfig(
-        health_url=env.get(
-            "OPS_HEALTH_URL", "https://api.snh48stats.top/healthz"
-        ),
+        health_url=health_url,
         metrics_url=env.get(
             "OPS_METRICS_URL", "https://api.snh48stats.top/metrics"
         ),
         metrics_token=env.get("OPS_METRICS_TOKEN", ""),
         expected_release=env.get("OPS_EXPECTED_RELEASE", ""),
+        deploy_profile=profile.name,
+        app_env_file=app_env_file,
+        api_unit=env.get(
+            "OPS_API_UNIT",
+            profile.api_units[0] if profile.api_units else "",
+        ),
+        api_release_link=env.get("OPS_API_RELEASE_LINK", ""),
+        api_release_dir=env.get("OPS_API_RELEASE_DIR", ""),
+        api_worker_enabled_expected=_env_optional_bool(
+            env, "OPS_EXPECT_API_WORKER_ENABLED", False
+        ),
         active_slot_file=env.get(
             "OPS_ACTIVE_SLOT_FILE",
             "/var/lib/pocket48-summarizer/deploy/active-slot",
@@ -235,44 +314,44 @@ def load_config(env: dict[str, str] | None = None) -> OpsConfig:
         ),
         api_window_seconds=_env_int(env, "OPS_API_WINDOW_SECONDS", 300),
         api_min_requests=_env_int(env, "OPS_API_MIN_REQUESTS", 20),
-        worker_unit=env.get("OPS_WORKER_UNIT", "pocket48-worker.service"),
-        worker_expected=_env_bool(env, "OPS_WORKER_EXPECTED", True),
-        maintenance_dir=env.get(
-            "OPS_MAINTENANCE_DIR", "/run/pocket48-summarizer"
+        worker_unit=env.get(
+            "OPS_WORKER_UNIT",
+            profile.worker_units[0] if profile.worker_units else "",
         ),
+        worker_expected=_env_bool(env, "OPS_WORKER_EXPECTED", True),
+        maintenance_dir=env.get("OPS_MAINTENANCE_DIR", runtime_dir),
         maintenance_file=env.get(
             "OPS_MAINTENANCE_FILE",
-            "/run/pocket48-summarizer/ops-maintenance",
+            str(Path(runtime_dir) / "ops-maintenance"),
         ),
         worker_ready_file=env.get(
             "OPS_WORKER_READY_FILE",
-            "/run/pocket48-summarizer/worker-ready",
+            str(Path(runtime_dir) / "worker-ready"),
         ),
         worker_heartbeat_file=env.get(
             "OPS_WORKER_HEARTBEAT_FILE",
-            "/run/pocket48-summarizer/worker-heartbeat",
+            str(Path(runtime_dir) / "worker-heartbeat"),
         ),
         mobile_worker_ready_file=env.get(
             "OPS_MOBILE_WORKER_READY_FILE",
-            "/run/pocket48-summarizer/mobile-worker-ready",
+            str(Path(runtime_dir) / "mobile-worker-ready"),
         ),
         mobile_worker_heartbeat_file=env.get(
             "OPS_MOBILE_WORKER_HEARTBEAT_FILE",
-            "/run/pocket48-summarizer/mobile-worker-heartbeat",
+            str(Path(runtime_dir) / "mobile-worker-heartbeat"),
         ),
         worker_heartbeat_stale_seconds=_env_int(
             env, "OPS_WORKER_HEARTBEAT_STALE_SECONDS", 120
         ),
         systemctl_bin=env.get("OPS_SYSTEMCTL_BIN", "systemctl"),
-        database_path=env.get(
-            "OPS_DATABASE_PATH",
-            "/var/lib/pocket48-summarizer/pocket48.sqlite3",
-        ),
-        backup_dir=env.get(
-            "OPS_BACKUP_DIR", "/var/backups/pocket48-summarizer"
-        ),
+        database_path=database_path,
+        database_source=database_source,
+        backup_dir=env.get("OPS_BACKUP_DIR", profile.default_backup_dir),
         backup_max_age_hours=_env_float(
             env, "OPS_BACKUP_MAX_AGE_HOURS", 26.0
+        ),
+        backup_hash_verify_interval_seconds=_env_int(
+            env, "OPS_BACKUP_HASH_VERIFY_INTERVAL_SECONDS", 86400
         ),
         queue_backlog_threshold=_env_int(
             env, "OPS_QUEUE_BACKLOG_THRESHOLD", 20
@@ -304,9 +383,7 @@ def load_config(env: dict[str, str] | None = None) -> OpsConfig:
         monitor_max_gap_seconds=_env_int(
             env, "OPS_MONITOR_MAX_GAP_SECONDS", 180
         ),
-        state_dir=env.get(
-            "OPS_STATE_DIR", "/var/lib/pocket48-summarizer/ops-monitor"
-        ),
+        state_dir=state_dir,
         webhook_url=env.get("OPS_ALERT_WEBHOOK_URL", ""),
         webhook_header=env.get("OPS_ALERT_WEBHOOK_HEADER", "Authorization"),
         webhook_token=env.get("OPS_ALERT_WEBHOOK_TOKEN", ""),
@@ -323,6 +400,31 @@ def load_config(env: dict[str, str] | None = None) -> OpsConfig:
         ),
         alert_retry_max_seconds=_env_int(
             env, "OPS_ALERT_RETRY_MAX_SECONDS", 900
+        ),
+        tls_cert_path=env.get("OPS_TLS_CERT_PATH", ""),
+        tls_hostname=tls_hostname,
+        tls_ca_file=env.get("OPS_TLS_CA_FILE", ""),
+        tls_cert_notice_days=_env_int(env, "OPS_TLS_CERT_NOTICE_DAYS", 30),
+        tls_cert_warn_days=_env_int(env, "OPS_TLS_CERT_WARN_DAYS", 14),
+        tls_cert_critical_days=_env_int(env, "OPS_TLS_CERT_CRITICAL_DAYS", 7),
+        meminfo_path=env.get("OPS_MEMINFO_PATH", "/proc/meminfo"),
+        vmstat_path=env.get("OPS_VMSTAT_PATH", "/proc/vmstat"),
+        proc_root=env.get("OPS_PROC_ROOT", "/proc"),
+        memory_min_available_bytes=_env_int(
+            env, "OPS_MEMORY_MIN_AVAILABLE_BYTES", 300 * 1024 * 1024
+        ),
+        memory_low_consecutive=_env_int(
+            env, "OPS_MEMORY_LOW_CONSECUTIVE", 3
+        ),
+        api_memory_max_bytes=_env_int(
+            env, "OPS_API_MEMORY_MAX_BYTES", 512 * 1024 * 1024
+        ),
+        worker_memory_max_bytes=_env_int(
+            env, "OPS_WORKER_MEMORY_MAX_BYTES", 1024 * 1024 * 1024
+        ),
+        restore_gate_file=env.get(
+            "OPS_RESTORE_GATE_FILE",
+            str(Path(database_path).parent / GATE_FILENAME),
         ),
         dry_run=_env_bool(env, "OPS_DRY_RUN", False),
     )
@@ -412,6 +514,10 @@ class OpsMonitor:
         )
         self._sender = sender or self._send_webhook
         self.state_file = Path(config.state_dir) / "state.json"
+        self.stats: dict[str, float] = {}
+
+    def _stat_add(self, key: str, amount: float = 1.0) -> None:
+        self.stats[key] = float(self.stats.get(key, 0.0)) + amount
 
     # ------------------------------------------------------------------
     # HTTP helpers
@@ -421,6 +527,7 @@ class OpsMonitor:
     ) -> ProbeResult:
         if not url:
             return ProbeResult(False, None, "not_configured", b"", 0.0)
+        self._stat_add("network_requests")
         request = urllib.request.Request(
             url,
             headers=headers or {},
@@ -467,6 +574,7 @@ class OpsMonitor:
 
     def _send_webhook(self, payload: dict[str, Any]) -> tuple[bool, str]:
         config = self.config
+        self._stat_add("network_requests")
         body = json.dumps(
             payload, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
@@ -517,9 +625,34 @@ class OpsMonitor:
     # ------------------------------------------------------------------
     # Signal collection
     # ------------------------------------------------------------------
+    def _systemd_info(self, unit: str) -> dict[str, Any]:
+        if not unit:
+            return {"available": False, "error": "not_configured"}
+        return ops_profile.systemd_show(
+            unit,
+            systemctl_bin=self.config.systemctl_bin,
+            timeout=self.config.connect_check_timeout_seconds,
+        )
+
     def _expected_release(self) -> str:
         if self.config.expected_release:
             return self.config.expected_release
+        try:
+            profile = ops_profile.get_profile(self.config.deploy_profile)
+        except ValueError:
+            profile = ops_profile.MOBILE_PROFILE
+        info = self._systemd_info(self.config.api_unit)
+        resolved = ops_profile.resolve_release(
+            profile,
+            explicit=self.config.api_release_dir,
+            explicit_link=self.config.api_release_link,
+            app_env=ops_profile.read_env_file_if_present(
+                self.config.app_env_file
+            ),
+            systemd_info=info,
+        )
+        if resolved.get("version"):
+            return str(resolved["version"])
         try:
             active_slot = Path(
                 self.config.active_slot_file
@@ -527,14 +660,37 @@ class OpsMonitor:
             if not active_slot:
                 return ""
             target = Path(self.config.slots_dir) / active_slot
-            resolved = target.resolve(strict=True)
-            return resolved.name
+            resolved_slot = target.resolve(strict=True)
+            return resolved_slot.name
         except OSError:
             return ""
+
+    def _collect_api_service_alerts(self) -> list[Alert]:
+        config = self.config
+        if not config.api_unit:
+            return []
+        info = self._systemd_info(config.api_unit)
+        state = ops_profile.classify_unit(info)
+        if state in {"active", "activating"}:
+            return []
+        return [
+            Alert(
+                key="api_service_unhealthy",
+                severity="P1",
+                title="API systemd 服务状态异常",
+                message=(
+                    "api service unhealthy: "
+                    f"unit={config.api_unit} state={state}"
+                ),
+                value=state,
+                threshold="active",
+            )
+        ]
 
     def _collect_api_alerts(self, now_ms: int) -> list[Alert]:
         config = self.config
         alerts: list[Alert] = []
+        alerts.extend(self._collect_api_service_alerts())
         result = self._http_get(
             config.health_url, config.http_timeout_seconds
         )
@@ -607,6 +763,24 @@ class OpsMonitor:
                 )
             )
             return alerts
+        expected_worker_enabled = config.api_worker_enabled_expected
+        if expected_worker_enabled is not None:
+            actual_worker_enabled = payload.get("worker_enabled")
+            if bool(actual_worker_enabled) != expected_worker_enabled:
+                alerts.append(
+                    Alert(
+                        key="api_worker_role_mismatch",
+                        severity="P1",
+                        title="API 进程 Worker 角色与部署基线不一致",
+                        message=(
+                            "api worker_enabled mismatch: "
+                            f"expected={str(expected_worker_enabled).lower()} "
+                            f"actual={str(actual_worker_enabled).lower()}"
+                        ),
+                        value=actual_worker_enabled,
+                        threshold=expected_worker_enabled,
+                    )
+                )
         expected = self._expected_release()
         release = str(payload.get("release", ""))
         if expected and release != expected:
@@ -820,34 +994,9 @@ class OpsMonitor:
                 )
         return alerts
 
-    def _systemd_state(self) -> str | None:
-        binary = self.config.systemctl_bin
-        resolved = binary if os.path.sep in binary else shutil.which(binary)
-        if not resolved or not Path(resolved).exists():
-            return None
-        try:
-            result = subprocess.run(
-                [
-                    resolved,
-                    "show",
-                    "-p",
-                    "ActiveState",
-                    "--value",
-                    self.config.worker_unit,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=self.config.connect_check_timeout_seconds,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0:
-            return None
-        value = result.stdout.strip().lower()
-        if value in {"active", "inactive", "failed", "activating", "deactivating", "reloading"}:
-            return value
-        return None
+    def _systemd_state(self) -> str:
+        info = self._systemd_info(self.config.worker_unit)
+        return ops_profile.classify_unit(info)
 
     @staticmethod
     def _heartbeat_age_seconds(path: Path, now_ms: int) -> int | None:
@@ -905,8 +1054,44 @@ class OpsMonitor:
                     threshold="active",
                 )
             ]
+        if service_state in {
+            "not_found",
+            "query_failed",
+            "unavailable",
+            "timeout",
+            "permission_denied",
+            "systemd_unavailable",
+            "unknown",
+        }:
+            return [
+                Alert(
+                    key="worker_unhealthy",
+                    severity="P1",
+                    title="Worker 服务状态无法确认",
+                    message=(
+                        "worker unhealthy: reason=service_status_unknown "
+                        f"role={role} service_state={service_state}"
+                    ),
+                    value=service_state,
+                    threshold="active",
+                )
+            ]
         if service_state == "activating":
             return []
+        if service_state in {"deactivating", "reloading"}:
+            return [
+                Alert(
+                    key="worker_unhealthy",
+                    severity="P1",
+                    title="Worker 服务正在切换且无维护标记",
+                    message=(
+                        "worker unhealthy: reason=transitioning "
+                        f"role={role} service_state={service_state}"
+                    ),
+                    value=service_state,
+                    threshold="active",
+                )
+            ]
         if heartbeat is None or not heartbeat.exists():
             if ready is not None and ready.exists() and service_state == "active":
                 reason = "heartbeat_missing"
@@ -977,6 +1162,7 @@ class OpsMonitor:
     def _readonly_db(self):
         path = Path(self.config.database_path)
         connection: sqlite3.Connection | None = None
+        started = time.perf_counter()
         try:
             connection = sqlite3.connect(
                 path.resolve().as_uri() + "?mode=ro",
@@ -995,6 +1181,9 @@ class OpsMonitor:
                     connection.execute("ROLLBACK")
                 with contextlib.suppress(sqlite3.Error):
                     connection.close()
+            self._stat_add(
+                "db_query_ms", (time.perf_counter() - started) * 1000.0
+            )
 
     @staticmethod
     def _has_table(connection: sqlite3.Connection, name: str) -> bool:
@@ -1319,7 +1508,21 @@ class OpsMonitor:
                 break
         return alerts
 
-    def _collect_backup_alerts(self, now_ms: int) -> list[Alert]:
+    def _backup_sha256(self, path: Path) -> str:
+        digest = hashlib.sha256()
+        started = time.perf_counter()
+        size = 0
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
+        self._stat_add("backup_hash_ms", (time.perf_counter() - started) * 1000.0)
+        self._stat_add("backup_hash_bytes", float(size))
+        return digest.hexdigest()
+
+    def _collect_backup_alerts(
+        self, now_ms: int, state: dict[str, Any]
+    ) -> list[Alert]:
         config = self.config
         backup_dir = Path(config.backup_dir)
         if not backup_dir.is_dir():
@@ -1334,73 +1537,80 @@ class OpsMonitor:
                 )
             ]
         marker = backup_dir / "last-success.json"
-        age_hours: float | None = None
-        if marker.exists():
-            try:
-                metadata = json.loads(marker.read_text(encoding="utf-8"))
-                if not isinstance(metadata, dict):
-                    raise ValueError("invalid marker")
-                finished_ms = _parse_int(metadata.get("finished_ms"), 0)
-                filename = metadata.get("filename")
-                size_bytes = _parse_int(metadata.get("size_bytes"), 0)
-                integrity = metadata.get("integrity")
-                if (
-                    finished_ms <= 0
-                    or not isinstance(filename, str)
-                    or not filename.startswith("pocket48-")
-                    or not filename.endswith(".sqlite3")
-                    or integrity != "ok"
-                ):
-                    raise ValueError("invalid marker fields")
-                backup_file = backup_dir / filename
-                stat = backup_file.stat()
-                if stat.st_size <= 0 or (
-                    size_bytes > 0 and stat.st_size != size_bytes
-                ):
-                    return [
-                        Alert(
-                            key="backup_invalid",
-                            severity="P1",
-                            title="最近备份文件无效",
-                            message=(
-                                "backup invalid: reason=size_mismatch "
-                                f"size_bytes={stat.st_size}"
-                            ),
-                            value=stat.st_size,
-                            threshold="non-empty matching marker",
-                        )
-                    ]
-                age_hours = max(0.0, (now_ms - finished_ms) / 3_600_000)
-            except (OSError, ValueError, json.JSONDecodeError, TypeError):
+        if not marker.exists():
+            return [
+                Alert(
+                    key="backup_invalid",
+                    severity="P1",
+                    title="缺少最近备份成功标记",
+                    message="backup invalid: reason=marker_missing",
+                    value="marker_missing",
+                    threshold="valid marker with sha256",
+                )
+            ]
+        try:
+            metadata = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                raise ValueError("invalid marker")
+            finished_ms = _parse_int(metadata.get("finished_ms"), 0)
+            filename = metadata.get("filename")
+            size_bytes = _parse_int(metadata.get("size_bytes"), 0)
+            integrity = metadata.get("integrity")
+            sha256 = metadata.get("sha256")
+            if (
+                finished_ms <= 0
+                or not isinstance(filename, str)
+                or not filename.startswith("pocket48-")
+                or not filename.endswith(".sqlite3")
+                or integrity != "ok"
+                or not isinstance(sha256, str)
+                or len(sha256) != 64
+                or any(ch not in "0123456789abcdef" for ch in sha256.lower())
+            ):
+                raise ValueError("invalid marker fields")
+            backup_file = backup_dir / filename
+            stat = backup_file.stat()
+            if stat.st_size <= 0 or (
+                size_bytes > 0 and stat.st_size != size_bytes
+            ):
                 return [
                     Alert(
                         key="backup_invalid",
                         severity="P1",
-                        title="最近备份标记无效",
-                        message="backup invalid: reason=invalid_marker",
-                        value="invalid_marker",
-                        threshold="valid marker",
+                        title="最近备份文件无效",
+                        message=(
+                            "backup invalid: reason=size_mismatch "
+                            f"size_bytes={stat.st_size}"
+                        ),
+                        value=stat.st_size,
+                        threshold="non-empty matching marker",
                     )
                 ]
-        else:
-            candidates = sorted(
-                backup_dir.glob("pocket48-*.sqlite3"),
-                key=lambda item: item.stat().st_mtime,
-            )
-            if not candidates:
-                return [
-                    Alert(
-                        key="backup_stale",
-                        severity="P1",
-                        title="未找到数据库备份",
-                        message="backup check failed: reason=backup_missing",
-                        value="backup_missing",
-                        threshold=config.backup_max_age_hours,
-                    )
-                ]
-            newest = candidates[-1]
+        except (OSError, ValueError, json.JSONDecodeError, TypeError):
+            return [
+                Alert(
+                    key="backup_invalid",
+                    severity="P1",
+                    title="最近备份标记无效",
+                    message="backup invalid: reason=invalid_marker",
+                    value="invalid_marker",
+                    threshold="valid marker with sha256",
+                )
+            ]
+        hash_state = state.get("backup_hash_check")
+        if not isinstance(hash_state, dict):
+            hash_state = {}
+        last_verified = _parse_int(hash_state.get("last_verified_ms"), 0)
+        due = (
+            hash_state.get("filename") != filename
+            or hash_state.get("sha256") != sha256
+            or last_verified <= 0
+            or now_ms - last_verified
+            >= config.backup_hash_verify_interval_seconds * 1000
+        )
+        if due:
             try:
-                stat = newest.stat()
+                computed = self._backup_sha256(backup_file)
             except OSError:
                 return [
                     Alert(
@@ -1412,19 +1622,27 @@ class OpsMonitor:
                         threshold="readable",
                     )
                 ]
-            if stat.st_size <= 0:
+            if computed.lower() != sha256.lower():
                 return [
                     Alert(
                         key="backup_invalid",
                         severity="P1",
-                        title="最近备份文件为空",
-                        message="backup invalid: reason=empty",
-                        value=0,
-                        threshold="non-empty",
+                        title="备份 SHA-256 与成功标记不一致",
+                        message=(
+                            "backup invalid: reason=hash_mismatch "
+                            f"size_bytes={stat.st_size}"
+                        ),
+                        value="hash_mismatch",
+                        threshold="sha256_match",
                     )
                 ]
-            age_hours = max(0.0, (now_ms / 1000 - stat.st_mtime) / 3600)
-        if age_hours is not None and age_hours > config.backup_max_age_hours:
+            state["backup_hash_check"] = {
+                "filename": filename,
+                "sha256": sha256,
+                "last_verified_ms": now_ms,
+            }
+        age_hours = max(0.0, (now_ms - finished_ms) / 3_600_000)
+        if age_hours > config.backup_max_age_hours:
             return [
                 Alert(
                     key="backup_stale",
@@ -1440,6 +1658,348 @@ class OpsMonitor:
                 )
             ]
         return []
+
+    def _collect_memory_alerts(
+        self, now_ms: int, state: dict[str, Any]
+    ) -> list[Alert]:
+        config = self.config
+        alerts: list[Alert] = []
+        meminfo = Path(config.meminfo_path)
+        if meminfo.is_file():
+            values: dict[str, int] = {}
+            try:
+                for line in meminfo.read_text(encoding="utf-8").splitlines():
+                    if ":" not in line:
+                        continue
+                    key, raw = line.split(":", 1)
+                    parts = raw.strip().split()
+                    if parts and parts[0].isdigit():
+                        values[key.strip()] = int(parts[0]) * 1024
+            except OSError:
+                values = {}
+            available = values.get("MemAvailable")
+            if available is None and "MemFree" in values:
+                available = (
+                    values.get("MemFree", 0)
+                    + values.get("Buffers", 0)
+                    + values.get("Cached", 0)
+                )
+            if available is not None:
+                samples = [
+                    item
+                    for item in (state.get("memory_pressure_samples") or [])
+                    if isinstance(item, dict)
+                ]
+                samples.append(
+                    {
+                        "ts_ms": now_ms,
+                        "available_bytes": available,
+                        "low": available < config.memory_min_available_bytes,
+                    }
+                )
+                state["memory_pressure_samples"] = samples[-50:]
+                consecutive = 0
+                for item in reversed(state["memory_pressure_samples"]):
+                    if item.get("low"):
+                        consecutive += 1
+                    else:
+                        break
+                if consecutive >= max(1, config.memory_low_consecutive):
+                    alerts.append(
+                        Alert(
+                            key="memory_pressure_low",
+                            severity="P1",
+                            title="系统可用内存持续不足",
+                            message=(
+                                "memory pressure low: "
+                                f"available_bytes={available} "
+                                f"threshold_bytes={config.memory_min_available_bytes} "
+                                f"consecutive_samples={consecutive}"
+                            ),
+                            value=available,
+                            threshold=config.memory_min_available_bytes,
+                        )
+                    )
+        vmstat = Path(config.vmstat_path)
+        if vmstat.is_file():
+            try:
+                oom_kill = None
+                for line in vmstat.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("oom_kill "):
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1].isdigit():
+                            oom_kill = int(parts[1])
+                        break
+                if oom_kill is not None:
+                    previous = state.get("oom_kill_last")
+                    if previous is None:
+                        state["oom_kill_last"] = oom_kill
+                    elif oom_kill > int(previous):
+                        alerts.append(
+                            Alert(
+                                key="oom_kill_detected",
+                                severity="P1",
+                                title="发生 OOM Kill 事件",
+                                message=(
+                                    "oom kill detected: "
+                                    f"delta={oom_kill - int(previous)} "
+                                    f"total={oom_kill}"
+                                ),
+                                value=oom_kill - int(previous),
+                                threshold=0,
+                            )
+                        )
+                        state["oom_kill_last"] = oom_kill
+                    elif oom_kill < int(previous):
+                        state["oom_kill_last"] = oom_kill
+            except OSError:
+                pass
+        process_specs = (
+            (config.api_unit, "api", config.api_memory_max_bytes, "api_memory_high"),
+            (
+                config.worker_unit,
+                "worker",
+                config.worker_memory_max_bytes,
+                "worker_memory_high",
+            ),
+        )
+        for unit, label, limit_bytes, key in process_specs:
+            if not unit:
+                continue
+            info = self._systemd_info(unit)
+            pid = int(info.get("main_pid") or 0)
+            if pid <= 0:
+                continue
+            status_file = Path(config.proc_root) / str(pid) / "status"
+            try:
+                rss_kb = None
+                for line in status_file.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            rss_kb = int(parts[1])
+                        break
+            except OSError:
+                rss_kb = None
+            if rss_kb is not None:
+                rss_bytes = rss_kb * 1024
+                if rss_bytes > limit_bytes:
+                    alerts.append(
+                        Alert(
+                            key=key,
+                            severity="P1",
+                            title=f"{label} 进程内存占用过高",
+                            message=(
+                                "process memory high: "
+                                f"role={label} rss_bytes={rss_bytes} "
+                                f"threshold_bytes={limit_bytes}"
+                            ),
+                            value=rss_bytes,
+                            threshold=limit_bytes,
+                        )
+                    )
+        return alerts
+
+    @staticmethod
+    def _hostname_matches(cert, hostname: str) -> bool:
+        if not hostname:
+            return True
+        import fnmatch
+
+        try:
+            from cryptography import x509
+
+            san = cert.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName
+            ).value
+            names = list(san.get_values_for_type(x509.DNSName))
+            names.extend(
+                str(ip) for ip in san.get_values_for_type(x509.IPAddress)
+            )
+            if not names:
+                from cryptography.x509.oid import NameOID
+
+                names = [
+                    attr.value
+                    for attr in cert.subject.get_attributes_for_oid(
+                        NameOID.COMMON_NAME
+                    )
+                ]
+        except Exception:
+            names = []
+        host = hostname.lower()
+        for name in names:
+            pattern = str(name).lower()
+            if pattern.startswith("*."):
+                if host.endswith(pattern[1:]) and host.count(".") == pattern.count("."):
+                    return True
+            elif fnmatch.fnmatch(host, pattern):
+                return True
+        return False
+
+    def _collect_cert_alerts(self, now_ms: int) -> list[Alert]:
+        config = self.config
+        not_after: float | None = None
+        hostname_ok = True
+        hostname = config.tls_hostname
+        if config.tls_cert_path:
+            try:
+                from cryptography import x509
+
+                raw = Path(config.tls_cert_path).read_bytes()
+                try:
+                    cert = x509.load_pem_x509_certificate(raw)
+                except ValueError:
+                    cert = x509.load_der_x509_certificate(raw)
+                not_after = cert.not_valid_after_utc.timestamp()
+                hostname_ok = self._hostname_matches(cert, hostname)
+            except Exception:
+                return [
+                    Alert(
+                        key="tls_cert_invalid",
+                        severity="P1",
+                        title="TLS 证书文件不可读或无效",
+                        message="tls certificate invalid: reason=cert_read_error",
+                        value="cert_read_error",
+                        threshold="valid certificate",
+                    )
+                ]
+        else:
+            parsed = urllib.parse.urlsplit(config.health_url)
+            if parsed.scheme != "https" or not parsed.hostname:
+                return []
+            port = parsed.port or 443
+            try:
+                import socket
+
+                context = ssl.create_default_context(
+                    cafile=config.tls_ca_file or None
+                )
+                context.check_hostname = True
+                context.verify_mode = ssl.CERT_REQUIRED
+                with socket.create_connection(
+                    (parsed.hostname, port),
+                    timeout=config.cert_check_timeout_seconds,
+                ) as raw_socket:
+                    with context.wrap_socket(
+                        raw_socket, server_hostname=parsed.hostname
+                    ) as tls_socket:
+                        peer = tls_socket.getpeercert()
+                not_after = float(ssl.cert_time_to_seconds(peer["notAfter"]))
+                hostname = parsed.hostname
+                hostname_ok = True
+            except ssl.SSLError:
+                return [
+                    Alert(
+                        key="tls_cert_invalid",
+                        severity="P1",
+                        title="TLS 证书校验失败",
+                        message="tls certificate invalid: reason=tls_error",
+                        value="tls_error",
+                        threshold="valid certificate",
+                    )
+                ]
+            except TimeoutError:
+                return [
+                    Alert(
+                        key="tls_cert_invalid",
+                        severity="P1",
+                        title="TLS 证书检查超时",
+                        message="tls certificate invalid: reason=timeout",
+                        value="timeout",
+                        threshold="valid certificate",
+                    )
+                ]
+            except OSError:
+                return [
+                    Alert(
+                        key="tls_cert_invalid",
+                        severity="P1",
+                        title="TLS 证书检查连接失败",
+                        message="tls certificate invalid: reason=connection_error",
+                        value="connection_error",
+                        threshold="valid certificate",
+                    )
+                ]
+        if not hostname_ok:
+            return [
+                Alert(
+                    key="tls_cert_invalid",
+                    severity="P1",
+                    title="TLS 证书域名不匹配",
+                    message=(
+                        "tls certificate invalid: reason=hostname_mismatch "
+                        f"host={hostname}"
+                    ),
+                    value="hostname_mismatch",
+                    threshold="hostname_match",
+                )
+            ]
+        if not_after is None:
+            return []
+        days_left = (not_after * 1000 - now_ms) / 86_400_000
+        if days_left < 0:
+            return [
+                Alert(
+                    key="tls_cert_invalid",
+                    severity="P1",
+                    title="TLS 证书已过期",
+                    message=(
+                        "tls certificate invalid: reason=expired "
+                        f"days_left={days_left:.1f}"
+                    ),
+                    value=round(days_left, 1),
+                    threshold=0,
+                )
+            ]
+        alerts: list[Alert] = []
+        for key, threshold_days, severity in (
+            (
+                "tls_cert_expiry_30",
+                config.tls_cert_notice_days,
+                "P2",
+            ),
+            ("tls_cert_expiry_14", config.tls_cert_warn_days, "P1"),
+            ("tls_cert_expiry_7", config.tls_cert_critical_days, "P0"),
+        ):
+            if days_left <= threshold_days:
+                alerts.append(
+                    Alert(
+                        key=key,
+                        severity=severity,
+                        title=f"TLS 证书将在 {threshold_days} 天内到期",
+                        message=(
+                            "tls certificate expiring: "
+                            f"days_left={days_left:.1f} "
+                            f"threshold_days={threshold_days} host={hostname}"
+                        ),
+                        value=round(days_left, 1),
+                        threshold=threshold_days,
+                    )
+                )
+        return alerts
+
+    def _collect_restore_gate_alert(self) -> list[Alert]:
+        path = Path(self.config.restore_gate_file)
+        try:
+            exists = path.exists()
+        except OSError:
+            exists = True
+        if not exists:
+            return []
+        return [
+            Alert(
+                key="restore_safety_gate_active",
+                severity="P1",
+                title="恢复安全门禁生效，付费能力保持关闭",
+                message=(
+                    "restore safety gate active: paid capabilities disabled "
+                    "pending manual external reconciliation"
+                ),
+                value="active",
+                threshold="cleared",
+            )
+        ]
 
     def _collect_monitor_gap_alerts(
         self, now_ms: int, state: dict[str, Any]
@@ -1481,12 +2041,15 @@ class OpsMonitor:
                 )
             )
         alerts.extend(self._collect_monitor_gap_alerts(now_ms, state))
+        alerts.extend(self._collect_restore_gate_alert())
         alerts.extend(self._collect_api_alerts(now_ms))
         alerts.extend(self._collect_metrics_alerts(now_ms, state))
         alerts.extend(self._collect_worker_alerts(now_ms))
         alerts.extend(self._collect_database_alerts(now_ms))
         alerts.extend(self._collect_disk_alerts())
-        alerts.extend(self._collect_backup_alerts(now_ms))
+        alerts.extend(self._collect_backup_alerts(now_ms, state))
+        alerts.extend(self._collect_memory_alerts(now_ms, state))
+        alerts.extend(self._collect_cert_alerts(now_ms))
         return alerts
 
     # ------------------------------------------------------------------
@@ -1802,6 +2365,13 @@ class OpsMonitor:
                 del entries[key]
 
     def run_once(self) -> dict[str, Any]:
+        started = time.perf_counter()
+        self.stats = {
+            "network_requests": 0.0,
+            "db_query_ms": 0.0,
+            "backup_hash_ms": 0.0,
+            "backup_hash_bytes": 0.0,
+        }
         now_ms = int(self.clock_ms())
         state, state_corrupt = _load_state(self.state_file)
         summary: dict[str, Any] = {
@@ -1826,6 +2396,24 @@ class OpsMonitor:
         summary["dead_letter_total"] = len(state["dead_letters"])
         if not self.config.dry_run:
             _save_state(self.state_file, state)
+        try:
+            state_bytes = self.state_file.stat().st_size
+        except OSError:
+            state_bytes = 0
+        summary["duration_ms"] = round(
+            (time.perf_counter() - started) * 1000.0, 1
+        )
+        summary["db_query_ms"] = round(self.stats.get("db_query_ms", 0.0), 2)
+        summary["network_requests"] = int(
+            self.stats.get("network_requests", 0.0)
+        )
+        summary["backup_hash_ms"] = round(
+            self.stats.get("backup_hash_ms", 0.0), 2
+        )
+        summary["backup_hash_bytes"] = int(
+            self.stats.get("backup_hash_bytes", 0.0)
+        )
+        summary["state_bytes"] = state_bytes
         return summary
 
 

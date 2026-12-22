@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Pocket48 mobile database backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Asia/Shanghai
+RandomizedDelaySec=20m
+Persistent=true
+Unit=pocket48-mobile-backup.service
+
+[Install]
+WantedBy=timers.target

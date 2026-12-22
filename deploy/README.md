@@ -1,4 +1,10 @@
-# 阿里云香港 ECS 蓝绿部署
+# 阿里云香港 ECS 蓝绿部署（legacy 兼容）
+
+> **当前正式生产架构不是本文件描述的 Caddy 蓝绿方案**。现行腾讯云轻量服务器使用
+> Mobile API + Nginx + 独立 Worker + 版本化 Release 目录 + systemd drop-in，
+> 运维模板与步骤见 [deploy/production-mobile/README.md](production-mobile/README.md)。
+> 本文件仅作为历史 Caddy 蓝绿部署（`OPS_DEPLOY_PROFILE=legacy`）兼容说明，
+> 不要对当前生产执行 `scripts/install-server.sh` 或迁移到本方案的槽位结构。
 
 目标架构：香港地域 ECS、私有 OSS、Caddy HTTPS、蓝绿 Web 槽位、独立单 Worker、SQLite 每日备份。已完成的直播结果、同步中英文字幕、弹幕、剪辑和 AI 封面下载公开可见；提交任务、新建剪辑和为历史直播触发英文翻译需要邀请账号，Seedream 封面生成、改字、换版和用于成片仅允许管理员。生产模板把剪辑与 AI 封面限制为单并发、每段最长 10 分钟，临时 HLS、FFmpeg 或 OSS 错误自动重试 3 次。
 

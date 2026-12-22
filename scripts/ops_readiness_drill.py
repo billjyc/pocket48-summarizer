@@ -11,8 +11,10 @@ Runs three suites in a temporary directory and prints a sanitized JSON report:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import resource
 import shutil
 import sqlite3
 import subprocess
@@ -28,7 +30,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from pocket48_summarizer import ops_monitor  # noqa: E402
+from pocket48_summarizer import ops_monitor, ops_preflight  # noqa: E402
 from pocket48_summarizer.config import Settings  # noqa: E402
 from pocket48_summarizer.db import Database  # noqa: E402
 from pocket48_summarizer.mobile import budget  # noqa: E402
@@ -186,15 +188,19 @@ class DrillEnv:
         )
 
     def write_backup(self, finished_ms: int) -> Path:
+        import hashlib
+
         name = "pocket48-20270101T000000Z.sqlite3"
         path = self.backup_dir / name
-        path.write_bytes(b"b" * 32)
+        data = b"b" * 32
+        path.write_bytes(data)
         (self.backup_dir / "last-success.json").write_text(
             json.dumps(
                 {
                     "finished_ms": finished_ms,
                     "filename": name,
                     "size_bytes": 32,
+                    "sha256": hashlib.sha256(data).hexdigest(),
                     "integrity": "ok",
                 }
             ),
@@ -496,7 +502,7 @@ def _run_backup_restore_drill(tmp_path: Path) -> dict:
     target = restored_dir / "pocket48.sqlite3"
     restore_started = time.monotonic()
     restore_result = ops_restore.restore_backup(
-        backup_file, target, MIGRATIONS
+        backup_file, target, MIGRATIONS, isolate=True
     )
     restore_duration = round((time.monotonic() - restore_started) * 1000.0, 1)
 
@@ -522,9 +528,9 @@ def _run_backup_restore_drill(tmp_path: Path) -> dict:
     restore_failure_rejected = False
     try:
         ops_restore.restore_backup(
-            backup_file, failed_target, MIGRATIONS, replace=True
+            backup_file, failed_target, MIGRATIONS, replace=True, isolate=True
         )
-    except OSError:
+    except (OSError, ops_restore.VerifyError):
         restore_failure_rejected = True
     connection = sqlite3.connect(target)
     try:
@@ -552,7 +558,8 @@ def _run_backup_restore_drill(tmp_path: Path) -> dict:
         "corrupt_backup_rejected": corrupt_rejected,
         "migration_incompatibility_rejected": incompatible_rejected,
         "restore_failure_rejected": restore_failure_rejected,
-        "removed_side_files": restore_result["removed_side_files"],
+        "preserve_dir_present": bool(restore_result.get("preserve_dir")),
+        "safety_gate": restore_result.get("safety_gate"),
     }
 
 
@@ -606,7 +613,7 @@ def _run_rollback_drill(tmp_path: Path) -> dict:
     restored_dir = tmp_path / "rollback-restored"
     restored_dir.mkdir()
     restored_db = restored_dir / "pocket48.sqlite3"
-    ops_restore.restore_backup(backup, restored_db, MIGRATIONS)
+    ops_restore.restore_backup(backup, restored_db, MIGRATIONS, isolate=True)
     restored_database = Database(restored_db)
     budget.recover_after_restart(restored_database, 10)
     first_recovery = budget.snapshot(restored_database)
@@ -733,6 +740,401 @@ def _run_rollback_drill(tmp_path: Path) -> dict:
     }
 
 
+def _write_ops_systemctl(
+    path: Path,
+    *,
+    release: Path,
+    api_state: str = "active",
+    worker_state: str = "active",
+    api_pid: int = 111,
+    worker_pid: int = 222,
+    exit_code: int = 0,
+) -> Path:
+    def props(state: str, pid: int, binary: str) -> str:
+        if state == "active":
+            exec_path = str(release / ".venv" / "bin" / binary)
+            return (
+                "LoadState=loaded\nActiveState=active\nSubState=running\n"
+                f"MainPID={pid}\n"
+                f"ExecStart={{ path={exec_path} ; argv[]={exec_path} ; }}\n"
+                f"WorkingDirectory={release}\nDropInPaths=\n"
+            )
+        return (
+            "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+            "MainPID=0\nExecStart=\nWorkingDirectory=\nDropInPaths=\n"
+        )
+
+    api = path.with_name(path.name + ".api")
+    worker = path.with_name(path.name + ".worker")
+    api.write_text(props(api_state, api_pid, "pocket48-summarizer"), encoding="utf-8")
+    worker.write_text(props(worker_state, worker_pid, "pocket48-worker"), encoding="utf-8")
+    path.write_text(
+        "#!/bin/sh\n"
+        f"if [ {exit_code} -ne 0 ]; then exit {exit_code}; fi\n"
+        'case "$*" in\n'
+        f"  *pocket48-mobile-api.service*) cat '{api}' ;;\n"
+        f"  *pocket48-mobile-worker.service*) cat '{worker}' ;;\n"
+        "  *) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _make_release(path: Path, binaries=("pocket48-summarizer", "pocket48-worker", "pocket48-ops-monitor")) -> Path:
+    (path / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    for name in binaries:
+        binary = path / ".venv" / "bin" / name
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
+    (path / "scripts").mkdir(exist_ok=True)
+    (path / "scripts" / "ops_deadman.py").write_text("# stub\n", encoding="utf-8")
+    migrations = path / "src" / "pocket48_summarizer" / "migrations"
+    migrations.mkdir(parents=True, exist_ok=True)
+    for migration in MIGRATIONS.glob("*.sql"):
+        shutil.copyfile(migration, migrations / migration.name)
+    return path
+
+
+def _run_review_fix_drill(tmp_path: Path) -> dict:
+    started = time.monotonic()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    now_ms = 1_800_000_000_000
+    server = MockServer()
+    try:
+        root = tmp_path / "mobile"
+        release = _make_release(
+            root / "opt" / "pocket48-mobile" / "releases" / RELEASE
+        )
+        data_dir = root / "var" / "lib" / "pocket48-mobile"
+        data_dir.mkdir(parents=True)
+        db = data_dir / "actual.sqlite3"
+        Database(db).initialize()
+        with sqlite3.connect(db) as connection:
+            connection.execute(
+                "INSERT INTO mobile_budget(id,currency,limit_micros,spent_micros,"
+                "reserved_micros,unknown_micros,guard_state,pricing_version,updated_ms)"
+                " VALUES(1,'CNY',5000000,0,0,0,'ok','cn-2026-12',1)"
+            )
+            connection.commit()
+        app_env = root / "etc" / "pocket48-mobile" / "app.env"
+        app_env.parent.mkdir(parents=True)
+        app_env.write_text(
+            f"DATA_DIR={data_dir}\nDATABASE_NAME=actual.sqlite3\n"
+            "MOBILE_ANALYSIS_ENABLED=false\nMOBILE_HIGHLIGHTS_ENABLED=false\n"
+            "MOBILE_HIGHLIGHT_REANALYSIS_ENABLED=false\n"
+            "MOBILE_UPLOAD_ONLY_ENABLED=true\nMOBILE_SINGLE_JOB_GATE_ENABLED=true\n",
+            encoding="utf-8",
+        )
+        runtime = root / "run" / "pocket48-mobile"
+        runtime.mkdir(parents=True)
+        (runtime / "mobile-worker-heartbeat").write_text(
+            json.dumps({"updated_ms": now_ms, "pid": 1}), encoding="utf-8"
+        )
+        (runtime / "mobile-worker-ready").write_text(str(release), encoding="utf-8")
+        backup_dir = root / "var" / "backups" / "pocket48-mobile"
+        backup_dir.mkdir(parents=True)
+        backup_data = b"backup-bytes" * 4
+        backup_name = "pocket48-20270101T000000Z.sqlite3"
+        (backup_dir / backup_name).write_bytes(backup_data)
+        backup_marker = {
+            "finished_ms": now_ms,
+            "filename": backup_name,
+            "size_bytes": len(backup_data),
+            "sha256": hashlib.sha256(backup_data).hexdigest(),
+            "integrity": "ok",
+        }
+        (backup_dir / "last-success.json").write_text(
+            json.dumps(backup_marker), encoding="utf-8"
+        )
+        meminfo = root / "meminfo"
+        meminfo.write_text("MemAvailable: 4000000 kB\n", encoding="utf-8")
+        vmstat = root / "vmstat"
+        vmstat.write_text("oom_kill 0\n", encoding="utf-8")
+        proc_root = root / "proc"
+        (proc_root / "111").mkdir(parents=True)
+        (proc_root / "111" / "status").write_text("VmRSS: 1000 kB\n", encoding="utf-8")
+        (proc_root / "222").mkdir(parents=True)
+        (proc_root / "222" / "status").write_text("VmRSS: 1000 kB\n", encoding="utf-8")
+        systemctl = _write_ops_systemctl(
+            root / "systemctl", release=release
+        )
+        server.health_payload["release"] = RELEASE
+        state_dir = root / "state"
+        env = {
+            "OPS_DEPLOY_PROFILE": "mobile",
+            "OPS_APP_ENV_FILE": str(app_env),
+            "OPS_HEALTH_URL": f"{server.base_url}/healthz",
+            "OPS_METRICS_URL": "",
+            "OPS_API_UNIT": "pocket48-mobile-api.service",
+            "OPS_WORKER_UNIT": "pocket48-mobile-worker.service",
+            "OPS_SYSTEMCTL_BIN": str(systemctl),
+            "OPS_RUNTIME_DIR": str(runtime),
+            "OPS_BACKUP_DIR": str(backup_dir),
+            "OPS_STATE_DIR": str(state_dir),
+            "OPS_MEMINFO_PATH": str(meminfo),
+            "OPS_VMSTAT_PATH": str(vmstat),
+            "OPS_PROC_ROOT": str(proc_root),
+            "OPS_MEMORY_MIN_AVAILABLE_BYTES": "10485760",
+            "OPS_MEMORY_LOW_CONSECUTIVE": "2",
+            "OPS_API_MEMORY_MAX_BYTES": "10485760",
+            "OPS_WORKER_MEMORY_MAX_BYTES": "10485760",
+            "OPS_DISK_USAGE_THRESHOLD_PERCENT": "99.99",
+            "OPS_DISK_MIN_FREE_BYTES": "1",
+            "OPS_BACKUP_HASH_VERIFY_INTERVAL_SECONDS": "0",
+            "OPS_ALERT_WEBHOOK_URL": f"{server.base_url}/alert",
+            "OPS_ALERT_WEBHOOK_TOKEN": "drill-receiver-token-secret",
+        }
+        config = ops_monitor.load_config(env)
+        monitor = ops_monitor.OpsMonitor(config, clock_ms=lambda: now_ms)
+        import tracemalloc
+
+        tracemalloc.start()
+        healthy = monitor.run_once()
+        _traced_current, traced_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        db_derived = config.database_path == str(db)
+        startup_ok = healthy["active"] == {}
+
+        _write_ops_systemctl(root / "systemctl", release=release, worker_state="inactive")
+        worker_stopped = monitor.run_once()
+        independent_worker = set(worker_stopped["active"]) == {"worker_unhealthy"}
+
+        _write_ops_systemctl(root / "systemctl", release=release, exit_code=1)
+        unknown_state = monitor.run_once()
+        service_unknown = "worker_unhealthy" in unknown_state["active"]
+
+        _write_ops_systemctl(root / "systemctl", release=release)
+        meminfo.write_text("MemAvailable: 1000 kB\n", encoding="utf-8")
+        monitor.run_once()
+        mem_alert = monitor.run_once()
+        memory_pressure = "memory_pressure_low" in mem_alert["active"]
+
+        cert_result = "openssl_not_available"
+        cert_expiry_ok = None
+        if shutil.which("openssl"):
+            cert = root / "cert.pem"
+            key = root / "key.pem"
+            gen = subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(cert), "-days", "12",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if gen.returncode == 0:
+                cert_config = ops_monitor.load_config(
+                    {
+                        **env,
+                        "OPS_TLS_CERT_PATH": str(cert),
+                        "OPS_TLS_HOSTNAME": "localhost",
+                    }
+                )
+                cert_now = time.time_ns() // 1_000_000
+                cert_monitor = ops_monitor.OpsMonitor(
+                    cert_config, clock_ms=lambda: cert_now
+                )
+                cert_alerts = cert_monitor._collect_cert_alerts(cert_now)
+                cert_keys = {item.key for item in cert_alerts}
+                cert_expiry_ok = {
+                    "tls_cert_expiry_30",
+                    "tls_cert_expiry_14",
+                } <= cert_keys and "tls_cert_expiry_7" not in cert_keys
+                cert_result = "checked"
+        (backup_dir / backup_name).write_bytes(b"tampered-backup-bytes"[: len(backup_data)].ljust(len(backup_data), b"x"))
+        tampered = monitor.run_once()
+        backup_corrupt_detected = (
+            tampered["active"].get("backup_invalid") == "P1"
+        )
+        performance = {
+            "duration_ms": tampered["duration_ms"],
+            "db_query_ms": tampered["db_query_ms"],
+            "network_requests": tampered["network_requests"],
+            "state_bytes": tampered["state_bytes"],
+            "backup_hash_bytes": tampered["backup_hash_bytes"],
+            "peak_rss_kb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "monitor_peak_traced_bytes": traced_peak,
+        }
+
+        # Preflight on the same isolated mobile layout.
+        (backup_dir / backup_name).write_bytes(backup_data)
+        nginx_conf = root / "nginx-api.conf"
+        nginx_conf.write_text(
+            "server { server_name api.snh48stats.top; }\n", encoding="utf-8"
+        )
+        preflight = ops_preflight.run_checks(
+            profile_name="mobile",
+            app_env_file=str(app_env),
+            health_url=f"{server.base_url}/healthz",
+            expected_release=RELEASE,
+            runtime_dir=str(runtime),
+            backup_dir=str(backup_dir),
+            nginx_conf=str(nginx_conf),
+            systemctl_bin=str(systemctl),
+            domain="api.snh48stats.top",
+            now_ms=now_ms,
+        )
+    finally:
+        server.close()
+
+    # Deadman check with its own receiver.
+    deadman_receiver = MockServer()
+    try:
+        deadman_state_dir = tmp_path / "deadman"
+        deadman_state_dir.mkdir(parents=True)
+        monitor_state = deadman_state_dir / "state.json"
+        monitor_state.write_text(
+            json.dumps({"last_success_ms": time.time_ns() // 1_000_000 - 1_000_000}),
+            encoding="utf-8",
+        )
+        deadman_env = {
+            **os.environ,
+            "OPS_STATE_DIR": str(deadman_state_dir),
+            "OPS_MONITOR_STATE_FILE": str(monitor_state),
+            "OPS_DEADMAN_STATE_FILE": str(deadman_state_dir / "deadman.json"),
+            "OPS_MONITOR_STALE_SECONDS": "300",
+            "OPS_ALERT_WEBHOOK_URL": f"{deadman_receiver.base_url}/alert",
+            "OPS_ALERT_WEBHOOK_TOKEN": "deadman-secret",
+        }
+        stale_run = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "ops_deadman.py"), "--print-summary"],
+            capture_output=True, text=True, env=deadman_env, check=False,
+        )
+        stale_payload = json.loads(stale_run.stdout)
+        dedup_run = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "ops_deadman.py"), "--print-summary"],
+            capture_output=True, text=True, env=deadman_env, check=False,
+        )
+        dedup_payload = json.loads(dedup_run.stdout)
+        monitor_state.write_text(
+            json.dumps({"last_success_ms": time.time_ns() // 1_000_000}),
+            encoding="utf-8",
+        )
+        recovery_run = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "ops_deadman.py"), "--print-summary"],
+            capture_output=True, text=True, env=deadman_env, check=False,
+        )
+        recovery_payload = json.loads(recovery_run.stdout)
+        deadman = {
+            "stale_detected": stale_payload.get("stale") is True,
+            "first_delivered": stale_payload.get("delivered") == 1,
+            "deduplicated": dedup_payload.get("delivered") == 0,
+            "recovery_delivered": recovery_payload.get("delivered") == 1,
+            "events": deadman_receiver.events(),
+            "external_watchdog": stale_payload.get("external_watchdog"),
+        }
+    finally:
+        deadman_receiver.close()
+
+    # Install/rollback of mobile ops assets and application release rollback.
+    install_root = tmp_path / "install-root"
+    install_app = install_root / "etc" / "pocket48-mobile" / "app.env"
+    install_app.parent.mkdir(parents=True)
+    install_app.write_text(
+        "DATA_DIR=/var/lib/pocket48-mobile\nDATABASE_NAME=pocket48.sqlite3\n",
+        encoding="utf-8",
+    )
+    old_release = _make_release(
+        install_root / "opt" / "pocket48-mobile" / "releases" / RELEASE,
+    )
+    new_release = _make_release(
+        install_root / "opt" / "pocket48-mobile" / "releases" / ("b" * 40),
+    )
+    install_systemctl = _write_ops_systemctl(
+        install_root / "systemctl", release=old_release
+    )
+    install_cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "install_mobile_ops.py"),
+        "--root",
+        str(install_root),
+        "--systemctl-bin",
+        str(install_systemctl),
+        "--json",
+    ]
+    installed = subprocess.run(install_cmd, capture_output=True, text=True)
+    installed_payload = json.loads(installed.stdout) if installed.stdout else {}
+    unchanged = subprocess.run(install_cmd, capture_output=True, text=True)
+    unchanged_payload = json.loads(unchanged.stdout) if unchanged.stdout else {}
+
+    ready_db_dir = install_root / "var" / "lib" / "pocket48-mobile"
+    ready_db_dir.mkdir(parents=True)
+    ready_db = ready_db_dir / "pocket48.sqlite3"
+    Database(ready_db).initialize()
+    with sqlite3.connect(ready_db) as connection:
+        connection.execute(
+            "INSERT INTO mobile_budget(id,currency,limit_micros,spent_micros,"
+            "reserved_micros,unknown_micros,guard_state,pricing_version,updated_ms)"
+            " VALUES(1,'CNY',5000000,100,200,300,'ok','cn-2026-12',1)"
+        )
+        connection.commit()
+    gate = ready_db_dir / "restore-safety-gate.json"
+    gate.write_text('{"reason":"drill"}', encoding="utf-8")
+    db_hash = hashlib.sha256(ready_db.read_bytes()).hexdigest()
+    health = MockServer()
+    try:
+        health.health_payload["release"] = "b" * 40
+        health.health_payload["worker_enabled"] = False
+        rollback_result = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "rollback_mobile_release.py"),
+                "--root",
+                str(install_root),
+                "--target-release",
+                str(new_release),
+                "--health-url",
+                f"{health.base_url}/healthz",
+                "--systemctl-bin",
+                str(install_systemctl),
+                "--confirm",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        rollback_payload = (
+            json.loads(rollback_result.stdout) if rollback_result.stdout else {}
+        )
+    finally:
+        health.close()
+    release_rollback = {
+        "install_installed": installed.returncode == 0
+        and installed_payload.get("status") == "installed",
+        "install_idempotent": unchanged.returncode == 0
+        and unchanged_payload.get("status") == "unchanged",
+        "application_rollback": rollback_payload.get("status") == "rolled_back",
+        "database_unchanged": rollback_payload.get("database_unchanged") is True
+        and hashlib.sha256(ready_db.read_bytes()).hexdigest() == db_hash,
+        "safety_gate_unchanged": rollback_payload.get("safety_gate_unchanged") is True
+        and gate.exists(),
+    }
+
+    return {
+        "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
+        "mobile_layout": {
+            "monitor_startup_ok": startup_ok,
+            "database_path_derived": db_derived,
+            "independent_worker_identification": independent_worker,
+            "service_status_unknown": service_unknown,
+            "memory_pressure": memory_pressure,
+            "certificate_expiry": cert_result,
+            "certificate_expiry_ok": cert_expiry_ok,
+            "backup_corruption_detected": backup_corrupt_detected,
+            "preflight_status": preflight["status"],
+            "preflight_errors": preflight["errors"],
+            "performance": performance,
+        },
+        "deadman": deadman,
+        "release_rollback": release_rollback,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
@@ -747,6 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
             server.close()
         backup_restore = _run_backup_restore_drill(root / "backup")
         rollback = _run_rollback_drill(root / "rollback")
+        review_fix = _run_review_fix_drill(root / "review-fix")
     report = {
         "drill": "RELEASE-03 isolated ops readiness",
         "isolated": True,
@@ -754,10 +1157,12 @@ def main(argv: list[str] | None = None) -> int:
         "monitoring": monitoring,
         "backup_restore": backup_restore,
         "rollback": rollback,
+        "review_fix_01": review_fix,
     }
     text = json.dumps(report, ensure_ascii=False, indent=2)
     forbidden = (
         "drill-receiver-token-secret",
+        "deadman-secret",
         "user-secret",
     )
     if any(item in text for item in forbidden):

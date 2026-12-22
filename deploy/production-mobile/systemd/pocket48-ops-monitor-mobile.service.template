@@ -1,0 +1,39 @@
+[Unit]
+Description=Pocket48 mobile production read-only ops monitor
+After=network-online.target pocket48-mobile-api.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pocket48
+Group=pocket48
+WorkingDirectory=@RELEASE_DIR@
+EnvironmentFile=/etc/pocket48-mobile/app.env
+EnvironmentFile=-/etc/pocket48-mobile/ops-monitor.env
+Environment=OPS_DEPLOY_PROFILE=mobile
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@RELEASE_DIR@/.venv/bin/pocket48-ops-monitor
+TimeoutStartSec=30
+UMask=0077
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+# Only the monitor state directory is written; SQLite read-only WAL access
+# may create an empty -shm file in the data directory.
+ReadWritePaths=/var/lib/pocket48-mobile /run/pocket48-mobile
+ReadOnlyPaths=/var/backups/pocket48-mobile /etc/pocket48-mobile /etc/nginx /opt/pocket48-mobile

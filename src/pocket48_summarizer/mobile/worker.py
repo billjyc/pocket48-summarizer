@@ -20,6 +20,7 @@ from ..runtime_lock import shared_runtime_lock
 from . import budget
 from .highlights.storage import latest
 from .repository import DAY, HOUR, MobileRepository, cancel_job, digest, encode
+from .safety_gate import restore_gate_active
 from .schemas import MAX_BODY, Highlight, Provenance, Summary
 from .store import ObjectStore
 
@@ -167,11 +168,14 @@ class MobileWorker:
         repo: MobileRepository,
         store: ObjectStore,
         adapter: AnalysisAdapter | None,
+        *,
+        safety_gate: bool = False,
     ):
         self.settings = settings
         self.repo = repo
         self.store = store
         self.adapter = adapter
+        self.safety_gate = safety_gate
         self.owner = secrets.token_hex(16)
         self.tasks = []
         self._lock_handle = None
@@ -208,19 +212,28 @@ class MobileWorker:
             await asyncio.to_thread(
                 budget.recover_after_restart, self.repo.db, self.repo.clock()
             )
-            tasks = [
-                asyncio.create_task(
-                    self._loop(self.cleanup, 600),
-                    name="pocket48-mobile-cleanup",
-                )
-            ]
-            if self.adapter:
-                tasks.append(
+            if self.safety_gate or restore_gate_active(self.settings):
+                self.safety_gate = True
+                tasks = [
                     asyncio.create_task(
-                        self._loop(self.run_one, 2),
-                        name="pocket48-mobile-worker",
+                        self._hold_for_safety_gate(),
+                        name="pocket48-mobile-restore-gate",
                     )
-                )
+                ]
+            else:
+                tasks = [
+                    asyncio.create_task(
+                        self._loop(self.cleanup, 600),
+                        name="pocket48-mobile-cleanup",
+                    )
+                ]
+                if self.adapter:
+                    tasks.append(
+                        asyncio.create_task(
+                            self._loop(self.run_one, 2),
+                            name="pocket48-mobile-worker",
+                        )
+                    )
         except BaseException:
             try:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -256,10 +269,16 @@ class MobileWorker:
                 ) from exception
         raise RuntimeError("Mobile worker task exited unexpectedly")
 
+    async def _hold_for_safety_gate(self):
+        while True:
+            await asyncio.sleep(3600)
+
     async def _loop(self, operation, idle):
         while True:
             try:
-                if (
+                if restore_gate_active(self.settings):
+                    self.safety_gate = True
+                elif (
                     not self.settings.worker_maintenance_path.exists()
                     and await operation()
                 ):
@@ -271,6 +290,9 @@ class MobileWorker:
             await asyncio.sleep(idle)
 
     def claim(self):
+        if self.safety_gate or restore_gate_active(self.settings):
+            self.safety_gate = True
+            return None
         with (
             shared_runtime_lock(self.settings.worker_operation_lock_path),
             self.repo.transaction() as c,

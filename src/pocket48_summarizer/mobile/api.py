@@ -18,6 +18,7 @@ from ..db import Database
 from .highlights.models import Reanalysis
 from .highlights.storage import queue
 from .repository import MobileRepository, Problem
+from .safety_gate import restore_gate_active
 from .schemas import (
     MAX_BODY,
     MAX_BYTES,
@@ -166,17 +167,33 @@ class MobileService:
     ):
         self.settings = settings
         self.repo = MobileRepository(db)
+        self.safety_gate_active = restore_gate_active(settings)
         self.store = store or (
             MobileOSS(settings) if settings.mobile_oss_verified else None
         )
-        self.allow_upload_only = settings.mobile_upload_only_enabled
-        if settings.mobile_analysis_enabled and adapter is None:
+        self.allow_upload_only = (
+            settings.mobile_upload_only_enabled
+            and not self.safety_gate_active
+        )
+        if (
+            settings.mobile_analysis_enabled
+            and adapter is None
+            and not self.safety_gate_active
+        ):
             from .analysis import MobileAnalysis
 
             adapter = MobileAnalysis(settings, self.store)
+        if self.safety_gate_active:
+            adapter = None
         self.adapter = adapter
         self.worker = (
-            MobileWorker(settings, self.repo, self.store, adapter)
+            MobileWorker(
+                settings,
+                self.repo,
+                self.store,
+                adapter,
+                safety_gate=self.safety_gate_active,
+            )
             if self.store
             else None
         )
@@ -225,6 +242,13 @@ class MobileService:
         )
 
     def require_analysis(self) -> Profile:
+        if self.safety_gate_active or restore_gate_active(self.settings):
+            raise Problem(
+                503,
+                "restore_safety_gate",
+                "恢复安全门禁生效：付费分析已关闭，等待人工对账",
+                False,
+            )
         profile = self.upload_profile()
         if profile is None or self.adapter is None:
             raise Problem(503, "worker_unavailable", "分析服务尚未启用", True)

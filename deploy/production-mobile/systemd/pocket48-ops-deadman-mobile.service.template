@@ -1,0 +1,36 @@
+[Unit]
+Description=Pocket48 mobile monitor dead-man check (independent of main monitor timer)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=pocket48
+Group=pocket48
+WorkingDirectory=@RELEASE_DIR@
+EnvironmentFile=/etc/pocket48-mobile/app.env
+EnvironmentFile=-/etc/pocket48-mobile/ops-monitor.env
+Environment=OPS_DEPLOY_PROFILE=mobile
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@RELEASE_DIR@/.venv/bin/python @RELEASE_DIR@/scripts/ops_deadman.py --print-summary
+TimeoutStartSec=20
+UMask=0077
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/pocket48-mobile/ops-monitor
+ReadOnlyPaths=/var/lib/pocket48-mobile /run/pocket48-mobile /var/backups/pocket48-mobile /etc/pocket48-mobile /etc/nginx /opt/pocket48-mobile

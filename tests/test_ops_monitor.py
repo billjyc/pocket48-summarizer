@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -156,10 +158,17 @@ class EnvBuilder:
             connection.close()
         self.systemd_state = tmp_path / "systemd-state"
         self.systemd_state.write_text("active\n", encoding="utf-8")
+        self.api_state = tmp_path / "api-state"
+        self.api_state.write_text("active\n", encoding="utf-8")
         self.fake_systemctl = tmp_path / "systemctl"
         self.fake_systemctl.write_text(
             "#!/bin/sh\n"
-            f"cat '{self.systemd_state}'\n",
+            "case \"$*\" in\n"
+            "  *pocket48-mobile-api.service*)\n"
+            f"    cat '{self.api_state}' ;;\n"
+            "  *)\n"
+            f"    cat '{self.systemd_state}' ;;\n"
+            "esac\n",
             encoding="utf-8",
         )
         self.fake_systemctl.chmod(0o755)
@@ -214,11 +223,13 @@ class EnvBuilder:
     ) -> Path:
         name = filename or "pocket48-20261222T000000Z.sqlite3"
         path = self.backup_dir / name
-        path.write_bytes(b"b" * size)
+        data = b"b" * size
+        path.write_bytes(data)
         marker = {
             "finished_ms": finished_ms,
             "filename": name,
             "size_bytes": size,
+            "sha256": hashlib.sha256(data).hexdigest(),
             "integrity": "ok",
         }
         (self.backup_dir / "last-success.json").write_text(
@@ -408,9 +419,11 @@ def test_api_tls_certificate_error_is_classified(ops_server, tmp_path):
         env.monitor(
             OPS_HEALTH_URL=f"https://127.0.0.1:{port}/healthz"
         ).run_once()
-        payload = ops_server.payloads()[-1]
-        assert payload["key"] == "api_unavailable"
-        assert "reason=tls_error" in payload["message"]
+        payloads = ops_server.payloads()
+        api_payloads = [p for p in payloads if p["key"] == "api_unavailable"]
+        assert api_payloads
+        assert "reason=tls_error" in api_payloads[-1]["message"]
+        assert any(p["key"] == "tls_cert_invalid" for p in payloads)
     finally:
         server.shutdown()
         server.server_close()
@@ -823,3 +836,225 @@ async def test_worker_heartbeat_loop_writes_and_cleans_up(tmp_path):
         stop_event.set()
         await asyncio.wait_for(task, 2)
     assert not heartbeat.exists()
+
+
+def test_memory_pressure_oom_and_process_memory_alerts(ops_server, tmp_path):
+    env = EnvBuilder(tmp_path, ops_server)
+    meminfo = tmp_path / "meminfo"
+    vmstat = tmp_path / "vmstat"
+    proc_root = tmp_path / "proc"
+    (proc_root / "111").mkdir(parents=True)
+    (proc_root / "111" / "status").write_text("VmRSS: 10000 kB\n", encoding="utf-8")
+    (proc_root / "222").mkdir(parents=True)
+    (proc_root / "222" / "status").write_text("VmRSS: 2000 kB\n", encoding="utf-8")
+    meminfo.write_text("MemAvailable: 5000 kB\n", encoding="utf-8")
+    vmstat.write_text("oom_kill 0\n", encoding="utf-8")
+    env.fake_systemctl.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *pocket48-mobile-api.service*)\n"
+        "    printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nMainPID=111\\n' ;;\n"
+        "  *pocket48-mobile-worker.service*)\n"
+        "    printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nMainPID=222\\n' ;;\n"
+        "  *) printf 'active\\n' ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    env.fake_systemctl.chmod(0o755)
+    overrides = dict(
+        OPS_MEMINFO_PATH=str(meminfo),
+        OPS_VMSTAT_PATH=str(vmstat),
+        OPS_PROC_ROOT=str(proc_root),
+        OPS_MEMORY_MIN_AVAILABLE_BYTES="10485760",
+        OPS_MEMORY_LOW_CONSECUTIVE="3",
+        OPS_API_MEMORY_MAX_BYTES="1024",
+        OPS_WORKER_MEMORY_MAX_BYTES="104857600",
+    )
+    summary = env.monitor(**overrides).run_once()
+    assert "api_memory_high" in summary["active"]
+    assert "worker_memory_high" not in summary["active"]
+    assert "memory_pressure_low" not in summary["active"]
+    env.now += 60_000
+    summary = env.monitor(**overrides).run_once()
+    assert "memory_pressure_low" not in summary["active"]
+    env.now += 60_000
+    summary = env.monitor(**overrides).run_once()
+    assert "memory_pressure_low" in summary["active"]
+    assert "oom_kill_detected" not in summary["active"]
+
+    vmstat.write_text("oom_kill 1\n", encoding="utf-8")
+    env.now += 60_000
+    summary = env.monitor(**overrides).run_once()
+    assert "oom_kill_detected" in summary["active"]
+    meminfo.write_text("MemAvailable: 2000000 kB\n", encoding="utf-8")
+    env.now += 60_000
+    summary = env.monitor(**overrides).run_once()
+    assert "memory_pressure_low" not in summary["active"]
+    assert "memory_pressure_low" in summary["recoveries"]
+
+
+def _make_cert(tmp_path: Path, days: int, cn: str = "localhost") -> Path:
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl required")
+    cert = tmp_path / f"cert-{days}-{cn}.pem"
+    key = tmp_path / f"key-{days}-{cn}.pem"
+    result = subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key), "-out", str(cert), "-days", str(days),
+            "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{cn}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip("openssl failed")
+    return cert
+
+
+def test_certificate_expiry_graded_alerts_and_hostname_mismatch(
+    ops_server, tmp_path
+):
+    now_real = time.time_ns() // 1_000_000
+    env = EnvBuilder(tmp_path, ops_server)
+    env.now = now_real
+    env.write_backup(now_real)
+    env.write_heartbeat(now_real)
+    certs = {days: _make_cert(tmp_path, days) for days in (5, 12, 20, 60)}
+    expected = {
+        5: {"tls_cert_expiry_30", "tls_cert_expiry_14", "tls_cert_expiry_7"},
+        12: {"tls_cert_expiry_30", "tls_cert_expiry_14"},
+        20: {"tls_cert_expiry_30"},
+        60: set(),
+    }
+    for days, cert in certs.items():
+        env.clear_state()
+        summary = env.monitor(
+            OPS_TLS_CERT_PATH=str(cert),
+            OPS_TLS_HOSTNAME="localhost",
+        ).run_once()
+        cert_keys = {
+            key for key in summary["active"] if key.startswith("tls_cert")
+        }
+        assert cert_keys == expected[days], days
+
+    mismatch = _make_cert(tmp_path, 60, cn="other.example")
+    env.clear_state()
+    summary = env.monitor(
+        OPS_TLS_CERT_PATH=str(mismatch),
+        OPS_TLS_HOSTNAME="localhost",
+    ).run_once()
+    assert "tls_cert_invalid" in summary["active"]
+
+
+def test_backup_sha_recheck_interval_and_tamper_detection(
+    ops_server, tmp_path
+):
+    env = EnvBuilder(tmp_path, ops_server)
+    overrides = dict(OPS_BACKUP_HASH_VERIFY_INTERVAL_SECONDS="120")
+    summary = env.monitor(**overrides).run_once()
+    assert summary["backup_hash_bytes"] == 32
+    assert summary["active"] == {}
+    state = env.state()
+    first_verified = state["backup_hash_check"]["last_verified_ms"]
+    assert first_verified == T0
+
+    env.now = T0 + 60_000
+    summary = env.monitor(**overrides).run_once()
+    assert summary["backup_hash_bytes"] == 0
+    assert env.state()["backup_hash_check"]["last_verified_ms"] == first_verified
+
+    env.now = T0 + 180_000
+    summary = env.monitor(**overrides).run_once()
+    assert summary["backup_hash_bytes"] == 32
+    assert env.state()["backup_hash_check"]["last_verified_ms"] == env.now
+
+    backup_file = env.backup_dir / "pocket48-20261222T000000Z.sqlite3"
+    backup_file.write_bytes(b"c" * 32)
+    env.now += 180_000
+    summary = env.monitor(**overrides).run_once()
+    assert summary["active"] == {"backup_invalid": "P1"}
+    assert "reason=hash_mismatch" in ops_server.payloads()[-1]["message"]
+    assert env.state()["backup_hash_check"]["last_verified_ms"] == T0 + 180_000
+
+    env.write_backup(env.now)
+    env.now += 60_000
+    summary = env.monitor(**overrides).run_once()
+    assert summary["active"] == {}
+    assert "backup_invalid" in summary["recoveries"]
+
+
+def test_deadman_script_detects_stale_monitor_dedups_recovers_and_ping(
+    ops_server, tmp_path
+):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monitor_state = state_dir / "state.json"
+    now_real = time.time_ns() // 1_000_000
+    monitor_state.write_text(
+        json.dumps({"last_success_ms": now_real - 1_000_000}), encoding="utf-8"
+    )
+    base_env = {
+        **os.environ,
+        "OPS_STATE_DIR": str(state_dir),
+        "OPS_MONITOR_STATE_FILE": str(monitor_state),
+        "OPS_DEADMAN_STATE_FILE": str(state_dir / "deadman.json"),
+        "OPS_MONITOR_STALE_SECONDS": "300",
+        "OPS_ALERT_WEBHOOK_URL": f"{ops_server.base_url}/alert",
+        "OPS_ALERT_WEBHOOK_TOKEN": "deadman-token-secret",
+    }
+    script = ROOT / "scripts" / "ops_deadman.py"
+
+    def run(env_overrides=None):
+        result = subprocess.run(
+            [sys.executable, str(script), "--print-summary"],
+            capture_output=True,
+            text=True,
+            env={**base_env, **(env_overrides or {})},
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    first = run()
+    assert first["stale"] is True
+    assert first["delivered"] == 1
+    assert first["external_watchdog"] == "not_configured_pending_authorization"
+    assert ops_server.events() == [("firing", "monitor_stopped", "P1")]
+    second = run()
+    assert second["stale"] is True
+    assert second["delivered"] == 0
+    assert len(ops_server.events()) == 1
+
+    monitor_state.write_text(
+        json.dumps({"last_success_ms": time.time_ns() // 1_000_000}),
+        encoding="utf-8",
+    )
+    third = run()
+    assert third["stale"] is False
+    assert third["delivered"] == 1
+    assert ops_server.events()[-1] == ("recovery", "monitor_stopped", "P1")
+
+    pinged = run(
+        {
+            "OPS_EXTERNAL_WATCHDOG_PING_URL": f"{ops_server.base_url}/healthz",
+            "OPS_EXTERNAL_WATCHDOG_TOKEN": "external-secret-token",
+        }
+    )
+    assert pinged["external_watchdog"] == "configured"
+    assert pinged["external_watchdog_ping"] == "ok"
+    summary_text = json.dumps(pinged)
+    assert "deadman-token-secret" not in summary_text
+    assert "external-secret-token" not in summary_text
+
+
+def test_monitor_performance_summary_fields(ops_server, tmp_path):
+    env = EnvBuilder(tmp_path, ops_server)
+    summary = env.monitor().run_once()
+    assert summary["duration_ms"] >= 0
+    assert summary["db_query_ms"] >= 0
+    assert summary["network_requests"] >= 1
+    assert summary["backup_hash_bytes"] == 32
+    assert summary["state_bytes"] > 0
+    assert env.state()["last_success_ms"] == T0

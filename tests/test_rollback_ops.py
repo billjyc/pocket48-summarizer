@@ -184,6 +184,7 @@ def test_rollback_restores_queued_tasks_and_healthz_starts(
             "--migrations-dir",
             str(MIGRATIONS),
             "--replace",
+            "--isolate",
             "--json",
         ],
         capture_output=True,

@@ -110,7 +110,7 @@ def test_backup_includes_committed_wal_frames_and_verifies(tmp_path):
         "calls": 2,
     }
     restored = tmp_path / "restore" / "pocket48.sqlite3"
-    result = ops_restore.restore_backup(backup, restored, MIGRATIONS)
+    result = ops_restore.restore_backup(backup, restored, MIGRATIONS, isolate=True)
     assert result["restored"] is True
     assert result["production_target"] is False
     connection = sqlite3.connect(restored)
@@ -150,7 +150,7 @@ def test_existing_target_requires_replace(tmp_path):
     target = tmp_path / "target.sqlite3"
     target.write_bytes(b"keep")
     with pytest.raises(ops_restore.VerifyError, match="--replace"):
-        ops_restore.restore_backup(backup, target, MIGRATIONS)
+        ops_restore.restore_backup(backup, target, MIGRATIONS, isolate=True)
     assert target.read_bytes() == b"keep"
 
 
@@ -206,14 +206,32 @@ def test_inconsistent_budget_ledger_and_failed_restore_leave_target(tmp_path):
     backup = backup_dir / marker["filename"]
     target_dir = tmp_path / "target-is-directory"
     target_dir.mkdir()
-    with pytest.raises(OSError):
+    with pytest.raises(ops_restore.VerifyError):
         ops_restore.restore_backup(
-            backup, target_dir, MIGRATIONS, replace=True
+            backup, target_dir, MIGRATIONS, replace=True, isolate=True
         )
     assert target_dir.is_dir()
     assert not list(tmp_path.glob(".pocket48-restore-*.tmp"))
     # No stray restore temp files left next to the target directory either.
     assert not list(tmp_path.parent.glob(".pocket48-restore-*.tmp"))
+
+
+def _systemctl_props_script(path: Path, active_state: str, sub_state: str, pid: int = 0) -> Path:
+    path.write_text(
+        "#!/bin/sh\n"
+        "cat <<EOF\n"
+        "LoadState=loaded\n"
+        f"ActiveState={active_state}\n"
+        f"SubState={sub_state}\n"
+        f"MainPID={pid}\n"
+        "ExecStart=\n"
+        "WorkingDirectory=\n"
+        "DropInPaths=\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
 
 
 def test_production_restore_guard_requires_confirmation_and_stopped_services(
@@ -228,55 +246,58 @@ def test_production_restore_guard_requires_confirmation_and_stopped_services(
     backup = backup_dir / marker["filename"]
     production_db = tmp_path / "prod" / "pocket48.sqlite3"
     production_db.parent.mkdir()
-    production_db.write_bytes(b"live-production-placeholder")
+    shutil.copyfile(database, production_db)
+    original_bytes = production_db.read_bytes()
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    preserve_root = tmp_path / "preserve"
+    common = dict(
+        replace=True,
+        production_db=production_db,
+        protected_paths=[production_db.parent],
+        backup_dir=preserve_root,
+        runtime_dir=runtime_dir,
+        proc_root=proc_root,
+    )
 
     with pytest.raises(ops_restore.VerifyError, match="confirm-production"):
-        ops_restore.restore_backup(
-            backup, production_db, MIGRATIONS, replace=True,
-            production_db=production_db,
-        )
-    assert production_db.read_bytes() == b"live-production-placeholder"
+        ops_restore.restore_backup(backup, production_db, MIGRATIONS, **common)
+    assert production_db.read_bytes() == original_bytes
 
-    active_script = tmp_path / "systemctl-active"
-    active_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    active_script.chmod(0o755)
-    with pytest.raises(ops_restore.VerifyError, match="running"):
+    active_script = _systemctl_props_script(
+        tmp_path / "systemctl-active", "active", "running", 1234
+    )
+    with pytest.raises(ops_restore.VerifyError, match="not confirmed stopped"):
         ops_restore.restore_backup(
-            backup,
-            production_db,
-            MIGRATIONS,
-            replace=True,
+            backup, production_db, MIGRATIONS,
             confirm_production=True,
-            production_db=production_db,
             systemctl_bin=str(active_script),
+            **common,
         )
-    assert production_db.read_bytes() == b"live-production-placeholder"
+    assert production_db.read_bytes() == original_bytes
 
-    with pytest.raises(ops_restore.VerifyError, match="stopped"):
+    with pytest.raises(ops_restore.VerifyError, match="not confirmed stopped"):
         ops_restore.restore_backup(
-            backup,
-            production_db,
-            MIGRATIONS,
-            replace=True,
+            backup, production_db, MIGRATIONS,
             confirm_production=True,
-            production_db=production_db,
             systemctl_bin="/nonexistent/systemctl",
+            **common,
         )
 
-    stopped_script = tmp_path / "systemctl-stopped"
-    stopped_script.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
-    stopped_script.chmod(0o755)
+    stopped_script = _systemctl_props_script(
+        tmp_path / "systemctl-stopped", "inactive", "dead", 0
+    )
     result = ops_restore.restore_backup(
-        backup,
-        production_db,
-        MIGRATIONS,
-        replace=True,
+        backup, production_db, MIGRATIONS,
         confirm_production=True,
-        production_db=production_db,
         systemctl_bin=str(stopped_script),
+        **common,
     )
     assert result["production_target"] is True
+    assert result["target_kind"] == "production"
     assert ops_restore.verify_backup(production_db, MIGRATIONS)["integrity"] == "ok"
+    assert not (runtime_dir / "ops-restore-maintenance").exists()
 
 
 def test_corrupt_source_backup_fails_without_marker(tmp_path):

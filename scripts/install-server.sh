@@ -127,6 +127,8 @@ install -m 0644 \
   /etc/systemd/system/pocket48-summarizer-backup.timer
 install -m 0755 "$install_dir/scripts/backup-sqlite.sh" \
   /usr/local/lib/pocket48-summarizer/backup-sqlite.sh
+install -m 0755 "$install_dir/scripts/backup_sqlite.py" \
+  /usr/local/lib/pocket48-summarizer/backup_sqlite.py
 install -m 0644 \
   "$install_dir/deploy/systemd/pocket48-ops-monitor.service" \
   /etc/systemd/system/pocket48-ops-monitor.service
