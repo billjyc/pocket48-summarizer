@@ -136,15 +136,24 @@ sudo -u pocket48 bash -c '
 
 ## 5. DNS、启动与验证
 
-把 `p48.ruokezhang.com` 的 DNS only A 记录指向 ECS 公网 IP。确认解析生效后，从管理 checkout 创建第一个 release：
+生产公网域名统一来自仓库内 `deploy/domain.env` 的 `PUBLIC_DOMAIN`（当前为
+`api.snh48stats.top`），`PUBLIC_BASE_URL` 为对应的 HTTPS 地址。
+`deploy/app.env.example` 的 `TRUSTED_HOSTS`、`deploy/Caddyfile` 的站点块、
+部署/回滚健康检查以及 `deploy-production.yml` 的默认 URL 必须与它保持一致，
+可用 `python3 scripts/check_deployment_config.py` 校验。把该域名的 DNS only
+A 记录指向 ECS 公网 IP。确认解析生效后，从管理 checkout 创建第一个 release：
 
 ```bash
 sudo caddy validate --config /etc/caddy/Caddyfile
 sudo systemctl enable --now pocket48-summarizer-backup.timer
 sudo systemctl enable --now caddy
 sudo /opt/pocket48-summarizer/scripts/deploy-release.sh HEAD
-curl --fail https://p48.ruokezhang.com/healthz
+curl --fail --proto '=https' --tlsv1.2 https://api.snh48stats.top/healthz
 ```
+
+历史域名 `p48.ruokezhang.com` 已不再由当前部署、健康检查和监控使用；仅在
+需要兼容旧链接时才由所有者显式决定是否增加 DNS/`TRUSTED_HOSTS` 兼容入口。
+`scripts/check_deployment_config.py` 会拒绝把旧域名重新写回现行部署配置。
 
 浏览器未登录时应看到最近公开结果和已有剪辑下载，并能打开剪辑编辑器体验设置但不能提交导出；普通账号可提交剪辑，但 AI 封面操作保持禁用。管理员应能在保留片段内 MARK 一个画面，填写封面文字并按需修改提示词，生成独立的 16:9 和 4:3 横屏 PNG；文字由模型直接绘制，改字或改提示词都会发起一次新的付费生成。16:9 可用于横屏成片第 0 帧，4:3 仅供下载。
 
@@ -170,7 +179,7 @@ gh workflow run deploy-production.yml \
 gh run watch --repo RuokeZhang/pocket48-summarizer
 ```
 
-工作流会先执行完整离线测试，再通过受限密钥部署同一个提交，最后检查生产健康状态、迁移表和旧剪辑回填。仓库 `production` Environment 可按需增加 required reviewers，部署并发固定为一个且不会取消正在执行的发布。
+工作流会先执行完整离线测试、`scripts/check_deployment_config.py` 与域名一致性检查，再通过受限密钥部署同一个提交，最后检查生产健康状态、迁移表和旧剪辑回填。仓库 `production` Environment 可按需增加 required reviewers，部署并发固定为一个且不会取消正在执行的发布。Environment URL 默认使用 `https://api.snh48stats.top`，如需变更由仓库变量 `PRODUCTION_URL`（必须 HTTPS）覆盖，并与 `deploy/domain.env`、`TRUSTED_HOSTS` 同步。
 
 ```bash
 cd /opt/pocket48-summarizer
@@ -207,7 +216,9 @@ sudo systemctl list-timers pocket48-summarizer-backup.timer
 sudo ls -lh /var/backups/pocket48-summarizer
 ```
 
-备份保留 14 天。`active-slot` 和 `previous-slot` 位于 `/var/lib/pocket48-summarizer/deploy/`；Caddy 当前上游位于 `/etc/caddy/pocket48-upstream.caddy`。
+备份保留 14 天；成功备份会在备份目录写入 `last-success.json`（含 integrity/size/sha256）供监控校验。`active-slot` 和 `previous-slot` 位于 `/var/lib/pocket48-summarizer/deploy/`；Caddy 当前上游位于 `/etc/caddy/pocket48-upstream.caddy`。
+
+监控告警、备份恢复与回滚的完整步骤、阈值（默认值待所有者确认）、负责人占位和演练命令见 [OPERATIONS-RUNBOOK.md](OPERATIONS-RUNBOOK.md)。`install-server.sh` 会安装 `pocket48-ops-monitor.service`/`timer` 与 `/etc/pocket48-summarizer/ops-monitor.env`（不自动启用 timer，需所有者配置 webhook、owner、metrics token 后手动启用）。
 
 ## 8. 移动 Worker 部署与运行
 
@@ -238,7 +249,7 @@ API 进程 `pocket48-summarizer` 永远不会启动 `MobileWorker`；即使 `ENA
 - 只有连接对端地址命中 `TRUSTED_PROXY_IPS` 时：单个 `X-Forwarded-Proto: http|https` 才改变 ASGI 协议；重复 `X-Forwarded-Proto` 头、逗号拼接值或其他值一律忽略并保持连接本身协议。单个 `X-Forwarded-For` 头的最右有效 IP 会成为 `request.client`（用于移动登录限流）；非法值、重复头忽略。标准 `Forwarded` 头不被信任。
 - 移动 API 要求有效 HTTPS（`https_required`）。明文直连即使伪造 `X-Forwarded-Proto: https`，因对端不在白名单仍返回 `403 https_required`；可信代理缺失转发头时明文请求也返回 `403`。
 - 生产部署迁移：当前 Caddy 与本机 API 同机，`deploy/app.env.example` 已设置 `TRUSTED_PROXY_IPS=127.0.0.1`。升级到本版本前，必须先在 `/etc/pocket48-summarizer/app.env` 显式加入该值与 `WORKER_MODE=all`（或显式 `web`），否则真实客户端 IP 恢复与移动 HTTPS 判定会按未信任处理。禁止使用 `*` 或 `0.0.0.0/0`。
-- Host 校验：`TRUSTED_HOSTS` 为显式主机白名单，配置中出现 `*` 会被拒绝并导致启动失败；`Host: evil.example` 在任何代理头处理前返回 400。生产模板保留 `p48.ruokezhang.com,127.0.0.1,localhost`。
+- Host 校验：`TRUSTED_HOSTS` 为显式主机白名单，配置中出现 `*` 会被拒绝并导致启动失败；`Host: evil.example` 在任何代理头处理前返回 400。生产模板保留 `api.snh48stats.top,127.0.0.1,localhost`，公网主机必须与 `deploy/domain.env` 的 `PUBLIC_DOMAIN` 一致。
 - Cookie：`AUTH_REQUIRED=true` 且 `APP_HOST` 非回环时必须设置 `SESSION_COOKIE_SECURE=true`，否则配置校验失败。Web 登录的 session/CSRF Cookie 按 `SESSION_COOKIE_SECURE` 设置 `Secure`（session 另含 `HttpOnly`、`SameSite=Lax`）；本地回环开发可显式使用非 Secure。移动端使用 Bearer Token，不使用 Cookie。
 - TLS 证书校验：应用不提供关闭证书校验的开关；HTTPS 由生产 Caddy 或可信反代终止，必须使用有效证书。`/tmp` 本地自签测试证书仅用于隔离测试，不得用于生产。
 - 安全假设与残余风险：IP 白名单信任“来自该地址的本机进程”。API 端口必须只绑定回环并由本机可信反代访问；若同机存在不可信进程能直连 API 并伪造 `X-Forwarded-Proto`，需要改用独立代理源地址/网络命名空间或防火墙隔离。

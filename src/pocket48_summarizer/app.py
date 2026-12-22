@@ -22,6 +22,7 @@ from .glossary import MemberCatalogService
 from .media.ai_covers import AICoverService
 from .media.clips import VideoClipService
 from .media.hls import HLSInspector
+from .metrics import RequestMetrics, RequestMetricsMiddleware
 from .mobile.api import mobile_app
 from .proxy import TrustedProxyMiddleware
 from .repository import JobRepository
@@ -107,6 +108,12 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.state.metrics = RequestMetrics()
+    if settings.ops_metrics_enabled:
+        app.add_middleware(
+            RequestMetricsMiddleware,
+            metrics=app.state.metrics,
+        )
     app.add_middleware(
         TrustedProxyMiddleware,
         trusted_proxies=settings.trusted_proxy_networks,

@@ -42,7 +42,8 @@ jobs:
             fontconfig \
             fonts-lxgw-wenkai \
             fonts-noto-cjk \
-            fonts-noto-color-emoji=2.042-1
+            fonts-noto-color-emoji=2.042-1 \
+            sqlite3
           python -m pip install --disable-pip-version-check -r requirements.lock
           python -m pip install --disable-pip-version-check --no-deps .
 
@@ -51,6 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/verify-color-emoji.py
+          python scripts/check_deployment_config.py
           python -m pytest -q
           python -m compileall -q src
           node --check src/pocket48_summarizer/static/app.js
@@ -63,6 +65,9 @@ jobs:
             scripts/bootstrap-github-actions-deploy.sh \
             scripts/github-actions-deploy-command.sh
           test -f deploy/systemd/pocket48-voice-monitor.service
+          test -f deploy/systemd/pocket48-ops-monitor.service
+          test -f deploy/systemd/pocket48-ops-monitor.timer
+          test -f deploy/ops-monitor.env.example
           test -f deploy/room-voice-target.env
 
   deploy:
@@ -72,10 +77,11 @@ jobs:
     timeout-minutes: 35
     environment:
       name: production
-      url: https://p48.ruokezhang.com
+      url: ${{ vars.PRODUCTION_URL || 'https://api.snh48stats.top' }}
     env:
       PRODUCTION_HOST: ${{ vars.PRODUCTION_HOST }}
       PRODUCTION_SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
+      PRODUCTION_URL: ${{ vars.PRODUCTION_URL || 'https://api.snh48stats.top' }}
     steps:
       - name: Validate deployment configuration
         env:
@@ -88,6 +94,11 @@ jobs:
           test -n "$PRODUCTION_SSH_USER"
           test -n "$PRODUCTION_DEPLOY_KEY"
           test -n "$PRODUCTION_SSH_KNOWN_HOSTS"
+          case "$PRODUCTION_URL" in
+            https://?*) ;;
+            *) echo "PRODUCTION_URL must use https" >&2; exit 1 ;;
+          esac
+          ! [[ "$PRODUCTION_URL" == *"?"* || "$PRODUCTION_URL" == *"@"* || "$PRODUCTION_URL" == *" "* ]]
 
       - name: Configure restricted SSH key
         env:
@@ -126,7 +137,7 @@ jobs:
             echo "## Production deployment"
             echo
             echo "- Release: \`$DEPLOY_COMMIT\`"
-            echo "- URL: https://p48.ruokezhang.com"
+            echo "- URL: $PRODUCTION_URL"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove deployment key

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import io
 import json
 import re
@@ -2799,3 +2800,32 @@ async def health(request: Request) -> dict:
         # coverage has to be observable from outside the box.
         "emoji_font": emoji_font_family(),
     }
+
+
+@router.get("/metrics")
+async def metrics(request: Request) -> Response:
+    settings = request.app.state.settings
+    if not settings.ops_metrics_enabled:
+        return JSONResponse(
+            {"error": {"code": "not_found", "message": "Not Found"}},
+            status_code=404,
+        )
+    token = (
+        settings.ops_metrics_token.get_secret_value()
+        if settings.ops_metrics_token is not None
+        else ""
+    )
+    supplied = request.headers.get("x-ops-token", "")
+    if not supplied:
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            supplied = authorization[7:]
+    if not token or not hmac.compare_digest(supplied, token):
+        return JSONResponse(
+            {"error": {"code": "forbidden", "message": "Forbidden"}},
+            status_code=403,
+        )
+    return JSONResponse(
+        request.app.state.metrics.snapshot(),
+        headers={"Cache-Control": "no-store"},
+    )
