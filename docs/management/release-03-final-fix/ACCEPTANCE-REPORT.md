@@ -67,7 +67,11 @@ tests/test_ops_install_security.py::test_t02_service_owned_script_directory_is_r
 
 ## 3. GitHub CI
 
-<待 PR 创建后回填：workflow run 链接、smoke 选择结果、通过/失败结论>
+- Workflow：`CI`（PR 触发，smoke 模式）
+- Run：https://github.com/billjyc/pocket48-summarizer/actions/runs/51096819705
+- 提交：`acf3b35b1426449d527ac8d5ecdf32dec9bb2251`
+- 结论：**success**（57s），“Running 22 Backend smoke test selections” → `23 passed, 1 warning in 8.30s`，其余步骤（compileall、drill、node --check、bash -n、py_compile、部署文件存在性）全部通过。
+- 新增用例已加入 `.github/ci/smoke-tests.txt`（T06/T09/T10-T11/T12/T14/T15/T16/T20），保证 PR 阶段实际执行安装器安全回归，而不是只在 full 模式运行。
 
 ## 4. 未验证项
 
