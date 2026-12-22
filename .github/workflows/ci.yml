@@ -5,9 +5,25 @@ on:
   push:
     branches:
       - main
+    tags:
+      - '**'
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: 'Test mode (smoke = default fast feedback, full = complete suite)'
+        required: true
+        default: smoke
+        type: choice
+        options:
+          - smoke
+          - full
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -17,8 +33,53 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect docs-only change and test mode
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.test_mode }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          mode="smoke"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            mode="${INPUT_MODE:-smoke}"
+          elif [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            mode="full"
+          fi
+          docs_only="false"
+          changed=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
+            changed="$(git diff --name-only "$BASE_SHA...$GITHUB_SHA" || true)"
+          elif [[ "$EVENT_NAME" == "push" && "$REF_TYPE" != "tag" ]]; then
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+              changed="$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" || true)"
+            else
+              changed="__unknown__"
+            fi
+          fi
+          if [[ "$EVENT_NAME" != "workflow_dispatch" && -n "$changed" && "$changed" != "__unknown__" ]]; then
+            docs_only="true"
+            while IFS= read -r file; do
+              [[ -z "$file" ]] && continue
+              case "$file" in
+                *.md|docs/*) ;;
+                *) docs_only="false"; break ;;
+              esac
+            done <<< "$changed"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "test_mode=$mode docs_only=$docs_only"
 
       - name: Set up Python
+        if: steps.detect.outputs.docs_only != 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
@@ -26,6 +87,7 @@ jobs:
           cache-dependency-path: requirements.lock
 
       - name: Install dependencies
+        if: steps.detect.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -41,12 +103,26 @@ jobs:
           python -m pip install --disable-pip-version-check --no-deps .
 
       - name: Run checks
+        if: steps.detect.outputs.docs_only != 'true'
         shell: bash
+        env:
+          TEST_MODE: ${{ steps.detect.outputs.mode }}
         run: |
           set -euo pipefail
           python scripts/verify-color-emoji.py
           python scripts/check_deployment_config.py
-          python -m pytest -q
+          if [[ "$TEST_MODE" == "full" ]]; then
+            echo "Running full Backend test suite"
+            python -m pytest -q
+          else
+            mapfile -t smoke_tests < <(grep -v '^[[:space:]]*#' .github/ci/smoke-tests.txt | sed '/^[[:space:]]*$/d')
+            if [[ ${#smoke_tests[@]} -eq 0 ]]; then
+              echo "::error::No Backend smoke tests selected; refusing to pass." >&2
+              exit 1
+            fi
+            echo "Running ${#smoke_tests[@]} Backend smoke test selections"
+            python -m pytest -q "${smoke_tests[@]}"
+          fi
           python -m compileall -q src
           python scripts/ops_readiness_drill.py --output /tmp/release-03-drill.json >/dev/null
           node --check src/pocket48_summarizer/static/app.js
