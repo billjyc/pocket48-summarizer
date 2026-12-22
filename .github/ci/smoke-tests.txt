@@ -1,0 +1,16 @@
+# Backend smoke test selection (explicit existing pytest node IDs).
+# Coverage: API, DB migrations, auth, task idempotency, budget gates, DB restore safety.
+tests/test_routes.py::test_create_and_view_job
+tests/test_routes.py::test_authentication_and_csrf
+tests/test_db.py::test_concurrent_database_initialization_is_serialized
+tests/test_db.py::test_mobile_uploads_cleanup_recheck_migration_backfills_pending_deleted_rows
+tests/test_auth.py::test_password_hash_round_trip
+tests/test_auth.py::test_login_creates_session_and_locks_after_failures
+tests/test_mobile.py::test_auth_and_request_guards
+tests/test_mobile_one_job_gate.py::test_first_job_allowed_and_same_key_replay_returns_original
+tests/test_paid_call_safety.py::test_manual_retry_and_worker_recovery_reuse_original_call_keys
+tests/test_mobile_budget.py::test_duplicate_call_key_is_rejected_without_double_reservation
+tests/test_mobile_budget.py::test_unknown_outcome_freezes_reservation_and_never_releases
+tests/test_review_fix_restore.py::test_target_classification_protects_production_aliases_and_custom_db
+tests/test_review_fix_restore.py::test_local_no_diff_with_unverified_external_state_keeps_gate
+tests/test_review_fix_restore.py::test_proc_root_iterdir_failure_fails_closed
