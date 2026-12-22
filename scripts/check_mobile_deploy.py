@@ -11,7 +11,7 @@ for path in (ROOT / "src", ROOT / "scripts"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from mobile_prod_preflight import main as preflight_main  # noqa: E402
+from mobile_prod_preflight import main as preflight_main
 
 
 def main(argv=None) -> int:

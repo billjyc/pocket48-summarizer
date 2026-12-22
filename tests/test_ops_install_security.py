@@ -18,11 +18,8 @@ import configparser
 import hashlib
 import json
 import os
-import shutil
-import sqlite3
 import subprocess
 import sys
-import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,7 +31,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from pocket48_summarizer.db import Database  # noqa: E402
+from pocket48_summarizer.db import Database
 
 INSTALLER = ROOT / "scripts" / "install_mobile_ops.py"
 CHECK_DEPLOY = ROOT / "scripts" / "check_mobile_deploy.py"
@@ -69,7 +66,7 @@ def root_identity_ready() -> bool:
 
         pwd.getpwnam("pocket48")
         grp.getgrnam("pocket48")
-    except Exception:
+    except KeyError:
         return False
     return True
 
@@ -263,7 +260,7 @@ class HealthServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802
+            def do_GET(self):
                 body = json.dumps(
                     {
                         "status": "ok",
@@ -308,17 +305,19 @@ def test_t01_t02_systemd_and_scripts_are_not_service_writable(tmp_path):
     for unit in UNITS:
         key = f"/etc/systemd/system/{unit}"
         assert owners[key] == "root:root", key
-        assert next(
-            item["mode"] for item in plan["files"] if item["logical"] == key
-        ) == "0644"
+        assert (
+            next(item["mode"] for item in plan["files"] if item["logical"] == key)
+            == "0644"
+        )
     for script in (
         "/usr/local/lib/pocket48-mobile/backup-sqlite.sh",
         "/usr/local/lib/pocket48-mobile/backup_sqlite.py",
     ):
         assert owners[script] == "root:root"
-        assert next(
-            item["mode"] for item in plan["files"] if item["logical"] == script
-        ) == "0755"
+        assert (
+            next(item["mode"] for item in plan["files"] if item["logical"] == script)
+            == "0755"
+        )
 
     installed = run_installer(root, systemctl)
     assert installed.returncode == 0, installed.stderr
@@ -373,6 +372,74 @@ def test_t02_service_owned_script_directory_is_refused(tmp_path):
     assert result.returncode != 0
     assert "unsafe directory" in result.stderr
     assert json.loads(state.read_text(encoding="utf-8")) == {}
+
+
+def test_fix01_group_writable_ancestor_chain_is_refused(tmp_path):
+    """FIX-01: a group-writable ancestor above root-owned targets must fail.
+
+    The service identity is simulated as ``root`` (the UID that owns trusted
+    targets) with the current group standing in for ``pocket48``; the ancestor
+    is owned by a different UID but group-writable for that service group.
+    """
+    import grp as _grp
+
+    root, release, _app_env = make_layout(tmp_path)
+    if os.geteuid() == 0 and root_identity_ready():
+        service_user = "pocket48"
+        service_group = "pocket48"
+        ancestor_uid, ancestor_gid = 0, _grp.getgrnam("pocket48").gr_gid
+    else:
+        service_user = "root"
+        service_group = _grp.getgrgid(os.getgid()).gr_name
+        ancestor_uid, ancestor_gid = os.getuid(), os.getgid()
+    ancestor = root / "usr" / "local" / "lib"
+    ancestor.mkdir(parents=True)
+    os.chown(ancestor, ancestor_uid, ancestor_gid)
+    ancestor.chmod(0o775)
+    sentinel = unit_path(root, "pocket48-ops-monitor-mobile.service")
+    sentinel.write_text("# sentinel untouched\n", encoding="utf-8")
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(
+        root,
+        systemctl,
+        "--service-user",
+        service_user,
+        "--service-group",
+        service_group,
+    )
+    assert result.returncode != 0
+    assert "unsafe directory" in result.stderr
+    assert "group-writable" in result.stderr
+    # Fails before any systemd interaction and without touching the target.
+    assert log.read_text(encoding="utf-8") == ""
+    assert sentinel.read_text(encoding="utf-8") == "# sentinel untouched\n"
+    assert not (root / "etc" / "pocket48-mobile" / "ops-monitor.env").exists()
+    assert not (root / "var" / "lib" / "pocket48-mobile").exists()
+    assert json.loads(state.read_text(encoding="utf-8")) == {}
+
+    # A safe ancestor mode installs successfully (default identity: the real
+    # pocket48 account under root, unresolved elsewhere).
+    ancestor.chmod(0o755)
+    safe = run_installer(root, systemctl)
+    assert safe.returncode == 0, safe.stderr
+    assert json.loads(safe.stdout)["status"] == "installed"
+
+
+@requires_real_root
+def test_fix01_real_root_group_writable_ancestor_is_refused(tmp_path):
+    import grp as _grp
+
+    root, release, _app_env = make_layout(tmp_path)
+    ancestor = root / "usr" / "local" / "lib"
+    ancestor.mkdir(parents=True)
+    os.chown(ancestor, 0, _grp.getgrnam("pocket48").gr_gid)
+    ancestor.chmod(0o775)
+    systemctl, log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode != 0
+    assert "unsafe directory" in result.stderr
+    assert log.read_text(encoding="utf-8") == ""
+    assert not (root / "usr" / "local" / "lib" / "pocket48-mobile").exists()
 
 
 def test_t03_ops_env_is_group_readable_and_secret_safe(tmp_path):
@@ -446,9 +513,9 @@ def test_t06_dry_run_has_no_side_effects(tmp_path):
         "/usr/local/lib/pocket48-mobile/backup-sqlite.sh",
         "/etc/pocket48-mobile/ops-monitor.env",
     }
-    assert all(
-        entry["owner"] for entry in payload["plan"]["files"]
-    ), payload["plan"]["files"]
+    assert all(entry["owner"] for entry in payload["plan"]["files"]), payload["plan"][
+        "files"
+    ]
     assert len(payload["plan"]["timers"]) == 3
     assert install_tree(root) == before
     assert not (root / "var" / "lib" / "pocket48-mobile").exists()
@@ -480,9 +547,7 @@ def test_t07_t17_first_install_uses_release_venv(tmp_path):
         in deadman
     )
     # An explicit --venv-dir is honoured verbatim even for a release venv.
-    explicit = run_installer(
-        root, systemctl, "--venv-dir", str(release / ".venv")
-    )
+    explicit = run_installer(root, systemctl, "--venv-dir", str(release / ".venv"))
     assert explicit.returncode == 0, explicit.stderr
     assert json.loads(explicit.stdout)["venv_dir"] == str(release / ".venv")
 
@@ -590,6 +655,30 @@ def test_t12_partial_timer_failure_restores_timer_state(tmp_path):
     }
     payload = json.loads(result.stdout)
     assert payload["status"] == "failed_rolled_back"
+
+
+def test_fix02_rollback_restores_disabled_but_active_timer(tmp_path):
+    """FIX-02: enabled=false + active=true must survive rollback unchanged."""
+    root, release, _app_env = make_layout(tmp_path)
+    initial = {
+        "pocket48-ops-monitor-mobile.timer": {"enabled": False, "active": True},
+        "pocket48-ops-deadman-mobile.timer": {"enabled": False, "active": False},
+        "pocket48-mobile-backup.timer": {"enabled": False, "active": False},
+    }
+    systemctl, _log, state_path = make_systemctl(
+        tmp_path,
+        release,
+        state=initial,
+        fail_start=("pocket48-mobile-backup.timer",),
+    )
+    result = run_installer(root, systemctl, "--enable")
+    assert result.returncode != 0
+    assert json.loads(result.stdout)["status"] == "failed_rolled_back"
+    final = json.loads(state_path.read_text(encoding="utf-8"))
+    for unit, expected in initial.items():
+        assert final[unit] == expected, (unit, final[unit])
+    # Nothing created by this failed run may remain behind.
+    assert not unit_path(root, "pocket48-ops-monitor-mobile.service").exists()
 
 
 def test_t13_rollback_failure_reports_manual_recovery(tmp_path):
@@ -920,8 +1009,10 @@ def test_t19_isolated_first_backup_monitor_and_deadman_runs(tmp_path):
             [
                 sys.executable,
                 "-c",
-                "from pocket48_summarizer.ops_monitor import main;"
-                "raise SystemExit(main(['--print-summary']))",
+                (
+                    "from pocket48_summarizer.ops_monitor import main;"
+                    "raise SystemExit(main(['--print-summary']))"
+                ),
             ],
             capture_output=True,
             text=True,

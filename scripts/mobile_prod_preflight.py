@@ -12,12 +12,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from pocket48_summarizer.ops_preflight import run_checks  # noqa: E402
+from pocket48_summarizer.ops_preflight import run_checks
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["preflight", "post-deploy"], default="preflight")
+    parser.add_argument(
+        "--mode", choices=["preflight", "post-deploy"], default="preflight"
+    )
     parser.add_argument("--profile", choices=["mobile", "legacy"], default="mobile")
     parser.add_argument("--app-env")
     parser.add_argument("--health-url")
@@ -60,7 +62,9 @@ def main(argv=None) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     else:
-        print(f"status={result['status']} warnings={result['warnings']} errors={result['errors']}")
+        print(
+            f"status={result['status']} warnings={result['warnings']} errors={result['errors']}"
+        )
     if result["status"] == "failed":
         return 1
     if args.strict and result["warnings"]:

@@ -46,7 +46,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from pocket48_summarizer import ops_profile  # noqa: E402
+from pocket48_summarizer import ops_profile
 
 ASSETS = ROOT / "deploy" / "production-mobile"
 
@@ -79,6 +79,16 @@ ALLOWED_DIRS = frozenset({SYSTEMD_DIR, LIB_DIR, ENV_DIR, STATE_DIR})
 ROLE_ROOT_ROOT = "root:root"
 ROLE_ROOT_SERVICE = "root:service"
 ROLE_SERVICE_SERVICE = "service:service"
+
+# (logical, mode, owner role, service_writable, ancestors allowed to be
+# service-owned). Only the profile data directory above the ops state
+# directory may be writable by the service account.
+MANAGED_DIRECTORIES = (
+    (ENV_DIR, 0o750, ROLE_ROOT_ROOT, False, frozenset()),
+    (SYSTEMD_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
+    (LIB_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
+    (STATE_DIR, 0o750, ROLE_SERVICE_SERVICE, True, frozenset({DATA_DIR})),
+)
 
 MANIFEST_VERSION = 2
 
@@ -260,6 +270,92 @@ def _state_dir_unsafe(st: os.stat_result, identities: Identities) -> str | None:
     return "state directory is not writable by the service account"
 
 
+def _component_logical(current: Path, base: Path, root: str) -> str:
+    if root:
+        return "/" + str(current.relative_to(base))
+    return str(current)
+
+
+def _component_unsafe(
+    st: os.stat_result,
+    identities: Identities,
+    *,
+    is_leaf: bool,
+    service_writable: bool,
+    allow_service_write: bool,
+) -> str | None:
+    """Return why a directory component is unsafe for this install.
+
+    Ancestors must never be writable by the service account: a writable
+    ``/usr/local/lib`` lets ``pocket48`` replace the root-owned trusted script
+    directory even when the leaf itself is correctly ``root:root``. Only the
+    profile data directory above the ops state directory may be service-owned.
+    """
+    if is_leaf:
+        return (
+            _state_dir_unsafe(st, identities)
+            if service_writable
+            else _dir_owner_unsafe(st, identities)
+        )
+    if st.st_mode & 0o002:
+        return "world-writable ancestor directory"
+    if allow_service_write:
+        return None
+    if (
+        identities.service_uid is not None
+        and st.st_uid == identities.service_uid
+        and st.st_mode & 0o200
+    ):
+        return "ancestor directory owned and writable by the service account"
+    if (
+        identities.service_gid is not None
+        and st.st_gid == identities.service_gid
+        and st.st_mode & 0o020
+    ):
+        return "ancestor directory group-writable for the service group"
+    return None
+
+
+def _unsafe_directory_error(path: Path, reason: str) -> InstallError:
+    return InstallError(
+        f"unsafe directory {path}: {reason}; fix ownership/mode manually "
+        "(the installer never recurses into /etc, /opt or /var/lib permissions)"
+    )
+
+
+def _verify_directory_chain(
+    root: str,
+    logical: str,
+    identities: Identities,
+    *,
+    service_writable: bool,
+    trusted_ancestors: frozenset[str] = frozenset(),
+) -> None:
+    """Read-only check of every existing component from root down to the leaf."""
+    pure = _parse_logical(logical)
+    base = Path(root) if root else Path("/")
+    current = base
+    parts = list(pure.parts[1:])
+    for index, part in enumerate(parts):
+        current = current / part
+        if current.is_symlink():
+            raise InstallError(f"refusing to use symbolic link directory: {current}")
+        if not current.exists():
+            continue
+        if not current.is_dir():
+            raise InstallError(f"install target is not a directory: {current}")
+        reason = _component_unsafe(
+            current.stat(),
+            identities,
+            is_leaf=index == len(parts) - 1,
+            service_writable=service_writable,
+            allow_service_write=_component_logical(current, base, root)
+            in trusted_ancestors,
+        )
+        if reason:
+            raise _unsafe_directory_error(current, reason)
+
+
 def _ensure_directory(
     root: str,
     logical: str,
@@ -270,6 +366,7 @@ def _ensure_directory(
     service_writable: bool,
     created: list[dict[str, Any]],
     existing: list[dict[str, Any]],
+    trusted_ancestors: frozenset[str] = frozenset(),
 ) -> Path:
     """Create a directory (recording every created ancestor) or verify it."""
     pure = _parse_logical(logical)
@@ -285,29 +382,19 @@ def _ensure_directory(
             if not current.is_dir():
                 raise InstallError(f"install target is not a directory: {current}")
             st = current.stat()
-            if is_leaf:
-                reason = (
-                    _state_dir_unsafe(st, identities)
-                    if service_writable
-                    else _dir_owner_unsafe(st, identities)
-                )
-            else:
-                reason = (
-                    "world-writable parent directory"
-                    if st.st_mode & 0o002
-                    else None
-                )
+            reason = _component_unsafe(
+                st,
+                identities,
+                is_leaf=is_leaf,
+                service_writable=service_writable,
+                allow_service_write=_component_logical(current, base, root)
+                in trusted_ancestors,
+            )
             if reason:
-                raise InstallError(
-                    f"unsafe directory {current}: {reason}; fix ownership/mode "
-                    "manually (the installer never recurses into /etc, /opt or "
-                    "/var/lib permissions)"
-                )
+                raise _unsafe_directory_error(current, reason)
             existing.append(
                 {
-                    "logical": "/" + str(current.relative_to(base))
-                    if root
-                    else str(current),
+                    "logical": _component_logical(current, base, root),
                     "kind": "directory",
                     "action": "exists",
                     "mode": _mode_str(st.st_mode),
@@ -324,7 +411,7 @@ def _ensure_directory(
         stat_result = current.stat()
         created.append(
             {
-                "logical": "/" + str(current.relative_to(base)) if root else str(current),
+                "logical": _component_logical(current, base, root),
                 "kind": "directory",
                 "action": "created",
                 "mode": _mode_str(mode),
@@ -476,23 +563,51 @@ def _plan_timers(systemctl_bin: str) -> list[dict[str, Any]]:
 
 
 def _restore_timers(systemctl_bin: str, timers: list[dict[str, Any]]) -> list[str]:
+    """Restore the recorded enabled *and* active state of each timer.
+
+    ``enabled`` and ``active`` are independent systemd dimensions, so all four
+    combinations must be reproduced rather than assumed consistent.
+    """
     errors: list[str] = []
     for item in timers:
         before = item.get("before") or {}
         if not item.get("changed"):
             continue
         unit = str(item["unit"])
-        if not before.get("enabled"):
-            # Disable before stopping so a failed install cannot leave an
-            # unexpected, enabled timer behind.
-            for action in ("disable", "stop"):
-                result = _systemctl(systemctl_bin, action, unit)
-                if result.returncode != 0:
-                    errors.append(f"systemctl {action} {unit} failed")
-        elif not before.get("active"):
+        want_enabled = bool(before.get("enabled"))
+        want_active = bool(before.get("active"))
+        try:
+            current_enabled = (
+                _systemctl(systemctl_bin, "is-enabled", unit).returncode == 0
+            )
+            current_active = (
+                _systemctl(systemctl_bin, "is-active", unit).returncode == 0
+            )
+        except OSError as exc:
+            errors.append(f"systemctl unavailable while restoring {unit}: {exc}")
+            continue
+        if current_active and not want_active:
             result = _systemctl(systemctl_bin, "stop", unit)
             if result.returncode != 0:
                 errors.append(f"systemctl stop {unit} failed")
+                continue
+            current_active = False
+        if want_enabled and not current_enabled:
+            result = _systemctl(systemctl_bin, "enable", unit)
+            if result.returncode != 0:
+                errors.append(f"systemctl enable {unit} failed")
+                continue
+            current_enabled = True
+        elif current_enabled and not want_enabled:
+            result = _systemctl(systemctl_bin, "disable", unit)
+            if result.returncode != 0:
+                errors.append(f"systemctl disable {unit} failed")
+                continue
+            current_enabled = False
+        if want_active and not current_active:
+            result = _systemctl(systemctl_bin, "start", unit)
+            if result.returncode != 0:
+                errors.append(f"systemctl start {unit} failed")
     return errors
 
 
@@ -508,6 +623,7 @@ def _restore_manifest(
     errors: list[str] = []
     manual: list[str] = []
     unit_touched = False
+    pending_removals: list[tuple[str, Path]] = []
     for entry in reversed(manifest.get("entries", [])):
         logical = str(entry.get("logical") or "")
         try:
@@ -519,12 +635,11 @@ def _restore_manifest(
             continue
         action = entry.get("action")
         if action == "created":
-            try:
-                target.unlink(missing_ok=True)
-                restored.append(logical)
-            except OSError as exc:
-                errors.append(f"cannot remove {logical}: {exc}")
-                manual.append(f"remove {target} manually: {exc}")
+            # Timer state is restored before unit files disappear so that
+            # systemd can still stop/disable a unit created by this run.
+            pending_removals.append((logical, target))
+            if logical.startswith(SYSTEMD_DIR + "/"):
+                unit_touched = True
             continue
         owner = None
         if identities.enforced and entry.get("uid") is not None:
@@ -565,6 +680,16 @@ def _restore_manifest(
         except OSError as exc:
             errors.append(f"cannot restore {logical}: {exc}")
             manual.append(f"restore {target} from {backup}: {exc}")
+    timers = manifest.get("timers") or []
+    if timers:
+        errors.extend(_restore_timers(systemctl_bin, timers))
+    for logical, target in pending_removals:
+        try:
+            target.unlink(missing_ok=True)
+            restored.append(logical)
+        except OSError as exc:
+            errors.append(f"cannot remove {logical}: {exc}")
+            manual.append(f"remove {target} manually: {exc}")
     for entry in reversed(manifest.get("directories", [])):
         if entry.get("action") != "created":
             continue
@@ -586,9 +711,6 @@ def _restore_manifest(
         except OSError as exc:
             # Non-empty directories may hold operator data: never delete them.
             manual.append(f"directory {logical} kept (not empty or busy): {exc}")
-    timers = manifest.get("timers") or []
-    if timers:
-        errors.extend(_restore_timers(systemctl_bin, timers))
     if unit_touched:
         result = _systemctl(systemctl_bin, "daemon-reload")
         if result.returncode != 0:
@@ -668,6 +790,22 @@ def _install(args) -> dict[str, Any]:
             "(refusing to touch the host systemd instance)"
         )
     identities = _resolve_identities(args, strict=not args.dry_run)
+    # Fail closed on an unsafe ancestor chain before any systemd query or
+    # filesystem write, so a writable parent can never be "repaired" by us.
+    for (
+        logical,
+        _mode,
+        _role,
+        service_writable,
+        trusted_ancestors,
+    ) in MANAGED_DIRECTORIES:
+        _verify_directory_chain(
+            root,
+            logical,
+            identities,
+            service_writable=service_writable,
+            trusted_ancestors=trusted_ancestors,
+        )
     app_env_path = _mapped(root, ENV_DIR + "/app.env")
     app_env = ops_profile.read_env_file_if_present(app_env_path)
     if not app_env:
@@ -765,12 +903,13 @@ def _install(args) -> dict[str, Any]:
     )
     if args.dry_run:
         # Read-only directory inspection: report create/verify without writing.
-        for logical, mode, role, service_writable in (
-            (ENV_DIR, 0o750, ROLE_ROOT_ROOT, False),
-            (SYSTEMD_DIR, 0o755, ROLE_ROOT_ROOT, False),
-            (LIB_DIR, 0o755, ROLE_ROOT_ROOT, False),
-            (STATE_DIR, 0o750, ROLE_SERVICE_SERVICE, True),
-        ):
+        for (
+            logical,
+            mode,
+            role,
+            service_writable,
+            _trusted_ancestors,
+        ) in MANAGED_DIRECTORIES:
             target = _target(root, logical)
             directory_plan.append(
                 {
@@ -864,8 +1003,7 @@ def _install(args) -> dict[str, Any]:
         )
         if report["status"] != "rolled_back":
             raise InstallError(
-                f"{exc}; automatic rollback incomplete: "
-                + "; ".join(report["errors"]),
+                f"{exc}; automatic rollback incomplete: " + "; ".join(report["errors"]),
                 payload={
                     "status": "rollback_failed",
                     "error": str(exc),
@@ -884,12 +1022,13 @@ def _install(args) -> dict[str, Any]:
         ) from exc
 
     try:
-        for logical, mode, role, service_writable in (
-            (ENV_DIR, 0o750, ROLE_ROOT_ROOT, False),
-            (SYSTEMD_DIR, 0o755, ROLE_ROOT_ROOT, False),
-            (LIB_DIR, 0o755, ROLE_ROOT_ROOT, False),
-            (STATE_DIR, 0o750, ROLE_SERVICE_SERVICE, True),
-        ):
+        for (
+            logical,
+            mode,
+            role,
+            service_writable,
+            trusted_ancestors,
+        ) in MANAGED_DIRECTORIES:
             _ensure_directory(
                 root,
                 logical,
@@ -899,6 +1038,7 @@ def _install(args) -> dict[str, Any]:
                 service_writable=service_writable,
                 created=directory_changes,
                 existing=directory_existing,
+                trusted_ancestors=trusted_ancestors,
             )
         manifest["directories"] = directory_changes + directory_existing
         if backup_dir.exists():
@@ -955,8 +1095,11 @@ def _install(args) -> dict[str, Any]:
             "backup_dir": summary["backup_dir"],
         }
         return summary
-    except Exception as exc:  # noqa: BLE001 - re-raised as InstallError
-        if isinstance(exc, InstallError) and exc.payload.get("status") == "rollback_failed":
+    except Exception as exc:
+        if (
+            isinstance(exc, InstallError)
+            and exc.payload.get("status") == "rollback_failed"
+        ):
             raise
         _abort(exc)
 
