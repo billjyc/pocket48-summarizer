@@ -5,7 +5,8 @@ set -euo pipefail
 commit="${SSH_ORIGINAL_COMMAND:-${1:-}}"
 repository="/opt/pocket48-summarizer"
 database="/var/lib/pocket48-summarizer/pocket48.sqlite3"
-public_url="https://p48.ruokezhang.com"
+# shellcheck source=deploy-common.sh
+source "$repository/scripts/deploy-common.sh"
 
 if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
   echo "A full lowercase Git commit SHA is required." >&2
@@ -23,11 +24,16 @@ test "$(git rev-parse HEAD)" = "$commit"
 CLIP_DRAIN_SECONDS=600 WORKER_DRAIN_SECONDS=600 \
   ./scripts/deploy-release.sh "$commit"
 
-health="$(
-  curl --fail --silent --show-error --retry 5 --retry-delay 2 \
-    "$public_url/healthz"
-)"
-grep -F "\"release\":\"$commit\"" <<< "$health"
+for attempt in 1 2 3 4 5; do
+  if public_health_check "$commit"; then
+    break
+  fi
+  if [[ "$attempt" == "5" ]]; then
+    echo "Production health check failed for $commit at $PUBLIC_BASE_URL/healthz" >&2
+    exit 1
+  fi
+  sleep 2
+done
 
 test "$(
   sqlite3 "$database" \

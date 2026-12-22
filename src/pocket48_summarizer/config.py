@@ -118,6 +118,10 @@ class Settings(BaseSettings):
     # on a small machine; pages that matter retry on their own.
     web_concurrency_limit: int = Field(default=200, ge=10, le=10_000)
     app_release: str = "development"
+    # Aggregate-only /metrics endpoint for the ops monitor. Disabled by default;
+    # enabling it requires a shared token so Caddy cannot expose traffic data.
+    ops_metrics_enabled: bool = False
+    ops_metrics_token: SecretStr | None = None
     allow_remote_bind: bool = False
     trusted_hosts: str = "localhost,127.0.0.1,testserver"
     # Comma-separated IP addresses or CIDR networks of reverse proxies whose
@@ -461,6 +465,13 @@ class Settings(BaseSettings):
                 )
         if self.mobile_api_enabled and not self.auth_required:
             raise ValueError("MOBILE_API_ENABLED requires AUTH_REQUIRED")
+        if self.ops_metrics_enabled and (
+            self.ops_metrics_token is None
+            or not self.ops_metrics_token.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "OPS_METRICS_TOKEN is required when OPS_METRICS_ENABLED=true"
+            )
         if (
             self.mobile_analysis_enabled or self.mobile_highlights_enabled
         ) and (
@@ -656,6 +667,16 @@ class Settings(BaseSettings):
     @property
     def mobile_worker_ready_path(self) -> Path:
         return (self.maintenance_dir or self.data_dir) / "mobile-worker-ready"
+
+    @property
+    def worker_heartbeat_path(self) -> Path:
+        return (self.maintenance_dir or self.data_dir) / "worker-heartbeat"
+
+    @property
+    def mobile_worker_heartbeat_path(self) -> Path:
+        return (
+            (self.maintenance_dir or self.data_dir) / "mobile-worker-heartbeat"
+        )
 
     @property
     def mobile_worker_lock_path(self) -> Path:

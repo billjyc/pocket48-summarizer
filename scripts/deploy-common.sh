@@ -2,6 +2,56 @@
 
 set -euo pipefail
 
+# Public origin used by deploy/rollback health checks, host headers and error
+# messages. Canonical values live in deploy/domain.env; shell env vars win so a
+# drill can point at an isolated proxy without editing repository config.
+_deploy_common_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_public_domain_override="${PUBLIC_DOMAIN:-}"
+_public_base_url_override="${PUBLIC_BASE_URL:-}"
+_domain_env_file="${POCKET48_DOMAIN_ENV_FILE:-$_deploy_common_dir/../deploy/domain.env}"
+if [[ -f "$_domain_env_file" ]]; then
+  # shellcheck disable=SC1090
+  source "$_domain_env_file"
+fi
+if [[ -n "$_public_domain_override" ]]; then
+  PUBLIC_DOMAIN="$_public_domain_override"
+fi
+if [[ -n "$_public_base_url_override" ]]; then
+  PUBLIC_BASE_URL="$_public_base_url_override"
+fi
+PUBLIC_DOMAIN="${PUBLIC_DOMAIN:-api.snh48stats.top}"
+PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-https://$PUBLIC_DOMAIN}"
+
+validate_public_domain_config() {
+  if [[ ! "$PUBLIC_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    echo "Invalid PUBLIC_DOMAIN: must be a bare hostname without scheme/path." >&2
+    return 1
+  fi
+  if [[ ! "$PUBLIC_BASE_URL" =~ ^https://([^/:?#@]+)(:([0-9]{1,5}))?$ ]]; then
+    echo "Invalid PUBLIC_BASE_URL: must be https://<host>[:port] without path/query/userinfo." >&2
+    return 1
+  fi
+  local url_host="${BASH_REMATCH[1]}"
+  local url_port="${BASH_REMATCH[3]:-443}"
+  if [[ ! "$url_host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    echo "Invalid PUBLIC_BASE_URL host." >&2
+    return 1
+  fi
+  if [[ "$url_host" != "$PUBLIC_DOMAIN" ]]; then
+    echo "PUBLIC_BASE_URL host does not match PUBLIC_DOMAIN." >&2
+    return 1
+  fi
+  if (( url_port < 1 || url_port > 65535 )); then
+    echo "PUBLIC_BASE_URL port is out of range." >&2
+    return 1
+  fi
+  return 0
+}
+
+if ! validate_public_domain_config; then
+  exit 1
+fi
+
 REPOSITORY_DIR="/opt/pocket48-summarizer"
 RELEASES_DIR="/opt/pocket48-summarizer-releases"
 SLOTS_DIR="/opt/pocket48-summarizer-slots"
@@ -342,39 +392,84 @@ wait_for_status_zero() {
   done
 }
 
+health_response_matches_slot() {
+  local response="$1"
+  local expected_release="${2:-}"
+  local compact="${response//[[:space:]]/}"
+  [[ "$compact" == *'"status":"ok"'* ]] || return 1
+  [[ "$compact" == *'"worker_enabled":false'* ]] || return 1
+  if [[ -n "$expected_release" ]]; then
+    [[ "$compact" == *"\"release\":\"$expected_release\""* ]] || return 1
+  fi
+  return 0
+}
+
+health_response_matches_public() {
+  local response="$1"
+  local expected_release="$2"
+  health_response_matches_slot "$response" "$expected_release" || return 1
+  local compact="${response//[[:space:]]/}"
+  [[ "$compact" == *'"missing_configuration":[]'* ]] || return 1
+  return 0
+}
+
 health_check_slot() {
   local slot="$1"
   local expected_release="${2:-}"
   local port
   local response
+  local slot_health_host="${POCKET48_SLOT_HEALTH_HOST:-127.0.0.1}"
+  local slot_health_port="${POCKET48_SLOT_HEALTH_PORT:-}"
   if ! port="$(slot_port "$slot")"; then
     return 1
   fi
+  if [[ -n "$slot_health_port" ]]; then
+    port="$slot_health_port"
+  fi
   if ! response="$(
     curl --fail --silent --show-error \
-      --header "Host: p48.ruokezhang.com" \
-      "http://127.0.0.1:$port/healthz"
+      --proto '=http' \
+      --connect-timeout "${POCKET48_HEALTH_CONNECT_TIMEOUT_SECONDS:-3}" \
+      --max-time "${POCKET48_HEALTH_MAX_TIME_SECONDS:-10}" \
+      --header "Host: $PUBLIC_DOMAIN" \
+      "http://$slot_health_host:$port/healthz"
   )"; then
     return 1
   fi
-  if [[ -n "$expected_release" ]]; then
-    [[ "$response" == *"\"release\":\"$expected_release\""* \
-      && "$response" == *"\"worker_enabled\":false"* ]]
-  fi
+  health_response_matches_slot "$response" "$expected_release"
 }
 
 public_health_check() {
   local expected_release="$1"
   local response
+  local host_port="${PUBLIC_BASE_URL#https://}"
+  local host="${host_port%%:*}"
+  local port="443"
+  if [[ "$host_port" == *:* ]]; then
+    port="${host_port##*:}"
+  fi
+  local resolve_ip="${POCKET48_PUBLIC_HEALTH_RESOLVE_IP:-127.0.0.1}"
+  local connect_timeout="${POCKET48_HEALTH_CONNECT_TIMEOUT_SECONDS:-3}"
+  local max_time="${POCKET48_HEALTH_MAX_TIME_SECONDS:-10}"
+  local -a curl_args=(
+    --fail
+    --silent
+    --show-error
+    --proto '=https'
+    --tlsv1.2
+    --connect-timeout "$connect_timeout"
+    --max-time "$max_time"
+    --resolve "$host:$port:$resolve_ip"
+  )
+  if [[ -n "${POCKET48_PUBLIC_HEALTH_CACERT:-}" ]]; then
+    curl_args+=(--cacert "$POCKET48_PUBLIC_HEALTH_CACERT")
+  fi
   if ! response="$(
-    curl --fail --silent --show-error \
-      --resolve "p48.ruokezhang.com:443:127.0.0.1" \
-      "https://p48.ruokezhang.com/healthz"
+    curl "${curl_args[@]}" "$PUBLIC_BASE_URL/healthz"
   )"; then
     return 1
   fi
-  [[ "$response" == *"\"release\":\"$expected_release\""* \
-    && "$response" == *"\"worker_enabled\":false"* ]]
+  health_response_matches_public "$response" "$expected_release"
 }
 
 switch_caddy_to_slot() {

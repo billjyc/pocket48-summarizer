@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Pocket48 mobile dead-man check every 2 minutes
+
+[Timer]
+OnCalendar=*-*-* *:0/2:30
+AccuracySec=10s
+Persistent=true
+Unit=pocket48-ops-deadman-mobile.service
+
+[Install]
+WantedBy=timers.target

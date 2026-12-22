@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import signal
+import time
 from pathlib import Path
 
 from . import logsafe
@@ -28,6 +31,59 @@ def _remove_ready(path: Path, value: str) -> None:
             path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+HEARTBEAT_INTERVAL_SECONDS = 15
+
+
+def _write_heartbeat(path: Path, workspace: str) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "updated_ms": time.time_ns() // 1_000_000,
+                "pid": os.getpid(),
+                "workspace": workspace,
+            }
+        ),
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _remove_heartbeat(path: Path, pid: int) -> None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("pid") == pid:
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+async def _heartbeat_loop(
+    path: Path,
+    workspace: str,
+    stop_event: asyncio.Event,
+    interval: float = HEARTBEAT_INTERVAL_SECONDS,
+) -> None:
+    pid = os.getpid()
+    try:
+        while not stop_event.is_set():
+            try:
+                await asyncio.to_thread(
+                    _write_heartbeat, path, workspace
+                )
+            except OSError as exc:
+                log.error(
+                    "Worker heartbeat write failed: %s",
+                    type(exc).__name__,
+                )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            except TimeoutError:
+                pass
+    finally:
+        _remove_heartbeat(path, pid)
 
 
 async def _run_mobile_worker(settings: Settings) -> None:
@@ -59,6 +115,7 @@ async def _run_mobile_worker(settings: Settings) -> None:
     ready_path = settings.mobile_worker_ready_path
     ready_value = str(Path.cwd().resolve())
     ready_written = False
+    heartbeat_task: asyncio.Task | None = None
     stop_waiter: asyncio.Task | None = None
     worker_waiter: asyncio.Task | None = None
     try:
@@ -66,6 +123,13 @@ async def _run_mobile_worker(settings: Settings) -> None:
         if not stop_event.is_set():
             _write_ready(ready_path, ready_value)
             ready_written = True
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(
+                    settings.mobile_worker_heartbeat_path,
+                    ready_value,
+                    stop_event,
+                )
+            )
             stop_waiter = asyncio.create_task(stop_event.wait())
             worker_waiter = asyncio.create_task(worker.wait())
             done, _ = await asyncio.wait(
@@ -78,6 +142,9 @@ async def _run_mobile_worker(settings: Settings) -> None:
     finally:
         if ready_written:
             _remove_ready(ready_path, ready_value)
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
         await worker.stop()
         for waiter in (stop_waiter, worker_waiter):
             if waiter is not None and not waiter.done():
@@ -120,11 +187,19 @@ async def _run_legacy_worker(settings: Settings, *, start_mobile: bool) -> None:
         await services.flip_report_worker.start()
     ready_value = str(Path.cwd().resolve())
     ready_written = False
+    heartbeat_task: asyncio.Task | None = None
     stop_waiter: asyncio.Task | None = None
     worker_waiter: asyncio.Task | None = None
     try:
         _write_ready(settings.worker_ready_path, ready_value)
         ready_written = True
+        heartbeat_task = asyncio.create_task(
+            _heartbeat_loop(
+                settings.worker_heartbeat_path,
+                ready_value,
+                stop_event,
+            )
+        )
         stop_waiter = asyncio.create_task(stop_event.wait())
         worker_waiter = asyncio.create_task(services.worker.wait())
         done, _ = await asyncio.wait(
@@ -137,6 +212,9 @@ async def _run_legacy_worker(settings: Settings, *, start_mobile: bool) -> None:
     finally:
         if ready_written:
             _remove_ready(settings.worker_ready_path, ready_value)
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
         await services.close()
         for waiter in (stop_waiter, worker_waiter):
             if waiter is not None and not waiter.done():

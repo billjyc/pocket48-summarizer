@@ -113,7 +113,7 @@ def print_counts(title: str, counts: Counter, top: int, label=lambda key: key) -
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Summarize visitors of p48.ruokezhang.com")
+    parser = argparse.ArgumentParser(description="Summarize visitors of the Pocket48 production site")
     parser.add_argument("--since", default="1h", help="how far back, e.g. 10m, 1h, 24h, 7d")
     parser.add_argument("--top", type=int, default=15, help="rows per table")
     args = parser.parse_args()

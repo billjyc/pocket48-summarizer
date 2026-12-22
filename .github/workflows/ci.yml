@@ -35,7 +35,8 @@ jobs:
             fontconfig \
             fonts-lxgw-wenkai \
             fonts-noto-cjk \
-            fonts-noto-color-emoji=2.042-1
+            fonts-noto-color-emoji=2.042-1 \
+            sqlite3
           python -m pip install --disable-pip-version-check -r requirements.lock
           python -m pip install --disable-pip-version-check --no-deps .
 
@@ -44,8 +45,10 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/verify-color-emoji.py
+          python scripts/check_deployment_config.py
           python -m pytest -q
           python -m compileall -q src
+          python scripts/ops_readiness_drill.py --output /tmp/release-03-drill.json >/dev/null
           node --check src/pocket48_summarizer/static/app.js
           node --check src/pocket48_summarizer/static/i18n.js
           node --check src/pocket48_summarizer/static/report.js
@@ -55,6 +58,27 @@ jobs:
             scripts/rollback-release.sh \
             scripts/bootstrap-github-actions-deploy.sh \
             scripts/github-actions-deploy-command.sh \
-            scripts/mobile-preflight.sh
+            scripts/mobile-preflight.sh \
+            scripts/backup-sqlite.sh
+          python -m py_compile \
+            scripts/check_deployment_config.py \
+            scripts/ops_restore.py \
+            scripts/backup_sqlite.py \
+            scripts/ops_deadman.py \
+            scripts/mobile_prod_preflight.py \
+            scripts/check_mobile_deploy.py \
+            scripts/install_mobile_ops.py \
+            scripts/rollback_mobile_release.py \
+            scripts/ops_readiness_drill.py
           test -f deploy/systemd/pocket48-voice-monitor.service
+          test -f deploy/systemd/pocket48-ops-monitor.service
+          test -f deploy/systemd/pocket48-ops-monitor.timer
+          test -f deploy/ops-monitor.env.example
+          test -f deploy/production-mobile/ops-monitor-mobile.env.example
+          test -f deploy/production-mobile/systemd/pocket48-ops-monitor-mobile.service.template
+          test -f deploy/production-mobile/systemd/pocket48-ops-monitor-mobile.timer
+          test -f deploy/production-mobile/systemd/pocket48-ops-deadman-mobile.service.template
+          test -f deploy/production-mobile/systemd/pocket48-ops-deadman-mobile.timer
+          test -f deploy/production-mobile/systemd/pocket48-mobile-backup.service.template
+          test -f deploy/production-mobile/systemd/pocket48-mobile-backup.timer
           test -f deploy/room-voice-target.env

@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Pocket48 production ops monitor every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+RandomizedDelaySec=2s
+Persistent=true
+Unit=pocket48-ops-monitor.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,38 @@
+[Unit]
+Description=Pocket48 production read-only ops monitor and alert dispatcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pocket48
+Group=pocket48
+WorkingDirectory=/opt/pocket48-summarizer
+EnvironmentFile=/etc/pocket48-summarizer/app.env
+EnvironmentFile=-/etc/pocket48-summarizer/ops-monitor.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/pocket48-summarizer/.venv/bin/pocket48-ops-monitor
+TimeoutStartSec=30
+UMask=0077
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+# SQLite WAL read-only access may create an empty -shm side file in the data
+# directory; the monitor itself only writes /var/lib/pocket48-summarizer/ops-monitor.
+ReadWritePaths=/var/lib/pocket48-summarizer
+ReadOnlyPaths=/var/backups/pocket48-summarizer /run/pocket48-summarizer /etc/pocket48-summarizer

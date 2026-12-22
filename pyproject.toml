@@ -34,6 +34,7 @@ pocket48-worker = "pocket48_summarizer.worker_cli:main"
 pocket48-mobile-worker = "pocket48_summarizer.worker_cli:main_mobile"
 pocket48-voice-monitor = "pocket48_summarizer.voice_monitor_cli:main"
 pocket48-users = "pocket48_summarizer.manage:main"
+pocket48-ops-monitor = "pocket48_summarizer.ops_monitor:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

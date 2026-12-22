@@ -1,0 +1,24 @@
+[Unit]
+Description=Back up Pocket48 mobile SQLite database
+After=pocket48-mobile-worker.service
+
+[Service]
+Type=oneshot
+User=pocket48
+Group=pocket48
+EnvironmentFile=/etc/pocket48-mobile/app.env
+Environment=POCKET48_DEPLOY_PROFILE=mobile
+Environment=POCKET48_BACKUP_DIR=/var/backups/pocket48-mobile
+Environment=POCKET48_OPERATION_LOCK=/run/pocket48-mobile/ops-operation.lock
+ExecStart=/usr/local/lib/pocket48-mobile/backup-sqlite.sh
+UMask=0077
+RuntimeDirectory=pocket48-mobile
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pocket48-mobile /var/backups/pocket48-mobile /run/pocket48-mobile

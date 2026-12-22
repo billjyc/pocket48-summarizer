@@ -1,4 +1,4 @@
-p48.ruokezhang.com {
+{$PUBLIC_DOMAIN:api.snh48stats.top} {
 	encode zstd gzip
 
 	request_body {
