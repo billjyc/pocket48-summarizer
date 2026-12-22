@@ -92,6 +92,43 @@ tests/test_ops_install_security.py::test_t02_service_owned_script_directory_is_r
 
 ## 5. 无回归声明
 
-- 完整 `pytest`：873 passed / 2 skipped，无失败。
+- 完整 `pytest`（定向复审修复后）：875 passed / 3 skipped，无失败。
 - `ops_readiness_drill`：退出码 0，原有断言全部保持。
 - 既有 `tests/test_review_fix_mobile_ops.py`（安装/预检/回滚/数据库）全部通过。
+
+## 6. 定向复审修复（FIX-01 / FIX-02）
+
+### 6.1 FIX-01：祖先目录链路 fail-closed
+
+- `_component_unsafe()` 统一判定：非叶子祖先目录只要满足「世界可写」「服务账户拥有且可写」「服务组可写」任一条件即拒绝；叶子仍按目标策略判定。
+- `_verify_directory_chain()` 在任何 systemd 查询或写入之前，对 `ENV_DIR`、`SYSTEMD_DIR`、`LIB_DIR`、`STATE_DIR` 逐级校验（含 `/usr`、`/usr/local`、`/usr/local/lib` 等祖先）。
+- 唯一允许服务账户拥有的祖先仅限 `STATE_DIR` 的父目录 `/var/lib/pocket48-mobile`（业务数据目录），其上层 `/var`、`/var/lib` 仍必须安全。
+- 不自动修改任何系统目录权限，保留符号链接防护与 dry-run 零副作用。
+
+新增测试：
+
+| 测试 | 结果 |
+| --- | --- |
+| `test_fix01_group_writable_ancestor_chain_is_refused` | 通过（模拟 root 服务身份 + 当前组，`/usr/local/lib` 0775 被拒绝；systemctl 日志为空、目标文件与状态目录未变化；改回 0755 后安装成功） |
+| `test_fix01_real_root_group_writable_ancestor_is_refused` | 跳过（需 Linux + root + `pocket48`） |
+
+### 6.2 FIX-02：Timer 双维度回滚
+
+- `_restore_timers()` 先查询实际 `enabled`/`active`，再按四个组合分别停止、启用/禁用、启动，不再假定两者一致；`systemctl` 不可用时记录错误而非抛出。
+- 回滚顺序调整为「先恢复 Timer 状态，再删除本次创建的单元文件」，避免单元文件先消失导致 stop/disable 失败。
+- 新增 `test_fix02_rollback_restores_disabled_but_active_timer`：初始 `enabled=false, active=true` 的 Timer 在注入启动失败并自动回滚后仍为 `false/true`，其余 Timer 状态与安装前完全一致，通过。
+
+### 6.3 本轮校验结果
+
+```sh
+.venv/bin/python -m pytest -q tests/test_ops_install_security.py   # 19 passed, 3 skipped
+.venv/bin/python -m pytest -q                                      # 875 passed, 3 skipped
+ruff check <5 个改动文件>                                          # All checks passed!
+ruff format --check <5 个改动文件>                                 # 5 files already formatted
+.venv/bin/python -m compileall -q src scripts                      # 通过
+scripts/ops_readiness_drill.py                                     # 退出码 0
+```
+
+- Ruff 0.17.8；仓库此前无 Ruff 配置，本轮仅对改动文件执行 check/format，格式化为纯排版调整，无逻辑变更。
+- CI（PR smoke）：https://github.com/billjyc/pocket48-summarizer/actions/runs/51105578905 — success，24 个 smoke 选择 → `25 passed`。
+- 真实 root 权限测试仍为未执行（本机非 root、Docker daemon 不可用）；新增 root 变体同样跳过，未以普通用户结果冒充。
