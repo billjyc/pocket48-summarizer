@@ -940,8 +940,6 @@ def _check_writers_stopped(
         targets |= {f"{value}-shm" for value in targets}
         try:
             proc_entries = list(proc_root.iterdir())
-        except FileNotFoundError:
-            proc_entries = []
         except OSError as exc:
             problems.append(
                 {

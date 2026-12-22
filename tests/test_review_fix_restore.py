@@ -964,6 +964,44 @@ def test_proc_scan_unverifiable_errors_fail_closed(
     assert current.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError(2, "No such file or directory"),
+        PermissionError(13, "Permission denied"),
+    ],
+)
+def test_proc_root_iterdir_failure_fails_closed(tmp_path, monkeypatch, error):
+    current, backup, common, root = setup_production_case(tmp_path)
+    original = current.read_bytes()
+    proc_root = Path(common["proc_root"])
+    original_is_dir = Path.is_dir
+    original_iterdir = Path.iterdir
+
+    def fake_is_dir(self):
+        if self == proc_root:
+            return True
+        return original_is_dir(self)
+
+    def fake_iterdir(self):
+        if self == proc_root:
+            raise error
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    with pytest.raises(ops_restore.VerifyError) as exc_info:
+        ops_restore.restore_backup(backup, current, MIGRATIONS, **common)
+    assert exc_info.value.stage == "writer_check"
+    assert exc_info.value.outcome == "pre_switch_failed"
+    problems = exc_info.value.details["problems"]
+    assert any(item["state"] == "unverifiable" for item in problems)
+    assert current.read_bytes() == original
+    assert not (root / "preserve").exists()
+    assert not (root / "runtime" / "ops-restore-in-progress.json").exists()
+    assert not list(current.parent.glob(".pocket48-restore-*.tmp"))
+
+
 def test_proc_scan_enoent_process_exit_is_ignored(tmp_path, monkeypatch):
     current, backup, common, root = setup_production_case(tmp_path)
     fd_dir = root / "proc" / "556" / "fd"
