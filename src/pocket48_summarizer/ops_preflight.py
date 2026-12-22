@@ -186,6 +186,7 @@ def run_checks(
     health_ca_file: str = "",
     domain: str = "api.snh48stats.top",
     migrations_dir: str | None = None,
+    venv_dir: str = "/opt/pocket48-mobile/.venv",
     now_ms: int | None = None,
 ) -> dict[str, Any]:
     now = int(time.time_ns() // 1_000_000) if now_ms is None else now_ms
@@ -296,21 +297,22 @@ def run_checks(
         systemd_info=api_info,
     )
     release_dir = Path(resolved["release_dir"]) if resolved["release_dir"] else None
-    executable = (
-        release_dir / ".venv" / "bin" / "pocket48-summarizer"
-        if release_dir
-        else None
-    )
+    venv_path = Path(venv_dir)
+    executable = venv_path / "bin" / "pocket48-summarizer"
     result["release"] = {
         "directory": str(release_dir) if release_dir else "",
         "version": resolved.get("version", ""),
         "source": resolved.get("source", "unknown"),
         "exists": bool(release_dir and release_dir.is_dir()),
-        "executable_present": bool(executable and executable.exists()),
+        "venv_dir": str(venv_path),
+        "venv_present": venv_path.is_dir(),
+        "executable_present": executable.exists(),
     }
     if not release_dir or not release_dir.is_dir():
         errors.append("release_directory_unknown")
-    elif not executable or not executable.exists():
+    elif not venv_path.is_dir():
+        errors.append("production_venv_missing")
+    elif not executable.exists():
         errors.append("release_executable_missing")
     if expected_release and resolved.get("version") != expected_release:
         errors.append("release_version_mismatch")

@@ -48,6 +48,10 @@ def _mapped(root: str, logical: str) -> Path:
     return Path(logical)
 
 
+def startswith_slash_but_not_root(path_value: str, root: str) -> bool:
+    return bool(path_value) and path_value.startswith("/") and not path_value.startswith(root + "/")
+
+
 def _atomic_write(path: Path, data: bytes, mode: int, owner: tuple[int, int] | None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -120,12 +124,25 @@ def _install(args) -> dict[str, Any]:
     if not release_dir or not Path(release_dir).is_dir():
         raise RuntimeError("cannot resolve an existing current release directory")
     release_path = Path(release_dir)
-    monitor_bin = release_path / ".venv" / "bin" / "pocket48-ops-monitor"
+    venv_dir = args.venv_dir or "/opt/pocket48-mobile/.venv"
+    if root and startswith_slash_but_not_root(venv_dir, root):
+        venv_dir = str(_mapped(root, venv_dir))
+    venv_path = Path(venv_dir)
+    monitor_bin = venv_path / "bin" / "pocket48-ops-monitor"
+    python_bin = venv_path / "bin" / "python"
+    if not venv_path.is_dir():
+        raise RuntimeError(
+            f"production virtualenv does not exist: {venv_path} "
+            "(expected /opt/pocket48-mobile/.venv; do not assume "
+            "/opt/pocket48/source/.venv)"
+        )
     if not monitor_bin.exists():
         raise RuntimeError(
-            "target release does not contain .venv/bin/pocket48-ops-monitor; "
+            f"production virtualenv missing {monitor_bin}; "
             "deploy a release containing RELEASE-03 ops code first"
         )
+    if not python_bin.exists():
+        raise RuntimeError(f"production virtualenv missing {python_bin}")
     if not (release_path / "scripts" / "ops_deadman.py").is_file():
         raise RuntimeError("target release is missing scripts/ops_deadman.py")
     if args.expected_release and version != args.expected_release:
@@ -167,8 +184,10 @@ def _install(args) -> dict[str, Any]:
     for logical, template in templates.items():
         if not template.is_file():
             raise RuntimeError(f"missing asset template: {template}")
-        text = template.read_text(encoding="utf-8").replace(
-            "@RELEASE_DIR@", str(release_path)
+        text = (
+            template.read_text(encoding="utf-8")
+            .replace("@RELEASE_DIR@", str(release_path))
+            .replace("@VENV_DIR@", str(venv_path))
         )
         planned[logical] = (text.encode("utf-8"), 0o644)
     for logical, source in copies.items():
@@ -181,6 +200,7 @@ def _install(args) -> dict[str, Any]:
         "status": "dry-run" if args.dry_run else "unchanged",
         "release_dir": str(release_path),
         "release_version": version,
+        "venv_dir": str(venv_path),
         "actions": [],
         "backup_dir": None,
         "enabled": [],
@@ -317,6 +337,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default="")
     parser.add_argument("--release-dir")
+    parser.add_argument("--venv-dir", default="/opt/pocket48-mobile/.venv")
     parser.add_argument("--expected-release")
     parser.add_argument("--systemctl-bin", default=os.environ.get("POCKET48_SYSTEMCTL_BIN", "systemctl"))
     parser.add_argument("--dry-run", action="store_true")

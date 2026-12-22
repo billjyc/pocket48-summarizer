@@ -34,14 +34,14 @@
 
 ```bash
 # 1) 只读预检（不会修改任何文件）
-sudo -u pocket48 /opt/pocket48/source/.venv/bin/python \
+sudo -u pocket48 /opt/pocket48-mobile/.venv/bin/python \
   /opt/pocket48/source/scripts/mobile_prod_preflight.py --json
 
 # 2) 确认应用 Release 包含本次代码并处于预期 SHA
 # 3) 安装运维配置（只写 pocket48-ops-*、pocket48-mobile-backup*、备份脚本副本；不动 Nginx/其他服务）
-sudo python3 /opt/pocket48/source/scripts/install_mobile_ops.py \
+sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py \
   --release-dir /opt/pocket48-mobile/releases/<sha> --dry-run
-sudo python3 /opt/pocket48/source/scripts/install_mobile_ops.py \
+sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py \
   --release-dir /opt/pocket48-mobile/releases/<sha>
 # 4) 编辑 /etc/pocket48-mobile/ops-monitor.env（webhook、owner、metrics token、阈值），
 #    在 app.env 开启 OPS_METRICS_ENABLED=true 与同值 OPS_METRICS_TOKEN（需所有者批准）
@@ -55,18 +55,18 @@ sudo systemctl enable --now pocket48-ops-monitor-mobile.timer pocket48-ops-deadm
 撤销/回退运维配置：
 
 ```bash
-sudo python3 /opt/pocket48/source/scripts/install_mobile_ops.py --rollback /var/backups/pocket48-mobile/ops-install-<ts>
+sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py --rollback /var/backups/pocket48-mobile/ops-install-<ts>
 # 或仅移除运维单元与备份脚本副本（保留 ops-monitor.env 与监控状态供审计）：
-sudo python3 /opt/pocket48/source/scripts/install_mobile_ops.py --uninstall
+sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py --uninstall
 ```
 
-脚本不打印 `app.env` 内容、不修改 Nginx 配置或其他 systemd 服务。
+脚本使用已知生产虚拟环境 `/opt/pocket48-mobile/.venv`（不假设 `/opt/pocket48/source/.venv` 存在），不打印 `app.env` 内容、不修改 Nginx 配置或其他 systemd 服务。
 
 ## 应用版本回滚（与数据库恢复分离）
 
 ```bash
 # 必须保留当前数据库/账本/授权/恢复安全门禁；先做 schema 兼容性只读校验
-sudo python3 /opt/pocket48/source/scripts/rollback_mobile_release.py \
+sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/rollback_mobile_release.py \
   --target-release /opt/pocket48-mobile/releases/<previous-sha> \
   --health-url https://api.snh48stats.top/healthz --confirm
 ```

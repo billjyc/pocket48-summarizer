@@ -330,6 +330,9 @@ def test_preflight_isolated_mobile_layout_and_failure_gates(tmp_path):
     try:
         root = tmp_path / "mobile"
         release = make_release(root / "releases" / SHA)
+        venv = root / "mobile-venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin" / "pocket48-summarizer").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         data_dir = root / "data"
         data_dir.mkdir(parents=True)
         db = data_dir / "pocket48.sqlite3"
@@ -399,6 +402,7 @@ def test_preflight_isolated_mobile_layout_and_failure_gates(tmp_path):
             nginx_conf=str(nginx),
             systemctl_bin=str(systemctl),
             domain="api.snh48stats.top",
+            venv_dir=str(venv),
         )
         ok = ops_preflight.run_checks(**params)
         assert ok["status"] == "ok", ok
@@ -470,6 +474,12 @@ def test_install_mobile_ops_isolated_idempotent_and_rollback(tmp_path):
     app_env.write_text("DATA_DIR=/var/lib/pocket48-mobile\nDATABASE_NAME=db.sqlite3\n", encoding="utf-8")
     release1 = make_release(root / "opt" / "pocket48-mobile" / "releases" / SHA)
     release2 = make_release(root / "opt" / "pocket48-mobile" / "releases" / SHA2)
+    mobile_venv = root / "opt" / "pocket48-mobile" / ".venv"
+    (mobile_venv / "bin").mkdir(parents=True)
+    for name in ("pocket48-ops-monitor", "python"):
+        binary = mobile_venv / "bin" / name
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
     nginx = root / "etc" / "nginx" / "conf.d" / "pocket48-api.conf"
     nginx.parent.mkdir(parents=True)
     nginx.write_text("# nginx untouched\n", encoding="utf-8")
@@ -504,7 +514,9 @@ def test_install_mobile_ops_isolated_idempotent_and_rollback(tmp_path):
     assert payload["status"] == "installed"
     assert payload["release_version"] == SHA
     rendered = existing_unit.read_text(encoding="utf-8")
-    assert f"ExecStart={release1}/.venv/bin/pocket48-ops-monitor" in rendered
+    assert f"ExecStart={mobile_venv}/bin/pocket48-ops-monitor" in rendered
+    deadman_unit = (root / "etc" / "systemd" / "system" / "pocket48-ops-deadman-mobile.service").read_text(encoding="utf-8")
+    assert f"ExecStart={mobile_venv}/bin/python {release1}/scripts/ops_deadman.py" in deadman_unit
     assert not (root / "etc" / "pocket48-mobile").joinpath("ops-monitor.env").read_text(encoding="utf-8").count("SECRET")
     assert (root / "usr" / "local" / "lib" / "pocket48-mobile" / "backup-sqlite.sh").exists()
     assert (root / "usr" / "local" / "lib" / "pocket48-mobile" / "backup_sqlite.py").exists()
@@ -532,12 +544,12 @@ def test_install_mobile_ops_isolated_idempotent_and_rollback(tmp_path):
     assert upgrade.returncode == 0, upgrade.stderr
     upgrade_payload = json.loads(upgrade.stdout)
     assert upgrade_payload["status"] == "installed"
-    assert f"ExecStart={release2}/.venv/bin/pocket48-ops-monitor" in existing_unit.read_text(encoding="utf-8")
+    assert f"WorkingDirectory={release2}" in existing_unit.read_text(encoding="utf-8")
 
     rolled = subprocess.run(base + ["--rollback", upgrade_payload["backup_dir"]], capture_output=True, text=True)
     assert rolled.returncode == 0, rolled.stderr
     assert json.loads(rolled.stdout)["status"] == "rolled_back"
-    assert f"ExecStart={release1}/.venv/bin/pocket48-ops-monitor" in existing_unit.read_text(encoding="utf-8")
+    assert f"WorkingDirectory={release1}" in existing_unit.read_text(encoding="utf-8")
 
     uninstalled = subprocess.run(base + ["--uninstall"], capture_output=True, text=True)
     assert uninstalled.returncode == 0, uninstalled.stderr

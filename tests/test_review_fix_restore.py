@@ -890,3 +890,94 @@ ops_restore.restore_backup(
     assert not journal.exists()
     assert not (root / "runtime" / "ops-restore-maintenance").exists()
     assert not (root / "runtime" / "worker-maintenance").exists()
+
+
+def test_local_no_diff_with_unverified_external_state_keeps_gate(tmp_path):
+    current, backup, common, root = setup_production_case(tmp_path)
+    result = ops_restore.restore_backup(
+        backup, current, MIGRATIONS, **common
+    )
+    assert result["restored"] is True
+    assert result["audit"]["blocking"] is False
+    assert result["audit"]["external_reconciliation_required"] is True
+    assert result["audit"]["fully_verified"] is False
+    assert result["external_reconciliation_pending"] is True
+    gate = current.parent / GATE_FILENAME
+    assert result["safety_gate"] == str(gate)
+    assert gate.exists()
+    payload = json.loads(gate.read_text(encoding="utf-8"))
+    assert payload["reason"] == "external_reconciliation_pending"
+    assert payload["paid_capabilities_disabled"] is True
+
+    # Explicit external reconciliation confirmation + reference allows a
+    # clean local restore without persisting a new gate.
+    current2, backup2, common2, root2 = setup_production_case(
+        tmp_path / "confirmed"
+    )
+    with pytest.raises(ops_restore.VerifyError, match="reconciliation reference"):
+        ops_restore.restore_backup(
+            backup2,
+            current2,
+            MIGRATIONS,
+            external_reconciliation_confirmed=True,
+            **common2,
+        )
+    result2 = ops_restore.restore_backup(
+        backup2,
+        current2,
+        MIGRATIONS,
+        external_reconciliation_confirmed=True,
+        external_reconciliation_reference="RECONCILE-TEST-001",
+        **common2,
+    )
+    assert result2["audit"]["fully_verified"] is True
+    assert result2["external_reconciliation_pending"] is False
+    assert result2["safety_gate"] is None
+    assert not (current2.parent / GATE_FILENAME).exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(13, "Permission denied"),
+        OSError(5, "Input/output error"),
+    ],
+)
+def test_proc_scan_unverifiable_errors_fail_closed(
+    tmp_path, monkeypatch, error
+):
+    current, backup, common, root = setup_production_case(tmp_path)
+    fd_dir = root / "proc" / "555" / "fd"
+    fd_dir.mkdir(parents=True)
+    (fd_dir / "7").write_text("", encoding="utf-8")
+    original = current.read_bytes()
+
+    def fail_readlink(_path):
+        raise error
+
+    monkeypatch.setattr(ops_restore.os, "readlink", fail_readlink)
+    with pytest.raises(ops_restore.VerifyError) as exc_info:
+        ops_restore.restore_backup(backup, current, MIGRATIONS, **common)
+    assert exc_info.value.stage == "writer_check"
+    problems = exc_info.value.details["problems"]
+    assert any(item["state"] == "unverifiable" for item in problems)
+    assert current.read_bytes() == original
+
+
+def test_proc_scan_enoent_process_exit_is_ignored(tmp_path, monkeypatch):
+    current, backup, common, root = setup_production_case(tmp_path)
+    fd_dir = root / "proc" / "556" / "fd"
+    fd_dir.mkdir(parents=True)
+    (fd_dir / "8").write_text("", encoding="utf-8")
+
+    def gone(_path):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(ops_restore.os, "readlink", gone)
+    result = ops_restore.restore_backup(
+        backup,
+        current,
+        MIGRATIONS,
+        **{**common, "backup_dir": root / "preserve-enoent"},
+    )
+    assert result["restored"] is True

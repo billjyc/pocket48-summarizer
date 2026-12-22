@@ -27,6 +27,7 @@ def main(argv=None) -> int:
     parser.add_argument("--backup-dir")
     parser.add_argument("--nginx-conf")
     parser.add_argument("--domain", default="api.snh48stats.top")
+    parser.add_argument("--venv-dir", default="/opt/pocket48-mobile/.venv")
     parser.add_argument("--systemctl-bin", default="systemctl")
     parser.add_argument("--health-timeout", type=float, default=5.0)
     parser.add_argument("--health-ca-file", default="")
@@ -47,6 +48,7 @@ def main(argv=None) -> int:
         systemctl_bin=args.systemctl_bin,
         health_timeout=args.health_timeout,
         health_ca_file=args.health_ca_file,
+        venv_dir=args.venv_dir,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))

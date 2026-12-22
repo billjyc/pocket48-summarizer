@@ -12,7 +12,7 @@ EnvironmentFile=/etc/pocket48-mobile/app.env
 EnvironmentFile=-/etc/pocket48-mobile/ops-monitor.env
 Environment=OPS_DEPLOY_PROFILE=mobile
 Environment=PYTHONUNBUFFERED=1
-ExecStart=@RELEASE_DIR@/.venv/bin/pocket48-ops-monitor
+ExecStart=@VENV_DIR@/bin/pocket48-ops-monitor
 TimeoutStartSec=30
 UMask=0077
 

@@ -966,6 +966,11 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
         nginx_conf.write_text(
             "server { server_name api.snh48stats.top; }\n", encoding="utf-8"
         )
+        mobile_venv = root / "opt" / "pocket48-mobile" / ".venv"
+        (mobile_venv / "bin").mkdir(parents=True)
+        (mobile_venv / "bin" / "pocket48-summarizer").write_text(
+            "#!/bin/sh\nexit 0\n", encoding="utf-8"
+        )
         preflight = ops_preflight.run_checks(
             profile_name="mobile",
             app_env_file=str(app_env),
@@ -976,6 +981,7 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
             nginx_conf=str(nginx_conf),
             systemctl_bin=str(systemctl),
             domain="api.snh48stats.top",
+            venv_dir=str(mobile_venv),
             now_ms=now_ms,
         )
     finally:
@@ -1044,6 +1050,12 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
     new_release = _make_release(
         install_root / "opt" / "pocket48-mobile" / "releases" / ("b" * 40),
     )
+    install_venv = install_root / "opt" / "pocket48-mobile" / ".venv"
+    (install_venv / "bin").mkdir(parents=True)
+    for name in ("pocket48-ops-monitor", "python"):
+        binary = install_venv / "bin" / name
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary.chmod(0o755)
     install_systemctl = _write_ops_systemctl(
         install_root / "systemctl", release=old_release
     )

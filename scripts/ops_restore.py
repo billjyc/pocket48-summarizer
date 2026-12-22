@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -362,6 +363,8 @@ def audit_restore_diff(current_db: Path, backup_db: Path) -> dict[str, Any]:
             "oss_object_existence",
             "in_flight_remote_calls",
         ],
+        "external_reconciliation_required": True,
+        "fully_verified": False,
         "summary": [],
     }
     if not current_db.exists():
@@ -935,19 +938,51 @@ def _check_writers_stopped(
         targets = {str(path.resolve(strict=False)) for path in target_paths}
         targets |= {f"{value}-wal" for value in targets}
         targets |= {f"{value}-shm" for value in targets}
-        for entry in proc_root.iterdir():
+        try:
+            proc_entries = list(proc_root.iterdir())
+        except FileNotFoundError:
+            proc_entries = []
+        except OSError as exc:
+            problems.append(
+                {
+                    "unit": "process-scan",
+                    "state": "unverifiable",
+                    "error": f"proc_root_{type(exc).__name__}",
+                }
+            )
+            proc_entries = []
+        for entry in proc_entries:
             if not entry.name.isdigit() or int(entry.name) == self_pid:
                 continue
             fd_dir = entry / "fd"
             try:
                 fds = list(fd_dir.iterdir())
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
+                # Process exited or is not a normal process entry.
                 continue
+            except OSError as exc:
+                problems.append(
+                    {
+                        "unit": "process-scan",
+                        "state": "unverifiable",
+                        "error": f"pid={entry.name}:fd_{type(exc).__name__}",
+                    }
+                )
+                break
             for fd in fds:
                 try:
                     link = os.readlink(fd)
-                except OSError:
-                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ESRCH):
+                        continue
+                    problems.append(
+                        {
+                            "unit": "process-scan",
+                            "state": "unverifiable",
+                            "error": f"pid={entry.name}:link_{type(exc).__name__}",
+                        }
+                    )
+                    break
                 if link in targets or link.startswith(tuple(targets)):
                     problems.append(
                         {
@@ -957,6 +992,8 @@ def _check_writers_stopped(
                         }
                     )
                     break
+            if problems and problems[-1]["state"] == "unverifiable":
+                break
     if problems:
         raise VerifyError(
             "writers are not confirmed stopped: "
@@ -1207,6 +1244,8 @@ def restore_backup(
     recovery_plan: str = "",
     acknowledge_interrupted: bool = False,
     service_user: str | None = None,
+    external_reconciliation_confirmed: bool = False,
+    external_reconciliation_reference: str = "",
 ) -> dict[str, Any]:
     started = time.monotonic()
     stage = "classify"
@@ -1388,8 +1427,35 @@ def restore_backup(
                         "preserve_dir": str(preserve_dir),
                     },
                 )
+        if external_reconciliation_confirmed and not external_reconciliation_reference.strip():
+            raise VerifyError(
+                "external reconciliation reference is required when confirming "
+                "external reconciliation",
+                stage="audit",
+            )
+        external_confirmed = bool(
+            external_reconciliation_confirmed
+            and external_reconciliation_reference.strip()
+        )
+        external_pending = bool(audit.get("external_unverified")) and not external_confirmed
+        audit["external_reconciliation"] = {
+            "confirmed": external_confirmed,
+            "reference": external_reconciliation_reference.strip()
+            if external_confirmed
+            else "",
+            "pending": external_pending,
+        }
+        audit["fully_verified"] = bool(
+            audit["current_readable"] and not audit["blocking"] and not external_pending
+        )
+        _write_json_atomic(preserve_dir / "restore-audit.json", audit)
+        if is_production and external_pending:
+            audit["summary"].append(
+                "external state (provider billing / OSS objects / in-flight "
+                "remote calls) not verified: persistent safety gate retained"
+            )
         gate_needed = is_production and (
-            disaster_recovery or requires_disaster
+            disaster_recovery or requires_disaster or external_pending
         )
         gate_file = target_resolved.parent / GATE_FILENAME
         preexisting_gate = gate_file.exists()
@@ -1407,7 +1473,11 @@ def restore_backup(
                     else (
                         "external_side_effect_difference"
                         if requires_disaster
-                        else "restore_in_progress"
+                        else (
+                            "external_reconciliation_pending"
+                            if external_pending
+                            else "restore_in_progress"
+                        )
                     )
                 ),
                 authorization_reference=authorization_reference.strip(),
@@ -1554,6 +1624,7 @@ def restore_backup(
             "frozen_calling_calls": transforms["frozen_calls"],
             "frozen_calling_micros": transforms["frozen_micros"],
             "audit": audit,
+            "external_reconciliation_pending": external_pending,
             "pre_restore_snapshot": preserve_snapshot,
             "preserve_dir": str(preserve_dir),
             "safety_gate": str(gate_file) if persistent_gate else None,
@@ -1734,6 +1805,8 @@ def main(argv: list[str] | None = None) -> int:
     restore.add_argument("--authorization-reference", default="")
     restore.add_argument("--recovery-plan", default="")
     restore.add_argument("--acknowledge-interrupted", action="store_true")
+    restore.add_argument("--confirm-external-reconciliation", action="store_true")
+    restore.add_argument("--external-reconciliation-reference", default="")
     restore.add_argument("--service-user")
     restore.add_argument("--systemctl-bin", default=os.environ.get("POCKET48_SYSTEMCTL_BIN", "systemctl"))
     restore.add_argument("--json", action="store_true")
@@ -1767,6 +1840,8 @@ def main(argv: list[str] | None = None) -> int:
                 recovery_plan=args.recovery_plan,
                 acknowledge_interrupted=args.acknowledge_interrupted,
                 service_user=args.service_user,
+                external_reconciliation_confirmed=args.confirm_external_reconciliation,
+                external_reconciliation_reference=args.external_reconciliation_reference,
             )
     except (VerifyError, OSError) as exc:
         if getattr(args, "json", False):
