@@ -186,7 +186,7 @@ def run_checks(
     health_ca_file: str = "",
     domain: str = "api.snh48stats.top",
     migrations_dir: str | None = None,
-    venv_dir: str = "/opt/pocket48-mobile/.venv",
+    venv_dir: str | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
     now = int(time.time_ns() // 1_000_000) if now_ms is None else now_ms
@@ -297,7 +297,37 @@ def run_checks(
         systemd_info=api_info,
     )
     release_dir = Path(resolved["release_dir"]) if resolved["release_dir"] else None
-    venv_path = Path(venv_dir)
+    # The production virtualenv lives inside the release directory; only fall
+    # back to the shared path when no release-scoped venv exists. An explicit
+    # --venv-dir is always honoured verbatim (never silently replaced).
+    venv_source = "explicit"
+    if venv_dir:
+        venv_path = Path(venv_dir)
+    else:
+        candidates: list[tuple[str, Path]] = []
+        exec_path = str(api_info.get("exec_path") or "")
+        if exec_path:
+            exec_candidate = Path(exec_path)
+            if exec_candidate.parent.name == "bin":
+                candidates.append(("systemd", exec_candidate.parent.parent))
+        if release_dir:
+            candidates.append(("release", release_dir / ".venv"))
+        candidates.append(("default", Path("/opt/pocket48-mobile/.venv")))
+        resolved_candidates = [
+            (source, path)
+            for source, path in candidates
+            if (path / "bin" / "pocket48-summarizer").exists()
+        ]
+        if resolved_candidates:
+            venv_source, venv_path = resolved_candidates[0]
+        else:
+            existing = [
+                (source, path) for source, path in candidates if path.is_dir()
+            ]
+            if existing:
+                venv_source, venv_path = existing[0]
+            else:
+                venv_source, venv_path = candidates[-1]
     executable = venv_path / "bin" / "pocket48-summarizer"
     result["release"] = {
         "directory": str(release_dir) if release_dir else "",
@@ -305,6 +335,7 @@ def run_checks(
         "source": resolved.get("source", "unknown"),
         "exists": bool(release_dir and release_dir.is_dir()),
         "venv_dir": str(venv_path),
+        "venv_source": venv_source,
         "venv_present": venv_path.is_dir(),
         "executable_present": executable.exists(),
     }

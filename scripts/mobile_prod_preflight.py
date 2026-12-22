@@ -27,7 +27,14 @@ def main(argv=None) -> int:
     parser.add_argument("--backup-dir")
     parser.add_argument("--nginx-conf")
     parser.add_argument("--domain", default="api.snh48stats.top")
-    parser.add_argument("--venv-dir", default="/opt/pocket48-mobile/.venv")
+    parser.add_argument(
+        "--venv-dir",
+        default=None,
+        help=(
+            "production virtualenv; default resolves from the API unit ExecStart, "
+            "then <release>/.venv, then /opt/pocket48-mobile/.venv"
+        ),
+    )
     parser.add_argument("--systemctl-bin", default="systemctl")
     parser.add_argument("--health-timeout", type=float, default=5.0)
     parser.add_argument("--health-ca-file", default="")

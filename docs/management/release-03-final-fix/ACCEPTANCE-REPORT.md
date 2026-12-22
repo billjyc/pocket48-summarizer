@@ -1,0 +1,93 @@
+# RELEASE-03-FINAL-FIX 验收报告
+
+分支：`fix/release-03-final-ops-install`
+测试文件：`tests/test_ops_install_security.py`（新增，17 passed / 2 skipped）
+
+两级验证明确区分：
+
+- **隔离映射根测试**：`--root <tmp>` + 有状态 fake `systemctl`，验证计划、模式位、幂等、事务回滚、CLI 参数与输出结构；可在任意开发机运行。
+- **真实权限测试**：需要 `root` 且存在 `pocket48` 账户（Linux 容器/生产机），验证真实 UID/GID。本机为 macOS 非 root，Docker daemon 不可用，故这两项**未执行**，标记为未验证。
+
+## 1. 验收矩阵
+
+| 编号 | 场景 | 结果 | 证据 / 说明 |
+| --- | --- | --- | --- |
+| T01 | systemd 文件 root:root，服务账户不可修改 | 部分通过 | `test_t01_t02_...`：dry-run 计划 owner 为 `root:root`、实际 mode 0644、无 group/other 写位；真实 UID/GID 断言 `test_t01_real_root_ownership_is_enforced` 本机跳过（需 Linux root） |
+| T02 | 运维脚本及父目录不可被服务账户修改 | 部分通过 | 脚本 0755、`/usr/local/lib/pocket48-mobile` 0755 且无 group/other 写位；拒绝服务账户拥有的脚本目录测试 `test_t02_service_owned_script_directory_is_refused` 本机跳过 |
+| T03 | 配置权限安全，服务账户可读取 | 通过 | `ops-monitor.env` 生成 0640、无 other 位、模板 token 为空；已存在 0644 配置被修复为 0640 且内容逐字节保留 |
+| T04 | 状态目录可写 | 通过（映射根） | 安装器创建 `/var/lib/pocket48-mobile/ops-monitor` 0750、无 other 写位；真实所有者属 T01 根测试 |
+| T05 | 已有生产配置不被覆盖 | 通过 | 自定义 `ops-monitor.env` 内容、`app.env` 哈希均保持不变 |
+| T06 | Dry-run 无系统副作用 | 通过 | 文件树 mtime/mode 完全一致、未创建状态/备份/脚本目录、systemctl 日志无 enable/start/disable/stop/daemon-reload、fake 状态为空 |
+| T07 | 首次安装成功 | 通过 | 8 个单元/脚本 + env 全部安装，`status=installed` |
+| T08 | 重复安装幂等 | 通过 | `status=unchanged`、文件 mtime 不变、无新备份目录 |
+| T09 | 无文件变化时仍执行 --enable | 通过 | 第二次以 `--enable` 运行触发 3 个 Timer 的 enable+start，第三次不再重复 |
+| T10 | 失败恢复内容、UID、GID、mode | 部分通过 | 内容与 mode（0600）恢复、创建文件删除；UID/GID 恢复需 root 环境，本机未执行 |
+| T11 | 失败恢复目录原始权限 | 通过（映射根） | 本次创建的目录被清理且断言已删除；既有目录从不被 chmod，因此无“恢复”需求 |
+| T12 | Timer 部分启用失败后的状态恢复 | 通过 | 原本 enabled+active 保持；原本 enabled+inactive 回滚为停用；原本 disabled 回滚为 disabled |
+| T13 | 回滚失败明确报告 | 通过 | 删除备份后 `--rollback` 返回 1，`status=rollback_failed` 且含 `manual_recovery` |
+| T14 | 不安全符号链接/目标路径被拒绝 | 通过 | 最终文件软链、父目录软链均拒绝，外部文件未被写入 |
+| T15 | 真实 CLI 参数正确传递 | 通过 | 子进程运行 `check_mobile_deploy.py`，`--expected-release/--venv-dir/--app-env/--health-url/--json` 均体现在输出与错误 `release_version_mismatch` |
+| T16 | 错误 Release 与 venv 正确失败 | 通过 | 缺失 venv → `production_venv_missing`；错误 SHA → `release_version_mismatch`；退出码 1 |
+| T17 | 独立 Release 虚拟环境兼容 | 通过 | 默认解析 `<release>/.venv` 并渲染到 ExecStart；显式 `--venv-dir` 原样使用 |
+| T18 | systemd unit 配置语法/契约检查 | 通过（静态） | 解析三个 service + 三个 timer：oneshot/User/Group/NoNewPrivileges/ProtectSystem/UMask/EnvironmentFile/ReadWritePaths/OnCalendar/RandomizedDelaySec 均符合；`systemd-analyze verify` 未执行（非 systemd 主机） |
+| T19 | 隔离环境首次备份、监控、Deadman | 通过 | `backup-sqlite.sh` 生成备份并通过 SHA-256/完整性断言；deadman 输出 stale 且 `not_configured_pending_authorization`；monitor 单次运行成功并写入 `state.json` |
+| T20 | 无密钥泄露、无付费调用、无生产库修改 | 通过 | stdout/stderr/manifest 均不含测试 token；备份目录 0700、manifest 0600；SQLite 哈希不变；安装器与检查脚本 AST 扫描无网络模块 |
+
+## 2. 实际执行的命令与结果
+
+本机：macOS，Python 3.14.5（仓库 `.venv`）。
+
+```sh
+.venv/bin/python -m pytest -q tests/test_ops_install_security.py
+# 17 passed, 2 skipped
+
+.venv/bin/python -m pytest -q
+# 873 passed, 2 skipped, 2 warnings in 141.96s
+
+.venv/bin/python scripts/ops_readiness_drill.py --output /tmp/release-03-drill.json
+# 退出码 0；review_fix_01.release_rollback 全部 True（install_installed / install_idempotent /
+# application_rollback / database_unchanged / safety_gate_unchanged）
+
+.venv/bin/python -m compileall -q src scripts
+.venv/bin/python scripts/check_deployment_config.py
+.venv/bin/python -m py_compile scripts/install_mobile_ops.py scripts/check_mobile_deploy.py \
+  scripts/mobile_prod_preflight.py src/pocket48_summarizer/ops_preflight.py
+bash -n scripts/backup-sqlite.sh
+# 全部通过
+```
+
+跳过的两项：
+
+```text
+tests/test_ops_install_security.py::test_t01_real_root_ownership_is_enforced
+tests/test_ops_install_security.py::test_t02_service_owned_script_directory_is_refused
+```
+
+跳过原因：本机非 root、Docker daemon 不可用（`docker info` 连接失败）。在 Linux 容器中以 root 运行时它们会自动执行，不会静默通过。
+
+## 3. GitHub CI
+
+<待 PR 创建后回填：workflow run 链接、smoke 选择结果、通过/失败结论>
+
+## 4. 未验证项
+
+1. **真实 UID/GID/owner 校验**（T01/T02/T10 的 root 部分）：需在 Linux + root + `pocket48` 账户下执行。命令：
+
+   ```sh
+   # 在装有 Docker 的机器上（需 daemon 可用）
+   docker run --rm --user 0 -v "$PWD":/repo -w /repo python:3.12-slim bash -lc '
+     apt-get update -qq && apt-get install -y -qq git >/dev/null &&
+     groupadd -r pocket48 && useradd -r -g pocket48 pocket48 &&
+     pip install -q --disable-pip-version-check -r requirements.lock pytest &&
+     python -m pytest -q tests/test_ops_install_security.py -k "t01 or t02"'
+   ```
+
+2. `systemd-analyze verify` / 真实 `systemctl --root` 加载：非 systemd 主机无法执行，仅做静态契约校验。
+3. 生产环境实际安装、Timer 启用、真实告警投递、外部 Watchdog：按任务边界未执行（需所有者授权）。
+4. `pocket48` 账户在真实 root 安装下的可写/不可写行为：依赖第 1 项。
+
+## 5. 无回归声明
+
+- 完整 `pytest`：873 passed / 2 skipped，无失败。
+- `ops_readiness_drill`：退出码 0，原有断言全部保持。
+- 既有 `tests/test_review_fix_mobile_ops.py`（安装/预检/回滚/数据库）全部通过。

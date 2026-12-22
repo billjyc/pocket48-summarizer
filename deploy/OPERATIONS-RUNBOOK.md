@@ -33,15 +33,18 @@ curl -fsS --proto '=https' --tlsv1.2 https://api.snh48stats.top/healthz
 
 ## 2. 只读预检与部署后检查（当前 Mobile 架构）
 
+生产虚拟环境在 Release 目录内：`R=/opt/pocket48-mobile/releases/<sha>`（`$R/.venv/bin/python`），不存在 `/opt/pocket48-mobile/.venv` 时不要假设该路径。下文统一使用 `R` 变量。
+
 ```bash
+R=/opt/pocket48-mobile/releases/<sha>
 # 生产只读预检（不写文件、不打印 app.env 密钥）
-sudo -u pocket48 /opt/pocket48-mobile/.venv/bin/python \
-  /opt/pocket48/source/scripts/mobile_prod_preflight.py --json
+sudo -u pocket48 "$R/.venv/bin/python" "$R/scripts/mobile_prod_preflight.py" --json
 # 部署后严格检查（要求 health/release/API+Worker/心跳全部符合）
-sudo -u pocket48 /opt/pocket48-mobile/.venv/bin/python \
-  /opt/pocket48/source/scripts/check_mobile_deploy.py \
-  --expected-release <SHA> --json
+sudo -u pocket48 "$R/.venv/bin/python" "$R/scripts/check_mobile_deploy.py" \
+  --expected-release <SHA> --venv-dir "$R/.venv" --json
 ```
+
+未显式给出 `--venv-dir` 时，预检按 API unit 的 `ExecStart` → `<release>/.venv` → `/opt/pocket48-mobile/.venv` 顺序解析真实虚拟环境。
 
 预检内容：`app.env` 可读且派生真实数据库路径；SQLite `quick_check`/迁移数；付费门禁基线；使用 systemd `show` 解析 API/Worker 状态与当前 Release（`WorkingDirectory`/`ExecStart`，不猜测）；API 超时/TLS/`missing_configuration`/`worker_enabled=false`/release 一致性；独立 Worker 心跳/ready；Nginx 配置/证书有效期；备份标记与时效；恢复安全门禁；外部 watchdog 配置状态（未配置标记 `not_configured_pending_authorization`）。
 退出码：0 无失败（warnings 可见，`--strict` 时 warnings 也非零）；1 存在失败/错误；隔离语料输出为脱敏 JSON。
@@ -95,17 +98,41 @@ sudo -u pocket48 /opt/pocket48-mobile/.venv/bin/python \
 
 ### 3.4 启用（所有者授权后）
 
+安装、启用、验证必须按顺序执行；首次执行三个单元都走 systemd service，确保加载 `EnvironmentFile` 与沙箱限制，而不是直接调用二进制。
+
 ```bash
-# app.env: OPS_METRICS_ENABLED=true, OPS_METRICS_TOKEN=<随机值>
-# /etc/pocket48-mobile/ops-monitor.env: 同值 token、webhook、owner、阈值
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py \
-  --release-dir /opt/pocket48-mobile/releases/<sha>
+R=/opt/pocket48-mobile/releases/<sha>
+# 1) Dry-run 核对计划（目标路径、操作类型、预期 UID/GID/mode、Timer 操作）
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" \
+  --release-dir "$R" --dry-run --json
+# 2) 正式安装（默认不启用 Timer；错误权限会自检失败并回滚）
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --release-dir "$R" --json
+# 3) 首次执行（使用 systemd service 以加载 EnvironmentFile）
+sudo systemctl start pocket48-mobile-backup.service
+sudo systemctl start pocket48-ops-monitor-mobile.service
+sudo systemctl start pocket48-ops-deadman-mobile.service
+# 4) 启用定时器（安装器/系统均按实际状态执行，不会重复启动）
 sudo systemctl daemon-reload
 sudo systemctl enable --now pocket48-ops-monitor-mobile.timer \
   pocket48-ops-deadman-mobile.timer pocket48-mobile-backup.timer
 sudo systemctl list-timers 'pocket48-*'
-sudo -u pocket48 /opt/pocket48-mobile/.venv/bin/pocket48-ops-monitor --print-summary
+sudo systemctl status pocket48-mobile-backup.service --no-pager
 ```
+
+`OPS_METRICS_TOKEN` / `OPS_ALERT_WEBHOOK_TOKEN` 的安全配置方式（**不要把真实 Token 写入仓库、聊天记录或日志**）：
+
+```bash
+# 生成随机 token 并只写入 0640 root:pocket48 的配置文件；命令不回显 token
+umask 077
+TOKEN_FILE=$(mktemp)
+openssl rand -hex 32 > "$TOKEN_FILE"   # 或 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+sudo install -m 0640 -o root -g pocket48 "$TOKEN_FILE" /etc/pocket48-mobile/ops-monitor.token
+# 使用编辑器在 /etc/pocket48-mobile/app.env 与 ops-monitor.env 中填入同值
+# OPS_METRICS_ENABLED=true / OPS_METRICS_TOKEN=<同上值>，随后删除临时文件
+rm -f "$TOKEN_FILE"
+```
+
+运维状态目录 `/var/lib/pocket48-mobile/ops-monitor` 由安装器在安装时创建为 `pocket48:pocket48 0750`；已存在时安装器只校验不递归改权限。监控状态文件由 monitor/deadman 首次运行时写入。
 
 ## 4. 备份、恢复与差异审计
 
@@ -116,12 +143,18 @@ sudo -u pocket48 /opt/pocket48-mobile/.venv/bin/pocket48-ops-monitor --print-sum
 - 手动备份/校验：
 
 ```bash
-sudo -u pocket48 /usr/local/lib/pocket48-mobile/backup-sqlite.sh
+# 首次/手动备份：优先走 systemd service，确保加载 EnvironmentFile 与沙箱
+sudo systemctl start pocket48-mobile-backup.service
+sudo systemctl status pocket48-mobile-backup.service --no-pager
+# 等价的手动执行（需要先显式导出 DATA_DIR/DATABASE_NAME/POCKET48_BACKUP_DIR）
+sudo -u pocket48 env POCKET48_DEPLOY_PROFILE=mobile POCKET48_BACKUP_DIR=/var/backups/pocket48-mobile \
+  DATA_DIR=/var/lib/pocket48-mobile DATABASE_NAME=<实际数据库文件名> \
+  /usr/local/lib/pocket48-mobile/backup-sqlite.sh
 BACKUP=/var/backups/pocket48-mobile/<filename>
-sudo python3 /opt/pocket48-mobile/.venv/bin/python \
-  /opt/pocket48/source/scripts/ops_restore.py verify \
+R=/opt/pocket48-mobile/releases/<sha>
+sudo "$R/.venv/bin/python" "$R/scripts/ops_restore.py" verify \
   --backup "$BACKUP" \
-  --migrations-dir /opt/pocket48-mobile/releases/<sha>/src/pocket48_summarizer/migrations --json
+  --migrations-dir "$R/src/pocket48_summarizer/migrations" --json
 ```
 
 ### 4.2 恢复（禁止覆盖运行中的生产库）
@@ -145,31 +178,32 @@ sudo python3 /opt/pocket48-mobile/.venv/bin/python \
 
 ```bash
 # 0) 只读预检与备份校验
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/mobile_prod_preflight.py --json
+R=/opt/pocket48-mobile/releases/<sha>
+sudo "$R/.venv/bin/python" "$R/scripts/mobile_prod_preflight.py" --json
 BACKUP=/var/backups/pocket48-mobile/<filename>
-MIGRATIONS=/opt/pocket48-mobile/releases/<sha>/src/pocket48_summarizer/migrations
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/ops_restore.py verify \
+MIGRATIONS="$R/src/pocket48_summarizer/migrations"
+sudo "$R/.venv/bin/python" "$R/scripts/ops_restore.py" verify \
   --backup "$BACKUP" --migrations-dir "$MIGRATIONS" --json
 
-# 1) 备份配置（不打印密钥）
+# 1) 备份配置（目录 0700、文件 0600；不打印密钥）
 sudo install -d -m 0700 /var/backups/pocket48-mobile/env-<ts>
 sudo cp -a /etc/pocket48-mobile/app.env /etc/pocket48-mobile/ops-monitor.env \
   /var/backups/pocket48-mobile/env-<ts>/ 2>/dev/null || true
-sudo chmod -R 600 /var/backups/pocket48-mobile/env-<ts>
+sudo chmod 700 /var/backups/pocket48-mobile/env-<ts>
+sudo find /var/backups/pocket48-mobile/env-<ts> -type f -exec chmod 600 {} +
 
 # 2) 停止所有写入方（生产保护要求全部确认停止）
 sudo systemctl stop pocket48-mobile-worker.service pocket48-mobile-api.service \
   pocket48-mobile-backup.timer pocket48-mobile-backup.service
 
 # 3) 普通恢复（无外部差异且当前库可读）
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/ops_restore.py restore \
+sudo "$R/.venv/bin/python" "$R/scripts/ops_restore.py" restore \
   --profile mobile --backup "$BACKUP" \
   --target /var/lib/pocket48-mobile/<实际数据库文件名> \
   --migrations-dir "$MIGRATIONS" --replace --confirm-production --json
 
 # 4) 存在外部差异/当前库损坏时的灾难恢复（需独立授权）
-sudo python3 /opt/pocket48-mobile/.venv/bin/python \
-  /opt/pocket48/source/scripts/ops_restore.py restore \
+sudo "$R/.venv/bin/python" "$R/scripts/ops_restore.py" restore \
   --profile mobile --backup "$BACKUP" \
   --target /var/lib/pocket48-mobile/<实际数据库文件名> \
   --migrations-dir "$MIGRATIONS" --replace --confirm-production \
@@ -178,8 +212,8 @@ sudo python3 /opt/pocket48-mobile/.venv/bin/python \
 
 # 5) 启动并验证
 sudo systemctl start pocket48-mobile-api.service pocket48-mobile-worker.service
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/check_mobile_deploy.py \
-  --expected-release <sha> --json
+sudo "$R/.venv/bin/python" "$R/scripts/check_mobile_deploy.py" \
+  --expected-release <sha> --venv-dir "$R/.venv" --json
 ```
 
 停止条件：目标分类不确定/生产未确认、任一写入方非确认停止或 systemd 状态未知、进程仍持有 DB、迁移不兼容、备份/副本完整性或预算账本不一致、权限/所有者设置失败、WAL 处置失败、切换失败、恢复冲突锁、guard 门禁无法写入。失败处理：按阶段输出非零退出；切换前失败不修改原库并清理临时文件；切换后失败保留维护标记/门禁、服务保持停止，不声称原库未修改，不自动覆盖更早备份，通知所有者并人工处理。`--isolate` 仅用于隔离演练/临时库，不得对生产使用。
@@ -195,7 +229,8 @@ sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/check_mo
 优先只回滚应用，保留当前数据库、预算账本、一次性授权、恢复安全门禁和 `app.env`：
 
 ```bash
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/rollback_mobile_release.py \
+R=/opt/pocket48-mobile/releases/<current-sha>
+sudo "$R/.venv/bin/python" "$R/scripts/rollback_mobile_release.py" \
   --target-release /opt/pocket48-mobile/releases/<previous-compatible-sha> \
   --health-url https://api.snh48stats.top/healthz --confirm --json
 ```
@@ -211,19 +246,20 @@ sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/rollback
 ## 6. 运维配置撤销/回退与增量安装
 
 ```bash
+R=/opt/pocket48-mobile/releases/<sha>
 # 增量安装/升级（保留现有配置，仅写 pocket48-ops-*/pocket48-mobile-backup*/备份脚本副本/缺失的 ops env）
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py \
-  --release-dir /opt/pocket48-mobile/releases/<sha> --dry-run
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py \
-  --release-dir /opt/pocket48-mobile/releases/<sha>
-# 回退某次安装（恢复被修改文件、删除新创建文件）
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py \
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --release-dir "$R" --dry-run --json
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --release-dir "$R" --json
+# 仅启用 Timer（文件未变化时也会按实际 Timer 状态执行）
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --release-dir "$R" --enable --json
+# 回退某次安装（恢复被修改文件的内容/UID/GID/mode、删除新建文件与空目录、恢复 Timer 原始状态）
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" \
   --rollback /var/backups/pocket48-mobile/ops-install-<ts>
 # 卸载运维单元与备份脚本副本（保留 ops-monitor.env 与监控状态供审计）
-sudo /opt/pocket48-mobile/.venv/bin/python /opt/pocket48/source/scripts/install_mobile_ops.py --uninstall
+sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --uninstall
 ```
 
-安装脚本使用已知生产虚拟环境 `/opt/pocket48-mobile/.venv`（要求其中存在 `bin/pocket48-ops-monitor`、`bin/python`，不假设 `/opt/pocket48/source/.venv` 存在）以及 Release 中 `scripts/ops_deadman.py`；校验目标 Release SHA；幂等重复执行返回 `unchanged`；失败/启用 timer 失败自动回滚本次文件变更；不修改 Nginx、不修改其他 systemd 服务、不打印密钥。默认不启用 timer，需所有者确认 webhook/owner/metrics token 后手动启用。
+安装脚本默认从 API unit `ExecStart` → `<release>/.venv` → `/opt/pocket48-mobile/.venv` 解析生产虚拟环境（需存在 `bin/pocket48-ops-monitor`、`bin/python`），也可用 `--venv-dir` 指定；校验目标 Release SHA 与 `scripts/ops_deadman.py`。所有权/权限按用途固定：systemd 单元与 `/usr/local/lib/pocket48-mobile/*` 为 `root:root`，`ops-monitor.env` 为 `root:pocket48 0640`，状态目录为 `pocket48:pocket48 0750`。幂等重复执行返回 `unchanged` 且不新建备份目录；失败/启用 timer 失败自动回滚本次文件内容、所有权、权限、新建目录与 Timer 状态；回滚不完整时输出 `rollback_failed` 与人工恢复信息。不修改 Nginx、不修改其他 systemd 服务、不打印密钥、不回滚业务数据库。默认不启用 timer，需所有者确认 webhook/owner/metrics token 后启用。
 
 ## 7. 可重复验证与隔离演练
 

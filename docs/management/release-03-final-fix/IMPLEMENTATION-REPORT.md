@@ -1,0 +1,85 @@
+# RELEASE-03-FINAL-FIX 实施报告
+
+分支：`fix/release-03-final-ops-install`
+基线：`main` @ `e41617bbb94b277c51d46e14433be738d9025600`（生产当前版本）
+
+## 1. 范围
+
+本次仅修复运维安装脚本的所有权/权限安全、安装事务与回滚完整性、幂等启用逻辑、部署检查 CLI 参数传递，以及与当前腾讯云生产环境不一致的部署文档。未改动业务代码、渲染/编码链路、监控阈值、调度策略、付费门禁或数据库结构。
+
+## 2. 问题根因
+
+| 编号 | 根因 | 证据位置（修复前） |
+| --- | --- | --- |
+| FIX-01 | 安装器对所有文件统一 `chown pocket48:pocket48`；`/etc/pocket48-mobile/ops-monitor.env` 也归服务账户所有，`pocket48` 可改写告警/metrics 配置；systemd 单元与 `/usr/local/lib/pocket48-mobile/*` 同属服务账户；仅按计划值设置权限，未校验实际 UID/GID/mode；未拒绝符号链接目标与父目录 | `scripts/install_mobile_ops.py` 旧版 `_atomic_write`/`_resolve_owner` |
+| FIX-02 | 安装前只记录被修改文件的内容与 mode（且在写入后才落 manifest），未记录 UID/GID；未记录目录创建/原始权限；未记录 Timer 的 enabled/active；回滚只恢复内容，不恢复所有权；失败时新建文件/目录可能残留；Timer 启用失败时不恢复原始 Timer 状态；回滚失败仍报成功 | 旧版 `_rollback_manifest`、`_install` 异常分支 |
+| FIX-03 | `if not changes: return summary` 在 `--enable` 处理之前提前返回，导致“文件未变化时执行 `--enable`”被跳过；Timer 以单条 `enable --now a b c` 执行，无法区分部分失败；dry-run 计划不含预期 UID/GID/mode 与 Timer 计划 | 旧版 `_install` 第 227–233 行与 enable 分支 |
+| FIX-04 | `check_mobile_deploy.py` 的 `main(argv=None)` 在 CLI 调用时不使用 `sys.argv[1:]`，把 `--expected-release`、`--venv-dir`、`--profile`、`--app-env`、`--health-url`、`--json` 全部丢弃，只执行默认严格检查 | `scripts/check_mobile_deploy.py` 旧版 `main` |
+| FIX-05 | 文档把 `/opt/pocket48-mobile/.venv` 当作生产虚拟环境（实际为 `<release>/.venv`）；存在 `sudo python3 .../.venv/bin/python` 这类错误命令；对配置备份目录使用 `chmod -R 600`（目录不可进入）；首次执行未走 systemd service，未加载 `EnvironmentFile` | `deploy/production-mobile/README.md`、`deploy/OPERATIONS-RUNBOOK.md` |
+
+## 3. 权限模型（FIX-01）
+
+| 路径 | 所有者 | 权限 | 安装器行为 |
+| --- | --- | --- | --- |
+| `/etc/systemd/system/pocket48-ops-*`、`pocket48-mobile-backup.*` | `root:root` | 0644 | 新建/重写后校验实际 uid/gid/mode |
+| `/usr/local/lib/pocket48-mobile/*` | `root:root` | 0755 | 目录 0755，父目录仅校验不递归 chmod |
+| `/etc/pocket48-mobile/ops-monitor.env` | `root:pocket48` | 0640 | 已存在时**内容逐字节保留**，仅修复所有者/权限 |
+| `/etc/pocket48-mobile/app.env` | 保持原状 | 保持原状 | 只读，从不写入 |
+| `/var/lib/pocket48-mobile/ops-monitor` | `pocket48:pocket48` | 0750 | 缺失时创建；已存在时校验服务账户可写 |
+| `/var/backups/pocket48-mobile/ops-install-<ts>` | `root:root` | 0700 | 事务备份目录；内部文件 0600，manifest 0600 |
+
+安全约束：
+
+- 目标路径白名单（8 个单元/脚本路径 + `ops-monitor.env`），其余一律拒绝；回滚可清理的目录仅限受管目录及其空父目录。
+- 路径中任一组件为符号链接即拒绝（含“最终文件被替换为软链”和“父目录被软链”两种场景）。
+- 目录只做“检查 + 缺失创建”，不做递归 `chmod`/`chown`；`/etc`、`/opt`、`/var/lib` 的既有权限不变。
+- 服务账户拥有且可写系统级目录、或目录被服务组可写时，安装拒绝并给出明确修复提示。
+- 安装结束以实际 `lstat` 结果校验 UID/GID/mode，与计划不一致即回滚并报错。
+- root 运行时若解析不到 `pocket48` 服务账户，安装直接失败（可用 `--service-user/--service-group` 覆盖），避免“跳过 chown 静默降级”。
+
+## 4. 安装事务与回滚（FIX-02）
+
+事务对象与记录顺序：
+
+1. 计算文件动作（`created` / `modified` / `repaired` / `unchanged`），`repaired` 表示内容一致但所有权或权限不符合策略。
+2. 建立 `/var/backups/pocket48-mobile/ops-install-<UTC>-<id>/`（0700），把 `modified` 文件内容复制到 `files/<绝对路径>`（0600），记录原始 mode/uid/gid。
+3. manifest（version 2）在任何写入前落盘：发布版本、venv、文件条目（动作/原 mode/原 uid/gid/备份引用）、目录条目（是否本次创建、原 mode/uid/gid）、Timer 计划（unit + 原始 enabled/active + 是否需要变更）。manifest 不含任何文件内容或密钥。
+4. 创建/校验目录 → 写/修复文件 → `daemon-reload`（仅在需要时）→ 逐 Timer `enable`/`start`（不再合并为一条命令）。
+5. 任一阶段失败：`_restore_manifest` 逆序清理——删除本次创建文件、恢复被修改文件内容 + 原 mode + 原 uid/gid、恢复 `repaired` 文件元数据、删除本次创建的空目录、按原始 enabled/active 恢复 Timer（原未启用则 `disable`+`stop`，原启用但未运行则 `stop`）、必要时 `daemon-reload`。
+6. 回滚不完整时输出 `rollback_failed` 与 `manual_recovery`（人工需恢复的路径 + 备份位置），退出码非零；绝不报告成功。
+7. 业务数据库、`app.env`、Nginx 配置不在任何事务条目中，回滚不会触碰。
+
+外部状态说明：systemd 的 Timer 状态与 `daemon-reload` 结果属于外部状态，失败时会显式报告；`--rollback` 只能恢复 manifest 中记录的单元与 Timer，若人工在此期间另行改动单元内容，需要人工确认。
+
+## 5. 幂等与启用（FIX-03）
+
+- 文件内容、mode、owner 全部一致时 `status=unchanged`，不重写文件、不产生新备份目录（仅做只读校验）。
+- `--enable` 独立于文件变更：逐个 Timer 查询 `is-enabled`/`is-active`，分别执行 `enable`+`start` 或仅 `start`；已启用且运行中的 Timer 记为 `already_enabled`，重复执行不再触发。
+- `daemon-reload` 仅在单元文件有变更或目标 Timer 尚未 `LoadState=loaded` 时执行，且在启用 Timer 之前。
+- `--dry-run` 不创建目录、不写文件、不 chmod/chown、不 `daemon-reload`、不改变 Timer；JSON 计划包含每个文件的 `logical/kind/action/owner/uid/gid/mode`、目录 `create|exists` 与 `planned_mode`、Timer 的 `enabled/active/action`、`daemon_reload`。
+- `--root` 模式下 `--enable` 必须显式给出 `--systemctl-bin` 路径，避免测试/演练误触宿主机 systemd。
+- 输出结构固定：`status`、`release_dir`、`release_version`、`venv_dir`、`actions`、`enabled`、`backup_dir`、`verified`、`plan`；失败时 stderr 输出 `FAIL: ...`，`--json` 时 stdout 输出 `failed_rolled_back` / `rollback_failed` payload。
+
+## 6. 部署检查 CLI（FIX-04）
+
+- `main(argv=None)` 改为 `sys.argv[1:] if argv is None else argv`，再前置 `--mode post-deploy --strict`。
+- 保留严格语义（`--strict` 下 warnings 也返回非零），不放宽任何检查。
+- `ops_preflight.run_checks` 的 `venv_dir` 默认值改为 `None`：未显式指定时按 API unit `ExecStart` → `<release>/.venv` → `/opt/pocket48-mobile/.venv` 解析真实虚拟环境，并在结果中新增 `release.venv_source`；显式 `--venv-dir` 始终按原样使用，不回退，保证错误路径仍然失败。
+
+## 7. 文档（FIX-05）
+
+- `deploy/production-mobile/README.md`：改用 `<release>/.venv/bin/python` 与 Release 内脚本；补充 Dry-run → 安装 → 首次 systemd service 执行 → Timer 启用顺序、权限模型、回滚语义。
+- `deploy/OPERATIONS-RUNBOOK.md`：统一 `R=/opt/pocket48-mobile/releases/<sha>`；修正 `sudo python3 .../.venv/bin/python` 与 `chmod -R 600`；备份/监控/Deadman 首次执行改为 `systemctl start <unit>.service`；补充 Metrics Token 安全生成与保存方式；强调 legacy Caddy 流程不适用于当前腾讯云环境。
+
+## 8. 兼容性
+
+- 生产现有 `<release>/.venv` 路径、`/opt/pocket48-mobile/.venv` 旧路径（若存在）都能被解析；显式 `--venv-dir` 优先。
+- 旧版安装器产生的 `pocket48` 所有文件会在首次以 root 运行新安装器时被识别为 `repaired` 并纠正所有权/权限，内容不变；`ops-monitor.env` 内容不被覆盖。
+- manifest 版本升级到 2，旧事务目录需用旧版本安装器回滚（脚本会明确拒绝不支持的版本，而不是误操作）。
+- `ops_readiness_drill.py` 仅把演练目录创建改为 `exist_ok=True`（安装器现在负责创建状态目录），演练断言不变。
+
+## 9. 未做事项
+
+- 未修改调度策略（备份 03:30 Asia/Shanghai + 随机延迟 ≤20 分钟、Monitor 每分钟、Deadman 每 2 分钟、备份保留 14 天）。
+- 未修改监控阈值、告警分级、付费门禁、Systemd 沙箱强度。
+- 未在生产执行安装、未启用 Timer、未配置真实告警渠道或外部 Watchdog。

@@ -1074,7 +1074,8 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
     unchanged_payload = json.loads(unchanged.stdout) if unchanged.stdout else {}
 
     ready_db_dir = install_root / "var" / "lib" / "pocket48-mobile"
-    ready_db_dir.mkdir(parents=True)
+    # The installer already provisions this directory (0750) for the ops state.
+    ready_db_dir.mkdir(parents=True, exist_ok=True)
     ready_db = ready_db_dir / "pocket48.sqlite3"
     Database(ready_db).initialize()
     with sqlite3.connect(ready_db) as connection:
