@@ -3,14 +3,14 @@
 Examples (dry-run unless --confirm):
   python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env status
   python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env issue \
-      --scope analysis,highlights --max-budget-cny 20 \
+      --scope analysis,highlights --max-budget-cny 5 \
       --authorization-reference "CHANGE-2026-..." --operator owner \
       --expires-in-hours 24 --idempotency-key "g4b-2026-...-1" --confirm
   python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env revoke \
       --grant-id grant_... --operator owner --reason "..." --confirm
 
 Never prints credentials or object keys. Issuance is bounded by the authoritative
-budget ledger and the global CNY 20 ceiling; restore-safety gate blocks issuance.
+budget ledger and the global CNY 5 single-task ceiling; restore-safety gate blocks issuance.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def _budget_micros(raw: str) -> int:
         raise GrantRefused(422, "grant_budget_invalid", "预算金额必须为正且最多 6 位小数")
     result = int(micros)
     if result > int(MAX_MOBILE_BUDGET_CNY * 1_000_000):
-        raise GrantRefused(422, "grant_budget_invalid", "授权预算不得超过全局 ¥20 上限")
+        raise GrantRefused(422, "grant_budget_invalid", "单次授权预算不得超过全局 ¥5 上限")
     return result
 
 

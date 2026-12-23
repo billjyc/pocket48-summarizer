@@ -20,8 +20,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .errors import ConfigurationError
 
 VOICE_MONITOR_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-# Hard ceiling for the cumulative mobile CNY budget (¥20 owner authorization).
-MAX_MOBILE_BUDGET_CNY = 20.0
+# Hard ceiling for the single-task mobile CNY budget (never above ¥5).
+MAX_MOBILE_BUDGET_CNY = 5.0
 
 
 def parse_trusted_proxy_networks(
@@ -164,7 +164,7 @@ class Settings(BaseSettings):
     mobile_upload_only_enabled: bool = False
     mobile_oss_verified: bool = False
     mobile_oss_region: str | None = None
-    # Shared ASR + LLM hard budget (CNY). Never configurable above the ¥20 ceiling.
+    # Shared ASR + LLM hard budget (CNY). Never configurable above 5 CNY.
     mobile_budget_cny: float = Field(
         default=5.0, gt=0, le=MAX_MOBILE_BUDGET_CNY
     )

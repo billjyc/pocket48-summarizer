@@ -149,6 +149,51 @@ def _check_integrity(c, row, settings=None, require_ok: bool = True):
     return row
 
 
+def _grant_budget_cap(c, job_id: str, ledger) -> int | None:
+    """Single-task cap from the task's consumed authorization grant, if any."""
+    try:
+        present = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='mobile_authorization_grants'"
+        ).fetchone()
+        if not present:
+            return None
+        row = c.execute(
+            "SELECT state,max_budget_micros FROM mobile_authorization_grants "
+            "WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        _fail("budget_guard_unavailable")
+    if row is None:
+        return None
+    cap = row["max_budget_micros"]
+    if (
+        row["state"] != "consumed"
+        or type(cap) is not int
+        or cap <= 0
+        or cap > ledger["limit_micros"]
+    ):
+        _fail("budget_guard_unavailable")
+    return cap
+
+
+def _job_committed(c, job_id: str, exclude_call_id: int | None = None) -> int:
+    total = 0
+    for row in c.execute(
+        "SELECT id,state,reserved_micros,actual_micros FROM mobile_budget_calls "
+        "WHERE job_id=?",
+        (job_id,),
+    ):
+        if exclude_call_id is not None and row["id"] == exclude_call_id:
+            continue
+        if row["state"] in ("calling", "unknown"):
+            total += row["reserved_micros"]
+        elif row["state"] == "settled":
+            total += row["actual_micros"] or 0
+    return total
+
+
 def submission_gate(c, settings) -> str | None:
     """Fail-closed ledger check before accepting a new paid job submission.
 
@@ -211,7 +256,12 @@ def reserve(
             "SELECT 1 FROM mobile_budget_calls WHERE call_key = ?", (call_key,)
         ).fetchone():
             _fail("budget_duplicate_call")
-        if (
+        cap = _grant_budget_cap(c, job_id, row)
+        if cap is not None:
+            # Granted jobs enforce the single-task grant cap, not cumulative spend.
+            if _job_committed(c, job_id) + cost_micros > cap:
+                _fail("budget_exceeded")
+        elif (
             row["spent_micros"] + row["reserved_micros"] + row["unknown_micros"]
             + cost_micros
             > row["limit_micros"]
@@ -263,10 +313,19 @@ def settle_key(c, call_key: str, actual_micros: int, now: int) -> None:
         new_reserved = row["reserved_micros"] - reserved
         if new_reserved < 0:
             _fail("budget_guard_unavailable")
-        overrun = (
-            actual_micros > reserved
-            or new_spent + new_reserved + row["unknown_micros"] > row["limit_micros"]
-        )
+        cap = _grant_budget_cap(c, call["job_id"], row)
+        if cap is not None:
+            job_after = (
+                _job_committed(c, call["job_id"], exclude_call_id=call["id"])
+                + actual_micros
+            )
+            overrun = actual_micros > reserved or job_after > cap
+        else:
+            overrun = (
+                actual_micros > reserved
+                or new_spent + new_reserved + row["unknown_micros"]
+                > row["limit_micros"]
+            )
         guard_state = "fail_closed" if overrun or row["guard_state"] != "ok" else "ok"
         c.execute(
             """UPDATE mobile_budget_calls SET state='settled', actual_micros=?,

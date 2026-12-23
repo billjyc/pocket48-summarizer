@@ -84,7 +84,7 @@ class Adapter:
 
 
 def settings_for(
-    tmp_path, *, policy="g4b-multi-grant-v2", budget_cny=20.0, adapter=True
+    tmp_path, *, policy="g4b-multi-grant-v2", budget_cny=5.0, adapter=True
 ):
     return Settings(
         _env_file=None,
@@ -115,7 +115,7 @@ async def _login(client):
 
 @asynccontextmanager
 async def mobile_app(
-    tmp_path, *, policy="g4b-multi-grant-v2", adapter=None, budget_cny=20.0
+    tmp_path, *, policy="g4b-multi-grant-v2", adapter=None, budget_cny=5.0
 ):
     settings = settings_for(tmp_path, policy=policy, budget_cny=budget_cny)
     settings.prepare_directories()
@@ -144,7 +144,7 @@ def issue(
     *,
     key="issue-1",
     scope=None,
-    max_budget_micros=20_000_000,
+    max_budget_micros=5_000_000,
     reference="CHANGE-TEST-001",
     operator="owner",
     at_ms=None,
@@ -328,7 +328,7 @@ async def test_issue_consume_and_reject_reuse(tmp_path):
             "highlight_reanalysis": False,
             "highlights": True,
         }
-        assert issued["max_budget_micros"] == 20_000_000
+        assert issued["max_budget_micros"] == 5_000_000
         assert [e["event"] for e in events(database, issued["grant_id"])] == ["issued"]
 
         response, payload = await create_job(client, service)
@@ -519,7 +519,7 @@ async def test_issue_idempotency_duplicate_available_and_budget_bounds(tmp_path)
             issue(database, settings, key="issue-2")
         assert exc.value.code == "authorization_already_available"
         with pytest.raises(GrantRefused) as exc:
-            issue(database, settings, key="issue-3", max_budget_micros=20_000_001)
+            issue(database, settings, key="issue-3", max_budget_micros=5_000_001)
         assert exc.value.code == "grant_budget_invalid"
         with pytest.raises(GrantRefused) as exc:
             issue(
@@ -530,7 +530,7 @@ async def test_issue_idempotency_duplicate_available_and_budget_bounds(tmp_path)
             )
         assert exc.value.code == "invalid_scope"
 
-    async with mobile_app(tmp_path / "ten", budget_cny=10.0) as (
+    async with mobile_app(tmp_path / "three", budget_cny=3.0) as (
         _,
         _service,
         settings,
@@ -539,7 +539,7 @@ async def test_issue_idempotency_duplicate_available_and_budget_bounds(tmp_path)
         _,
     ):
         with pytest.raises(GrantRefused) as exc:
-            issue(database, settings, key="issue-ten", max_budget_micros=20_000_000)
+            issue(database, settings, key="issue-three", max_budget_micros=5_000_000)
         assert exc.value.code == "grant_budget_exceeds_ledger"
 
 
@@ -761,12 +761,12 @@ async def test_budget_guard_fail_closed_cases_reject_submission(tmp_path):
         assert grant_row(database, issued["grant_id"])["state"] == "available"
 
 
-async def test_ledger_limit_mismatch_fails_closed_until_production_upgrade(tmp_path):
+async def test_ledger_limit_mismatch_fails_closed_and_history_preserved(tmp_path):
     async with mobile_app(tmp_path) as (client, service, settings, database, _, _):
         issued = issue(database, settings, key="issue-1")
         seed_production_budget(database)
         with closing(database.connect()) as c, c:
-            c.execute("UPDATE mobile_budget SET limit_micros=5000000 WHERE id=1")
+            c.execute("UPDATE mobile_budget SET limit_micros=4000000 WHERE id=1")
         payload = await verified_payload(client, service, "g1")
         rejected = await client.post(
             "analysis-jobs", headers={"Idempotency-Key": "c1"}, json=payload
@@ -774,16 +774,57 @@ async def test_ledger_limit_mismatch_fails_closed_until_production_upgrade(tmp_p
         assert rejected.status_code == 503, rejected.text
         assert rejected.json()["error"]["code"] == "budget_guard_unavailable"
         assert grant_row(database, issued["grant_id"])["state"] == "available"
-        # Updating only limit_micros preserves historical spend and re-opens submission.
+        # Restoring the configured ¥5 limit preserves historical spend.
         with closing(database.connect()) as c, c:
-            c.execute("UPDATE mobile_budget SET limit_micros=20000000 WHERE id=1")
+            c.execute("UPDATE mobile_budget SET limit_micros=5000000 WHERE id=1")
         accepted, _ = await create_job(client, service, key="c2", grant_key="g2")
         assert accepted.status_code == 202, accepted.text
         snap = budget.snapshot(database)
-        assert snap["ledger"]["limit_micros"] == 20_000_000
+        assert snap["ledger"]["limit_micros"] == 5_000_000
         assert snap["ledger"]["spent_micros"] == 69_455
         assert snap["ledger"]["reserved_micros"] == 0
         assert snap["ledger"]["unknown_micros"] == 0
+        assert snap["ledger"]["guard_state"] == "ok"
+
+
+async def test_granted_job_enforces_single_task_cap_not_cumulative_spend(tmp_path):
+    async with mobile_app(tmp_path) as (client, service, settings, database, _, _):
+        seed_production_budget(database, spent=4_999_000)
+        issue(database, settings, key="issue-1", max_budget_micros=100_000)
+        response, _ = await create_job(client, service)
+        assert response.status_code == 202, response.text
+        job_id = response.json()["job_id"]
+        now = service.repo.clock()
+        # Cumulative ledger spend is already 4,999,000 of the 5,000,000 limit,
+        # but the granted job's own 100,000 single-task cap still allows 60,000.
+        with closing(database.connect()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            budget.reserve(
+                c,
+                settings,
+                job_id=job_id,
+                stage="summary",
+                call_key="single-cap-call-1",
+                cost_micros=60_000,
+                now=now,
+            )
+        with pytest.raises(StageFailure) as exc, closing(database.connect()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            budget.reserve(
+                c,
+                settings,
+                job_id=job_id,
+                stage="summary",
+                call_key="single-cap-call-2",
+                cost_micros=50_000,
+                now=now,
+            )
+        assert exc.value.code == "budget_exceeded"
+        with closing(database.connect()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            budget.settle_key(c, "single-cap-call-1", 60_000, now + 1)
+        snap = budget.snapshot(database)
+        assert snap["ledger"]["spent_micros"] == 4_999_000 + 60_000
         assert snap["ledger"]["guard_state"] == "ok"
 
 
@@ -978,7 +1019,7 @@ def test_admin_cli_dry_run_issue_idempotency_revoke_and_status(tmp_path, capsys)
                 "DATABASE_NAME=cli.sqlite3",
                 "MOBILE_SINGLE_JOB_GATE_ENABLED=true",
                 "MOBILE_AUTHORIZATION_POLICY=g4b-multi-grant-v2",
-                "MOBILE_BUDGET_CNY=20",
+                "MOBILE_BUDGET_CNY=5",
                 "AUTH_REQUIRED=true",
             ]
         ),
@@ -1000,7 +1041,7 @@ def test_admin_cli_dry_run_issue_idempotency_revoke_and_status(tmp_path, capsys)
         "--scope",
         "analysis,highlights",
         "--max-budget-cny",
-        "20",
+        "5",
         "--authorization-reference",
         "CHANGE-2026-TEST",
         "--operator",
@@ -1012,7 +1053,7 @@ def test_admin_cli_dry_run_issue_idempotency_revoke_and_status(tmp_path, capsys)
     ]
     assert cli.main(issue_args) == 0
     dry = json.loads(capsys.readouterr().out)
-    assert dry["dry_run"] is True and dry["max_budget_micros"] == 20_000_000
+    assert dry["dry_run"] is True and dry["max_budget_micros"] == 5_000_000
     assert grant_status(database)["grants"] == []
 
     assert cli.main(issue_args + ["--confirm"]) == 0
@@ -1067,7 +1108,7 @@ def test_admin_cli_dry_run_issue_idempotency_revoke_and_status(tmp_path, capsys)
             "--scope",
             "analysis",
             "--max-budget-cny",
-            "20.01",
+            "5.01",
             "--authorization-reference",
             "X",
             "--operator",

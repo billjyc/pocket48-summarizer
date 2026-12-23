@@ -318,7 +318,7 @@ def issue_grant(
         raise GrantRefused(
             422,
             "grant_budget_invalid",
-            "授权预算上限必须在 0 与全局 ¥20 硬上限之间",
+            "单次授权预算上限必须在 0 与全局 ¥5 硬上限之间",
         )
     if (
         type(expires_ms) is not int
@@ -362,7 +362,7 @@ def issue_grant(
                 raise GrantRefused(
                     422,
                     "grant_budget_exceeds_ledger",
-                    "授权预算上限超过权威预算账本限额",
+                    "单次授权预算上限超过权威预算账本限额",
                 )
             existing = c.execute(
                 "SELECT * FROM mobile_authorization_grants WHERE issue_key=?", (key,)
