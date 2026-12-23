@@ -1,10 +1,19 @@
 # RELEASE-03 后续验收报告：飞书告警异常与 G4B Migration 046 恢复兼容性
 
 日期：2026-12-23
-评审基线：Git Main `bb274f4`（`bb274f4` 合并提交，含 G4B multi-batch authorization）
 验收范围：飞书 `feishu_code_11232` 调查、Migration 046 备份恢复与版本兼容性审查、针对性自动化测试
 
 > 执行边界：本任务为只读代码审查、临时隔离测试和文档整理；未修改生产代码、生产配置、生产数据库或 systemd 服务；未创建真实授权、未执行真实付费调用、未修改付费功能开关、未调用真实飞书 Webhook。生产日志原文未包含在本仓库内，本报告基于已观测日志错误码 `feishu_code_11232`、当前 Main 代码和飞书官方文档进行分析。
+
+## 0. 版本定义（不得混用）
+
+| 定义 | 值 | 含义 |
+| --- | --- | --- |
+| Git Main HEAD | `28073da09ffbef5b0e9afd2af4c8d0ad171fc136`（`28073da`） | 本报告修订时仓库 `main` 的最新合并提交，仅代表代码仓库最新状态，会随合并更新 |
+| RELEASE-03 Ops Tools 代码基线 | `bb274f4d6ee98e23d73c2fbbcf7ba4fbbf90bae2`（`bb274f4`） | 含 G4B multi-batch authorization 与 `ops_restore` 046 授权快照/审计/门禁实现的代码基线，不等同于生产实际运行版本 |
+| 生产实际运行 Release | **未在本次检查中确认** | 需按 3.4 节从生产 systemd `ExecStart` 解析并核验实际 Release 根目录；在取得生产证据前 R-06 保持 `PENDING_PRODUCTION_VERIFICATION` |
+
+三者关系：`bb274f4` 是本次 RELEASE-03 Ops Tools 代码基线；Git Main HEAD `28073da` 是仓库当前最新状态；生产实际运行 Release 必须由生产机只读核验确定，不得用 Git Main SHA 或代码基线 SHA 推测。
 
 ## 1. 结论摘要
 
@@ -16,7 +25,7 @@
 | 告警重复/丢失/错误恢复 | 正常路径有 pending 去重与 recovery_enqueued；发现高风险 1 项（R-02）、中风险 3 项（R-01、R-03、R-04）、低/中风险 1 项（R-05），详见 2.4 | 需跟进 |
 | Migration 046 数据备份与恢复 | 备份保留 grants/events；当前 Main 的 `ops_restore` 校验、快照恢复、审计与安全门禁覆盖 046；隔离回环验证通过 | PASS |
 | 新旧版本兼容 | 旧 Release 回滚脚本会拒绝 046 schema 且不修改数据库/门禁；当前 Main 的 `ops_restore` 覆盖 046 校验、恢复差异审计与安全门禁；旧版本脚本仅在版本不匹配且混用 migrations 时存在审计缺口 | 代码兼容通过；生产版本待核验 |
-| 生产 Ops Tools 046 兼容性（R-06） | 仓库与已有部署记录不足以确认生产实际运行版本；不得将 Git Main 或部署基线 `bb274f4` 直接当作生产实际版本 | PENDING_PRODUCTION_VERIFICATION |
+| 生产 Ops Tools 046 兼容性（R-06） | 仓库与已有部署记录不足以确认生产实际运行版本；不得将 Git Main HEAD 或 RELEASE-03 Ops Tools 代码基线 `bb274f4` 直接当作生产实际版本 | PENDING_PRODUCTION_VERIFICATION |
 | 授权记录与审计事件完整性 | append-only 触发器、幂等键/摘要、状态校验、事件完整性校验、恢复差异审计通过 | PASS |
 | 恢复失败保护 | 损坏备份、校验失败、审批/门禁、写入方检查、故障注入和切换失败保护测试通过 | PASS |
 | 5 元单次预算门禁 | 单任务/单批次 5 元上限、预算账本一致性、fail-closed 路径通过；多批次累计超过 5 元为业务确认的预期行为（不设跨批次累计上限） | PASS（策略 CONFIRMED_BY_BUSINESS） |
@@ -118,54 +127,123 @@
 **R-06 状态：`PENDING_PRODUCTION_VERIFICATION`（未确认前不得标记 CLOSED）。**
 
 - **仓库/部署记录检查结果**：
-  - 当前评审基线 Main `bb274f4` 的 `scripts/ops_restore.py` 已包含：`_authorization_snapshot` 与 `mobile_authorization_grants` / `mobile_authorization_events` 校验（`scripts/ops_restore.py:162-352, 494-504`）、恢复差异审计（`705-762, 932-961`）及 restore safety gate（`1686-1711, 1739-1772`）。
-  - 仓库历史验收记录曾记录生产 Ops Tools 基线为 `e85d792`（`docs/management/release-03-production-acceptance/ACCEPTANCE-REPORT.md`），后续部署记录/基线提及 `bb274f4`；但本次检查未取得生产主机实时只读输出、安装日志或 `/usr/local/lib/pocket48-mobile` / 实际 Release 文件的哈希证据。**Git Main 或部署基线 `bb274f4` 不等于生产实际运行版本**，因此不能直接标记 R-06 CLOSED。
+  - 评审代码基线 `bb274f4d6ee98e23d73c2fbbcf7ba4fbbf90bae2` 的 `scripts/ops_restore.py` 已包含：`_authorization_snapshot` 与 `mobile_authorization_grants` / `mobile_authorization_events` 校验（`scripts/ops_restore.py:162-352, 494-504`）、恢复差异审计（`705-762, 932-961`）及 restore safety gate（`1686-1711, 1739-1772`）。
+  - 仓库历史验收记录曾记录生产 Ops Tools 基线为 `e85d792`（`docs/management/release-03-production-acceptance/ACCEPTANCE-REPORT.md`），后续部署记录/基线提及 `bb274f4`；但本次检查未取得生产主机实时只读输出、安装日志或实际 Release 文件哈希证据。**Git Main HEAD、RELEASE-03 Ops Tools 代码基线 `bb274f4` 与生产实际运行 Release 三者不同**，不得将前两者直接当作生产实际运行版本，因此不能直接标记 R-06 CLOSED。
+  - 生产环境实际 `WorkingDirectory` 可能为 `/opt/pocket48-mobile`；真正的 Release 根目录位于 `/opt/pocket48-mobile/releases/<release-sha>`。**不得用 WorkingDirectory 或 Git SHA 猜测 Release 根目录**，必须从各 systemd 单元的 `ExecStart` 解析并对 API、Ops Monitor、Deadman 分别核验。
   - 备份工具 `backup_sqlite.py` 使用 SQLite 在线整库备份，无 046 专用结构变更；恢复工具、回滚工具与运行中 Release 必须使用兼容版本。
 - **旧版本风险（条件性）**：历史 `e85d792:scripts/ops_restore.py` 中不存在 `mobile_authorization_grants` / `_authorization_snapshot` 审计逻辑（0 处匹配）。若生产实际仍运行旧 Ops Tools，却将新 Release 的 migrations 目录传给旧 `ops_restore.py`，可能绕过 046 授权记录/审计事件差异告警；若使用旧 Release 自身不含 046 的 migrations 目录，则会因 046 迁移缺失拒绝 046 备份，不会静默接受。
-- **生产只读核验命令**（需所有者在生产机执行并保存脱敏输出；本任务未执行）：
+- **生产只读核验命令**（需所有者在生产机执行并保存脱敏输出；本任务未执行；路径解析失败、目录不存在、目录不在预期 Root 下均 fail-closed）：
 
-```sh
-# 1) 确认 systemd 实际使用的 Release/WorkingDirectory 与 ExecStart（不凭 Git SHA 猜测）
+```bash
+set -euo pipefail
+RELEASES_ROOT=/opt/pocket48-mobile/releases
+BACKUP_LIB=/usr/local/lib/pocket48-mobile
+fail_closed() { echo "FAIL_CLOSED: $*" >&2; exit 1; }
+
+resolve_unit_release() {
+  local unit="$1" exec_start path resolved count
+  exec_start="$(systemctl show -p ExecStart --value "$unit")"
+  [ -n "$exec_start" ] || fail_closed "$unit ExecStart is empty"
+  mapfile -t paths < <(
+    printf '%s\n' "$exec_start" \
+      | grep -oE '/opt/pocket48-mobile/releases/[0-9a-fA-F]{7,40}' \
+      | sort -u
+  )
+  count="${#paths[@]}"
+  [ "$count" -eq 1 ] || fail_closed "$unit expected exactly one release path in ExecStart, got $count"
+  path="${paths[0]}"
+  [ -d "$path" ] || fail_closed "$unit release dir missing: $path"
+  resolved="$(readlink -f "$path")"
+  case "$resolved" in
+    "$RELEASES_ROOT"/*) ;;
+    *) fail_closed "$unit release outside expected root: $resolved" ;;
+  esac
+  [ -d "$resolved" ] || fail_closed "$unit resolved release is not a directory: $resolved"
+  printf '%s\n' "$resolved"
+}
+
+# 1) 只读记录各单元 WorkingDirectory/ExecStart，并从 ExecStart 分别解析真实 Release 根目录
 sudo systemctl cat pocket48-ops-monitor-mobile.service \
   pocket48-ops-deadman-mobile.service pocket48-mobile-backup.service
 sudo systemctl show -p WorkingDirectory -p ExecStart \
+  pocket48-mobile-api.service \
   pocket48-ops-monitor-mobile.service \
-  pocket48-ops-deadman-mobile.service \
-  pocket48-mobile-api.service
-MON_DIR=$(systemctl show -p WorkingDirectory --value pocket48-ops-monitor-mobile.service)
-DEADMAN_DIR=$(systemctl show -p WorkingDirectory --value pocket48-ops-deadman-mobile.service)
-API_DIR=$(systemctl show -p WorkingDirectory --value pocket48-mobile-api.service)
-printf 'monitor=%s\ndeadman=%s\napi=%s\n' "$MON_DIR" "$DEADMAN_DIR" "$API_DIR"
+  pocket48-ops-deadman-mobile.service
+API_RELEASE="$(resolve_unit_release pocket48-mobile-api.service)"
+MON_RELEASE="$(resolve_unit_release pocket48-ops-monitor-mobile.service)"
+DEADMAN_RELEASE="$(resolve_unit_release pocket48-ops-deadman-mobile.service)"
+printf 'API_RELEASE=%s\nMON_RELEASE=%s\nDEADMAN_RELEASE=%s\n' \
+  "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE"
 
-# 2) 检查实际 Release 的 ops_restore.py 是否包含 046 快照检查、差异审计与 restore safety gate
-for R in "$MON_DIR" "$DEADMAN_DIR" "$API_DIR"; do
-  echo "== $R =="
-  sudo grep -nE "def _authorization_snapshot|mobile_authorization_grants|mobile_authorization_events|def audit_restore_diff|restore_gate_payload|GATE_FILENAME" \
-    "$R/scripts/ops_restore.py"
-  sudo grep -nE "046_mobile_authorization_grants|Migration 046 cannot be reverted|_schema_versions|incompatible" \
-    "$R/scripts/rollback_mobile_release.py"
-  sudo sha256sum "$R/scripts/ops_restore.py" "$R/scripts/rollback_mobile_release.py" \
-    "$R/scripts/backup_sqlite.py" "$R/scripts/ops_deadman.py"
+# 2) 分别核验实际路径下的必要文件与 Migration 046（任何缺失均 fail-closed）
+for item in "API:$API_RELEASE" "MONITOR:$MON_RELEASE" "DEADMAN:$DEADMAN_RELEASE"; do
+  label="${item%%:*}"
+  release="${item#*:}"
+  echo "== $label $release =="
+  for rel in \
+    scripts/ops_restore.py \
+    scripts/rollback_mobile_release.py \
+    scripts/backup_sqlite.py \
+    src/pocket48_summarizer/migrations/046_mobile_authorization_grants.sql; do
+    [ -f "$release/$rel" ] || fail_closed "$label missing $release/$rel"
+  done
+  sudo sha256sum "$release/scripts/ops_restore.py" \
+    "$release/scripts/rollback_mobile_release.py" \
+    "$release/scripts/backup_sqlite.py" \
+    "$release/scripts/ops_deadman.py" \
+    "$release/src/pocket48_summarizer/migrations/046_mobile_authorization_grants.sql"
 done
 
-# 3) 检查安装到 /usr/local/lib/pocket48-mobile 的备份脚本与模板来源是否一致
-sudo grep -nE "source.backup|integrity_check|foreign_key_check" \
-  /usr/local/lib/pocket48-mobile/backup_sqlite.py
-sudo grep -nE "ExecStart|WorkingDirectory" \
-  /etc/systemd/system/pocket48-mobile-backup.service \
-  /etc/systemd/system/pocket48-ops-monitor-mobile.service \
-  /etc/systemd/system/pocket48-ops-deadman-mobile.service
+# 3) 检查实际 Release 的 ops_restore.py 是否包含 046 快照检查、差异审计与 restore safety gate；
+#    检查 rollback_mobile_release.py 的 046 不兼容拒绝逻辑。
+for release in $(printf '%s\n' "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE" | sort -u); do
+  echo "== compatibility checks: $release =="
+  for pattern in \
+    'def _authorization_snapshot' \
+    'mobile_authorization_grants' \
+    'mobile_authorization_events' \
+    'def audit_restore_diff' \
+    'restore_gate_payload' \
+    'GATE_FILENAME'; do
+    sudo grep -qF "$pattern" "$release/scripts/ops_restore.py" \
+      || fail_closed "$release/scripts/ops_restore.py missing $pattern"
+  done
+  sudo grep -qE '046_|Migration 046 cannot be reverted|_schema_versions|incompatible' \
+    "$release/scripts/rollback_mobile_release.py" \
+    || fail_closed "$release/scripts/rollback_mobile_release.py lacks 046/incompatible guard"
+done
 
-# 4) 只读校验最新备份（不修改数据库；确认实际 ops_restore 可用且 migrations 目录包含 046）
-BACKUP=$(sudo python3 -c 'import json; print(json.load(open("/var/backups/pocket48-mobile/last-success.json"))["filename"])')
-MIGRATIONS_DIR="${API_DIR}/src/pocket48_summarizer/migrations"
-ls "$MIGRATIONS_DIR" | grep '^046_'
-sudo "$API_DIR/.venv/bin/python" "$API_DIR/scripts/ops_restore.py" verify \
+# 4) 检查实际安装的备份工具与备份 systemd 单元来源一致
+[ -f "$BACKUP_LIB/backup_sqlite.py" ] || fail_closed "missing $BACKUP_LIB/backup_sqlite.py"
+[ -f "$BACKUP_LIB/backup-sqlite.sh" ] || fail_closed "missing $BACKUP_LIB/backup-sqlite.sh"
+matched_backup=0
+for release in "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE"; do
+  if sudo cmp -s "$BACKUP_LIB/backup_sqlite.py" "$release/scripts/backup_sqlite.py"; then
+    matched_backup=1
+  fi
+done
+[ "$matched_backup" -eq 1 ] || fail_closed "installed backup_sqlite.py differs from all actual releases"
+sudo grep -qF 'source.backup(target)' "$BACKUP_LIB/backup_sqlite.py" \
+  || fail_closed "installed backup_sqlite.py lacks SQLite online backup"
+sudo grep -qF 'integrity_check' "$BACKUP_LIB/backup_sqlite.py" \
+  || fail_closed "installed backup_sqlite.py lacks integrity_check"
+BACKUP_EXEC="$(systemctl show -p ExecStart --value pocket48-mobile-backup.service)"
+printf '%s\n' "$BACKUP_EXEC" | grep -qF "$BACKUP_LIB/backup-sqlite.sh" \
+  || fail_closed "backup service ExecStart does not use $BACKUP_LIB/backup-sqlite.sh"
+sudo sha256sum "$BACKUP_LIB/backup_sqlite.py" "$BACKUP_LIB/backup-sqlite.sh"
+
+# 5) 只读校验最新备份（不修改数据库；使用实际 API Release 的 Python/ops_restore/migrations）
+[ -x "$API_RELEASE/.venv/bin/python" ] || fail_closed "missing $API_RELEASE/.venv/bin/python"
+BACKUP="$(sudo python3 -c 'import json; print(json.load(open("/var/backups/pocket48-mobile/last-success.json"))["filename"])')"
+MIGRATIONS_DIR="$API_RELEASE/src/pocket48_summarizer/migrations"
+[ -f "$MIGRATIONS_DIR/046_mobile_authorization_grants.sql" ] \
+  || fail_closed "Migration 046 missing in $MIGRATIONS_DIR"
+sudo "$API_RELEASE/.venv/bin/python" "$API_RELEASE/scripts/ops_restore.py" verify \
   --backup "/var/backups/pocket48-mobile/$BACKUP" \
   --migrations-dir "$MIGRATIONS_DIR" --json
 ```
 
-**核验通过标准**：实际 Release 路径、`ops_restore.py` 中 046 快照/审计/门禁符号、`rollback_mobile_release.py` 的 046 不兼容拒绝逻辑、备份脚本哈希/内容、以及最新备份 `verify` 输出（含 046 迁移时 `integrity=ok` 且无授权完整性错误）均记录留档，之后才可将 R-06 标记为 CLOSED。
+**核验通过标准**：API、Ops Monitor、Deadman 的 `ExecStart` 均解析出位于 `/opt/pocket48-mobile/releases/<sha>` 的实际 Release 根目录且目录存在；三处路径下 `ops_restore.py` 均含 046 快照/审计/门禁符号、`rollback_mobile_release.py` 含 046/不兼容拒绝逻辑、`046_mobile_authorization_grants.sql` 存在；安装的 `backup_sqlite.py` 与实际 Release 一致且备份单元 ExecStart 指向安装的 `backup-sqlite.sh`；最新备份 `verify` 返回 `integrity=ok` 且无授权完整性错误。以上输出（脱敏）记录留档后，才可将 R-06 标记为 CLOSED；否则保持 `PENDING_PRODUCTION_VERIFICATION`。
 
 ### 3.5 恢复失败保护与测试结论
 
@@ -237,7 +315,7 @@ sudo "$API_DIR/.venv/bin/python" "$API_DIR/scripts/ops_restore.py" verify \
 | R-03 | FIRING/RECOVERY 退避期间顺序倒置 | 中 | 可能先收到 RECOVERY 后收到旧 FIRING，增加困惑与消息量 | 恢复时取消同 key 未发 FIRING 或将 RECOVERY 排在其后；补测试。 |
 | R-04 | 主监控 recovery 死信无自动重试 | 中 | 恢复通知可能只存在 Dead Letter，不自动补发 | 增加 recovery 重试/人工重放状态。 |
 | R-05 | worker `activating` 阶段短暂恢复 | 低/中 | 重启抖动可能产生 RECOVERY→FIRING 反复 | 连续确认或启动宽限期。 |
-| R-06 | 生产 Ops Tools 046 兼容性（实际运行版本未确认） | `PENDING_PRODUCTION_VERIFICATION`（条件性高风险） | 仓库 Main `bb274f4` 含 046 快照/审计/安全门禁实现，但尚无生产实际运行版本、安装文件哈希和实时只读输出证据；若实际仍为旧 `e85d792` 且混用新 migrations，可能绕过 046 授权差异审计 | 执行 3.4 节只读核验命令并留档；确认实际运行版本包含 046 检查、备份恢复兼容后再关闭。 |
+| R-06 | 生产 Ops Tools 046 兼容性（实际运行版本未确认） | `PENDING_PRODUCTION_VERIFICATION`（条件性高风险） | RELEASE-03 Ops Tools 代码基线 `bb274f4` 含 046 快照/审计/安全门禁实现，但尚无生产实际运行版本、安装文件哈希和实时只读输出证据；若实际仍为旧 `e85d792` 且混用新 migrations，可能绕过 046 授权差异审计 | 执行 3.4 节只读核验命令并留档；确认实际运行版本包含 046 检查、备份恢复兼容后再关闭。 |
 | R-07 | 旧 pre-046 备份恢复到 046 生产库 | 中 | 审计阻断、需灾难恢复授权、持久门禁、应用 fail-closed，且有 pre-restore 快照；但经显式灾难恢复仍可能回退 schema/授权数据 | 禁止把 pre-046 备份作为常规回滚；如灾难恢复须在审批计划中先保留 046 数据并明确修复步骤。 |
 | R-08 | 多批次授权累计消费超过 5 元 | `CONFIRMED_BY_BUSINESS`（预期行为，非待解决缺陷） | 业务已确认不设跨批次累计上限；每个授权批次单次作业最高 5 元，5 个批次累计 25 元且 `guard_state=ok` 为预期行为；保留现有单次 5 元预算门禁及 fail-closed 保护 | 无需修改预算实现或新增全局累计限制。 |
 | R-09 | SQLite 触发器可被具备 DDL 权限的主体移除 | 低（本地完整性） | 应用正常路径不可改终态/删审计；但拥有数据库写权限的主体可移除触发器；`ops_restore` 和测试能检测一致性破坏 | 保持数据库文件与 root/service 权限隔离；恢复前使用新版 `ops_restore.verify_backup` 与审计。 |
@@ -261,7 +339,7 @@ sudo "$API_DIR/.venv/bin/python" "$API_DIR/scripts/ops_restore.py" verify \
 - R-04：主监控 RECOVERY 进入 Dead Letter 后无自动重试（中风险）。
 - R-05：Worker `activating` 阶段可能短暂产生错误恢复（低/中风险）。
 - 生产备份与恢复校验：需按批准流程完成生产最新备份及恢复/校验；生产破坏性恢复失败验证继续保留为未执行边界（`PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED`），不得通过破坏性操作关闭。
-- 生产 Ops Tools 046 兼容性（R-06）：执行 3.4 节生产只读核验命令，确认实际运行 Release/运维脚本包含 046 授权快照检查、恢复差异审计与 restore safety gate；未取得生产实际运行证据前保持 `PENDING_PRODUCTION_VERIFICATION`，不得将 Git Main `bb274f4` 直接视为生产实际版本。
+- 生产 Ops Tools 046 兼容性（R-06）：执行 3.4 节生产只读核验命令，确认实际运行 Release/运维脚本包含 046 授权快照检查、恢复差异审计与 restore safety gate；未取得生产实际运行证据前保持 `PENDING_PRODUCTION_VERIFICATION`，不得将 Git Main HEAD、RELEASE-03 Ops Tools 代码基线 `bb274f4` 与生产实际运行 Release 混为一谈。
 
 ## 7. 参考链接
 
