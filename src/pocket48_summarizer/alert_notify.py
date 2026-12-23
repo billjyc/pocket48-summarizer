@@ -34,7 +34,8 @@ _HOOK_PATH = re.compile(
     r"(?i)(open-apis/bot/v2/hook/)[A-Za-z0-9._-]+"
 )
 _GENERIC_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(\b(?:webhook(?:_url|_token)?|token|passwd|password|pwd)\s*[:=]\s*)[^\s,;\"']+"
+    r"(?i)(\b[A-Z0-9_]*(?:webhook(?:_url|_token)?|token|passwd|password|pwd)\b"
+    r"\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
 )
 
 
@@ -58,6 +59,12 @@ def _truncate(text: str, limit: int) -> str:
     if limit <= len(TRUNCATION_SUFFIX):
         return TRUNCATION_SUFFIX[:limit]
     return text[: limit - len(TRUNCATION_SUFFIX)] + TRUNCATION_SUFFIX
+
+
+def redact_sensitive_text(text: str, secrets: Iterable[str] = ()) -> str:
+    """Redact credentials, webhook URLs and hook paths from arbitrary text."""
+
+    return _sanitize_text(text, secrets)
 
 
 def _format_timestamp(value: Any) -> str:

@@ -25,6 +25,33 @@ SHA = "a" * 40
 SHA2 = "b" * 40
 
 
+def _prepare_install_env_dir(env_dir: Path) -> None:
+    """Create the mapped ENV_DIR with installer-compatible permissions."""
+    env_dir.mkdir(parents=True)
+    service_gid = None
+    if os.geteuid() == 0:
+        try:
+            import grp
+            import pwd
+
+            pwd.getpwnam("pocket48")
+            service_gid = grp.getgrnam("pocket48").gr_gid
+        except KeyError:
+            service_gid = None
+    if service_gid is not None:
+        os.chown(env_dir, 0, service_gid)
+        env_dir.chmod(0o750)
+    else:
+        env_dir.chmod(0o755)
+
+
+def _isolated_identity_args() -> list[str]:
+    if os.geteuid() == 0:
+        return []
+    identity = "pocket48-drill-isolated"
+    return ["--service-user", identity, "--service-group", identity]
+
+
 class HealthServer:
     def __init__(self, release: str = SHA):
         self.release = release
@@ -470,7 +497,7 @@ def test_preflight_isolated_mobile_layout_and_failure_gates(tmp_path):
 def test_install_mobile_ops_isolated_idempotent_and_rollback(tmp_path):
     root = tmp_path / "root"
     app_env = root / "etc" / "pocket48-mobile" / "app.env"
-    app_env.parent.mkdir(parents=True)
+    _prepare_install_env_dir(app_env.parent)
     app_env.write_text("DATA_DIR=/var/lib/pocket48-mobile\nDATABASE_NAME=db.sqlite3\n", encoding="utf-8")
     release1 = make_release(root / "opt" / "pocket48-mobile" / "releases" / SHA)
     release2 = make_release(root / "opt" / "pocket48-mobile" / "releases" / SHA2)
@@ -501,6 +528,7 @@ def test_install_mobile_ops_isolated_idempotent_and_rollback(tmp_path):
         "--systemctl-bin",
         str(systemctl),
         "--json",
+        *_isolated_identity_args(),
     ]
     dry = subprocess.run(base + ["--dry-run"], capture_output=True, text=True)
     assert dry.returncode == 0, dry.stderr

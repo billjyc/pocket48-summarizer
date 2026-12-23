@@ -1,0 +1,218 @@
+{
+  "drill": "RELEASE-03 isolated ops readiness",
+  "isolated": true,
+  "production_access": false,
+  "monitoring": {
+    "duration_ms": 1763.0,
+    "scenarios": {
+      "api_unavailable": {
+        "first_active": {
+          "api_unavailable": "P0"
+        },
+        "first_delivered": 1,
+        "duplicate_delivered": 0,
+        "recovery_events": [
+          "api_unavailable"
+        ],
+        "receiver_events": [
+          [
+            "firing",
+            "api_unavailable",
+            "P0"
+          ],
+          [
+            "recovery",
+            "api_unavailable",
+            "P0"
+          ]
+        ]
+      },
+      "api_timeout": {
+        "reason_is_timeout": true,
+        "url_leaked": false
+      },
+      "worker_lost_and_maintenance": {
+        "lost_active": {
+          "api_service_unhealthy": "P1",
+          "worker_unhealthy": "P1"
+        },
+        "during_maintenance_active": {
+          "api_service_unhealthy": "P1"
+        },
+        "suppressed_keys": [
+          "queue_backlog",
+          "worker_heartbeat_stale",
+          "worker_unhealthy"
+        ],
+        "recovered": [
+          "api_service_unhealthy",
+          "worker_unhealthy"
+        ]
+      },
+      "queue_backlog": {
+        "active": {
+          "queue_backlog": "P1"
+        },
+        "recovered": [
+          "queue_backlog"
+        ],
+        "user_content_redacted": true
+      },
+      "backup_stale": {
+        "active": {
+          "backup_stale": "P1"
+        },
+        "recovered": [
+          "backup_stale"
+        ]
+      },
+      "budget": {
+        "active": {
+          "budget_guard": "P1",
+          "budget_unknown_calls": "P1",
+          "budget_usage_high": "P1"
+        },
+        "recovered": [
+          "budget_guard",
+          "budget_unknown_calls",
+          "budget_usage_high"
+        ],
+        "unknown_alert": true,
+        "guard_alert": true,
+        "usage_alert": true
+      },
+      "receiver_outage_retry": {
+        "failed_attempts": 1,
+        "pending_after_failure": 1,
+        "delivered_after_retry": 1,
+        "receiver_events": [
+          [
+            "firing",
+            "api_unavailable",
+            "P0"
+          ]
+        ]
+      },
+      "monitor_interruption": {
+        "active": {
+          "monitor_interrupted": "P1"
+        },
+        "recovered": [
+          "monitor_interrupted"
+        ]
+      },
+      "redaction": {
+        "receiver_token_in_payloads": false,
+        "token_in_state": false
+      }
+    }
+  },
+  "backup_restore": {
+    "duration_ms": 225.2,
+    "backup_script_ok": true,
+    "backup_duration_ms": 131.7,
+    "verify_duration_ms": 3.5,
+    "restore_duration_ms": 16.2,
+    "wal_committed_data_present": true,
+    "integrity": "ok",
+    "tables": 61,
+    "migrations": 45,
+    "restored_state_matches": true,
+    "restored_migrations": 45,
+    "corrupt_backup_rejected": true,
+    "migration_incompatibility_rejected": true,
+    "restore_failure_rejected": true,
+    "preserve_dir_present": true,
+    "safety_gate": null
+  },
+  "rollback": {
+    "duration_ms": 933.9,
+    "new_release_startup_ok": true,
+    "new_slot_health_ok": false,
+    "old_slot_health_ok": true,
+    "rollback_choice": "old",
+    "old_release_restored_startup_ok": true,
+    "pending_task_preserved": true,
+    "single_worker_second_instance_rejected": true,
+    "calling_budget_after_restart": {
+      "reserved_micros": 0,
+      "unknown_micros": 2000,
+      "states": [
+        "unknown"
+      ]
+    },
+    "repeat_restart_idempotent": true,
+    "schema_migrations": 45
+  },
+  "review_fix_01": {
+    "duration_ms": 2749.7,
+    "mobile_layout": {
+      "monitor_startup_ok": true,
+      "database_path_derived": true,
+      "independent_worker_identification": true,
+      "service_status_unknown": true,
+      "memory_pressure": true,
+      "certificate_expiry": "checked",
+      "certificate_expiry_ok": true,
+      "backup_corruption_detected": true,
+      "preflight_status": "ok",
+      "preflight_errors": [],
+      "performance": {
+        "duration_ms": 68.9,
+        "db_query_ms": 2.79,
+        "network_requests": 2,
+        "state_bytes": 2542,
+        "backup_hash_bytes": 48,
+        "peak_rss_kb": 137560064,
+        "monitor_peak_traced_bytes": 1190618
+      }
+    },
+    "deadman": {
+      "stale_detected": true,
+      "first_delivered": true,
+      "deduplicated": true,
+      "recovery_delivered": true,
+      "events": [
+        [
+          "firing",
+          "monitor_stopped",
+          "P1"
+        ],
+        [
+          "recovery",
+          "monitor_stopped",
+          "P1"
+        ]
+      ],
+      "external_watchdog": "not_configured_pending_authorization"
+    },
+    "release_rollback": {
+      "install_installed": true,
+      "install_idempotent": true,
+      "application_rollback": true,
+      "database_unchanged": true,
+      "safety_gate_unchanged": true
+    },
+    "install_diagnostics": {
+      "failed_checks": [],
+      "first_install": {
+        "returncode": 0,
+        "expected_status": "installed",
+        "actual_status": "installed",
+        "stdout_json_error": null,
+        "ownership_enforced": false,
+        "stdout": "{\"actions\": [{\"action\": \"created\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.service\"}, {\"action\": \"created\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.service\"}, {\"action\": \"created\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.service\"}, {\"action\": \"created\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.timer\"}, {\"action\": \"created\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.timer\"}, {\"action\": \"created\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.timer\"}, {\"action\": \"created\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup-sqlite.sh\"}, {\"action\": \"created\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup_sqlite.py\"}, {\"action\": \"created\", \"logical\": \"/etc/pocket48-mobile/ops-monitor.env\"}], \"backup_dir\": \"<isolated-root>/var/backups/pocket48-ops-installer/ops-install-20261223T033119Z-5e3648\", \"enabled\": [], \"ownership_enforced\": false, \"plan\": {\"backup_dir\": \"<isolated-root>/var/backups/pocket48-ops-installer/ops-install-20261223T033119Z-5e3648\", \"daemon_reload\": false, \"directories\": [{\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/backups\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/backups/pocket48-ops-installer\", \"mode\": \"0700\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc/systemd\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc/systemd/system\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr/local\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr/local/lib\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr/local/lib/pocket48-mobile\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/lib\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/lib/pocket48-mobile\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/lib/pocket48-mobile/ops-monitor\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"created\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/backups/pocket48-mobile\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc/pocket48-mobile\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/backups\", \"mode\": \"0755\", \"uid\": 501}], \"files\": [{\"action\": \"created\", \"gid\": null, \"kind\": \"systemd_service\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.service\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"systemd_service\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.service\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"systemd_service\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.service\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"systemd_timer\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.timer\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"systemd_timer\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.timer\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"systemd_timer\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.timer\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"trusted_script\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup-sqlite.sh\", \"mode\": \"0755\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"trusted_script\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup_sqlite.py\", \"mode\": \"0755\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"created\", \"gid\": null, \"kind\": \"ops_env\", \"logical\": \"/etc/pocket48-mobile/ops-monitor.env\", \"mode\": \"0640\", \"owner\": \"root:pocket48-drill-isolated\", \"uid\": null}], \"timers\": []}, \"release_dir\": \"<isolated-root>/opt/pocket48-mobile/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"release_version\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"root\": \"<isolated-root>\", \"status\": \"installed\", \"venv_dir\": \"<isolated-root>/opt/pocket48-mobile/.venv\", \"verified\": {\"files\": 9, \"ownership_enforced\": false, \"problems\": []}}",
+        "stderr": ""
+      },
+      "second_install": {
+        "returncode": 0,
+        "expected_status": "unchanged",
+        "actual_status": "unchanged",
+        "stdout_json_error": null,
+        "ownership_enforced": false,
+        "stdout": "{\"actions\": [{\"action\": \"unchanged\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.service\"}, {\"action\": \"unchanged\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.service\"}, {\"action\": \"unchanged\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.service\"}, {\"action\": \"unchanged\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.timer\"}, {\"action\": \"unchanged\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.timer\"}, {\"action\": \"unchanged\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.timer\"}, {\"action\": \"unchanged\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup-sqlite.sh\"}, {\"action\": \"unchanged\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup_sqlite.py\"}, {\"action\": \"unchanged\", \"logical\": \"/etc/pocket48-mobile/ops-monitor.env\"}], \"backup_dir\": null, \"enabled\": [], \"ownership_enforced\": false, \"plan\": {\"backup_dir\": null, \"daemon_reload\": false, \"directories\": [{\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc/pocket48-mobile\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc/systemd\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/etc/systemd/system\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr/local\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr/local/lib\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/usr/local/lib/pocket48-mobile\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/lib\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/lib/pocket48-mobile\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/lib/pocket48-mobile/ops-monitor\", \"mode\": \"0750\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/backups\", \"mode\": \"0755\", \"uid\": 501}, {\"action\": \"exists\", \"gid\": 20, \"kind\": \"directory\", \"logical\": \"/var/backups/pocket48-mobile\", \"mode\": \"0750\", \"uid\": 501}], \"files\": [{\"action\": \"unchanged\", \"gid\": null, \"kind\": \"systemd_service\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.service\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"systemd_service\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.service\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"systemd_service\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.service\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"systemd_timer\", \"logical\": \"/etc/systemd/system/pocket48-ops-monitor-mobile.timer\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"systemd_timer\", \"logical\": \"/etc/systemd/system/pocket48-ops-deadman-mobile.timer\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"systemd_timer\", \"logical\": \"/etc/systemd/system/pocket48-mobile-backup.timer\", \"mode\": \"0644\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"trusted_script\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup-sqlite.sh\", \"mode\": \"0755\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"trusted_script\", \"logical\": \"/usr/local/lib/pocket48-mobile/backup_sqlite.py\", \"mode\": \"0755\", \"owner\": \"root:root\", \"uid\": null}, {\"action\": \"unchanged\", \"gid\": null, \"kind\": \"ops_env\", \"logical\": \"/etc/pocket48-mobile/ops-monitor.env\", \"mode\": \"0640\", \"owner\": \"root:pocket48-drill-isolated\", \"uid\": null}], \"timers\": []}, \"release_dir\": \"<isolated-root>/opt/pocket48-mobile/releases/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"release_version\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"root\": \"<isolated-root>\", \"status\": \"unchanged\", \"venv_dir\": \"<isolated-root>/opt/pocket48-mobile/.venv\", \"verified\": {\"files\": 9, \"ownership_enforced\": false, \"problems\": []}}",
+        "stderr": ""
+      }
+    }
+  }
+}

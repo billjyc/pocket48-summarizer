@@ -214,6 +214,54 @@ def test_feishu_message_sanitizes_sensitive_information():
     assert "[REDACTED]" in message["content"]["text"]
 
 
+def test_redact_sensitive_text_handles_prefixed_env_variables():
+    text = "\n".join(
+        [
+            "OPS_ALERT_WEBHOOK_TOKEN=webhook-token-secret",
+            "OPS_ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/hook-secret-id",
+            "OPS_EXTERNAL_WATCHDOG_TOKEN=watchdog-secret",
+            "OPS_METRICS_TOKEN=metrics-secret",
+            "password=hunter2",
+            "token='plain-token-value'",
+            'password="quoted-secret"',
+            "OPS_ALERT_OWNER=billjyc",
+        ]
+    )
+    redacted = alert_notify.redact_sensitive_text(text)
+    for secret in (
+        "webhook-token-secret",
+        "hook-secret-id",
+        "watchdog-secret",
+        "metrics-secret",
+        "hunter2",
+        "plain-token-value",
+        "quoted-secret",
+    ):
+        assert secret not in redacted
+    for expected in (
+        "OPS_ALERT_WEBHOOK_TOKEN=[REDACTED]",
+        "OPS_ALERT_WEBHOOK_URL=[REDACTED]",
+        "OPS_EXTERNAL_WATCHDOG_TOKEN=[REDACTED]",
+        "OPS_METRICS_TOKEN=[REDACTED]",
+        "password=[REDACTED]",
+        "token=[REDACTED]",
+    ):
+        assert expected in redacted
+    assert "OPS_ALERT_OWNER=billjyc" in redacted
+
+    message = alert_notify.format_feishu_text(_payload(message=text))
+    for secret in (
+        "webhook-token-secret",
+        "hook-secret-id",
+        "watchdog-secret",
+        "metrics-secret",
+        "hunter2",
+        "plain-token-value",
+        "quoted-secret",
+    ):
+        assert secret not in message
+
+
 @pytest.mark.parametrize(
     ("status", "body", "expected"),
     [
