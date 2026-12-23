@@ -49,7 +49,8 @@ def test_profile_does_not_use_nonexistent_settings():
 def test_profile_pins_mobile_model_and_keeps_paid_gates_off():
     values = parse(PROFILE)
     assert values["DASHSCOPE_ASR_MODEL"] == "paraformer-v2"
-    assert values["MOBILE_SINGLE_JOB_GATE_ENABLED"] == "true"
+    assert values["MOBILE_SINGLE_JOB_GATE_ENABLED"] == "false"
+    assert values["MOBILE_BUDGET_CNY"] == "5"
     for gate in (
         "MOBILE_UPLOAD_ONLY_ENABLED",
         "MOBILE_OSS_VERIFIED",

@@ -72,6 +72,4 @@ def windows(rows):
             )
         )
         first = stop
-        if len(blocks) > 64:
-            raise StageFailure(False, code="highlight_budget_exceeded")
     return blocks

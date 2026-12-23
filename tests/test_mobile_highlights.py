@@ -86,13 +86,13 @@ def test_unicode_pieces_keep_original_id_and_text():
     )
 
 
-def test_excessive_payload_stops_during_planning():
+def test_long_transcript_can_span_more_than_64_blocks():
     segments = rows(65)
     for row in segments:
         row["text"] = "好" * 1800
-    with pytest.raises(StageFailure) as exc:
-        windows(segments)
-    assert exc.value.code == "highlight_budget_exceeded"
+    blocks = windows(segments)
+    assert len(blocks) == 65
+    assert all(len(payload.encode()) <= 7000 for payload, _, _ in blocks)
 
 
 def test_spam_and_sentiment():
@@ -204,7 +204,7 @@ def test_enabled_openapi_keeps_existing_routes():
         assert spec["paths"][path] == definition
 
 
-def test_budget_includes_prior_calls_and_unknown_blocks():
+def test_prior_token_counts_do_not_block_new_scan_but_unknown_calls_do():
     import sqlite3
     from contextlib import closing
 
@@ -221,11 +221,8 @@ def test_budget_includes_prior_calls_and_unknown_blocks():
         db.execute(
             "INSERT INTO mobile_highlight_calls VALUES('job','previous',0,1,1,1,'done',1199999,0,0,NULL)"
         )
-        with pytest.raises(StageFailure) as exc:
-            prepare(db, ("job", "next"), blocks, [2])
-        assert exc.value.code == "highlight_budget_exceeded"
-        assert prepare(db, ("job", "next"), blocks, [1]) == ({}, [0])
+        assert prepare(db, ("job", "next"), blocks) == ({}, [0])
         db.execute("UPDATE mobile_highlight_calls SET state='calling'")
         with pytest.raises(StageFailure) as exc:
-            prepare(db, ("job", "next"), blocks, [1])
+            prepare(db, ("job", "next"), blocks)
         assert exc.value.code == "highlight_outcome_unknown"

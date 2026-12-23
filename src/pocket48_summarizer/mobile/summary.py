@@ -101,11 +101,10 @@ async def node(run, client, version, level, index, items):
             raise StageFailure(False, code="summary_outcome_unknown")
         if not c.execute(
             """UPDATE mobile_analysis_plans SET reserved_calls=reserved_calls+1,
-            reserved_tokens=reserved_tokens+? WHERE job_id=? AND reserved_calls<96
-            AND reserved_tokens+?<=600000""",
-            (cost, run.jid, cost),
+            reserved_tokens=reserved_tokens+? WHERE job_id=?""",
+            (cost, run.jid),
         ).rowcount:
-            raise StageFailure(False, code="summary_budget_exceeded")
+            raise StageFailure(False, code="plan_unavailable")
         call_key = f"summary:{run.jid}:v{version}:l{level}:n{index}:c1"
         budget.reserve(
             c,

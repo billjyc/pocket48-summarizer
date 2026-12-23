@@ -4,10 +4,8 @@ from ..repository import (
     ACTIVE,
     DAY,
     Problem,
-    check_queue,
     digest,
     encode,
-    limit,
     status,
 )
 from .evidence import PROMPT_DIGEST
@@ -62,13 +60,6 @@ def insert_run(c, job, cfg, prefs, comments, paid, now, base):
         and prior["rank_digest"] == rank_key
     ):
         return False
-    limit(
-        c,
-        ("hl_scan:" if paid else "hl_rank:") + job["owner_id"],
-        now,
-        DAY,
-        2 if paid else 20,
-    )
     c.execute(
         """INSERT INTO mobile_highlight_runs VALUES(?,?,?,NULL,?,?,?,?,?,?,?)""",
         (
@@ -185,7 +176,6 @@ def queue(repo, settings, owner, jid, key, data):
             prefs[key_name].sort()
         if not insert_run(c, job, cfg, prefs, comments, paid, now, base):
             return status(job), 200
-        check_queue(c, owner)
         modules["highlights"] = "pending"
         c.execute(
             """UPDATE mobile_jobs SET state='queued',modules_json=?,revision=revision+1,

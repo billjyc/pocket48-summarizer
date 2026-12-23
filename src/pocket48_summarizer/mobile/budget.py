@@ -1,4 +1,4 @@
-"""Global, persistent, fail-closed CNY budget ledger for mobile ASR and LLM calls.
+"""Per-job, persistent, fail-closed CNY budget ledger for mobile ASR and LLM calls.
 
 Amounts are integer micro-CNY (1 CNY = 1,000,000 micros).
 Every real paid call must reserve its conservative single-call maximum in the same
@@ -160,19 +160,15 @@ def _budget_stage_feature(stage: str | None) -> str | None:
     return None
 
 
-def _grant_budget_cap(
+def _job_budget_cap(
     c,
     job_id: str,
     ledger,
     *,
     settings=None,
     stage: str | None = None,
-) -> int | None:
-    """Resolve and validate the single-task authorization budget cap.
-
-    In multi-grant mode a missing or abnormal grant never silently falls back to
-    the historical cumulative ledger path.
-    """
+) -> int:
+    """Use a fresh cap per job. Honor any narrower historical grant."""
     try:
         present = c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -245,7 +241,7 @@ def _grant_budget_cap(
                 _fail("authorization_scope_mismatch")
             return min(ledger["limit_micros"], MAX_SINGLE_TASK_MICROS)
         _fail("authorization_gate_unavailable")
-    return None
+    return min(ledger["limit_micros"], MAX_SINGLE_TASK_MICROS)
 
 
 def _job_committed(c, job_id: str, exclude_call_id: int | None = None) -> int:
@@ -326,16 +322,8 @@ def reserve(
             "SELECT 1 FROM mobile_budget_calls WHERE call_key = ?", (call_key,)
         ).fetchone():
             _fail("budget_duplicate_call")
-        cap = _grant_budget_cap(c, job_id, row, settings=settings, stage=stage)
-        if cap is not None:
-            # Granted jobs enforce the single-task grant cap, not cumulative spend.
-            if _job_committed(c, job_id) + cost_micros > cap:
-                _fail("budget_exceeded")
-        elif (
-            row["spent_micros"] + row["reserved_micros"] + row["unknown_micros"]
-            + cost_micros
-            > row["limit_micros"]
-        ):
+        cap = _job_budget_cap(c, job_id, row, settings=settings, stage=stage)
+        if _job_committed(c, job_id) + cost_micros > cap:
             _fail("budget_exceeded")
         c.execute(
             """INSERT INTO mobile_budget_calls
@@ -382,7 +370,7 @@ def settle_key(
         if call["state"] != "calling":
             # Idempotent for replay; an already frozen unknown stays frozen.
             row = _check_integrity(c, _budget_row(c), require_ok=False)
-            _grant_budget_cap(
+            _job_budget_cap(
                 c,
                 call["job_id"],
                 row,
@@ -396,25 +384,18 @@ def settle_key(
         new_reserved = row["reserved_micros"] - reserved
         if new_reserved < 0:
             _fail("budget_guard_unavailable")
-        cap = _grant_budget_cap(
+        cap = _job_budget_cap(
             c,
             call["job_id"],
             row,
             settings=settings,
             stage=call["stage"],
         )
-        if cap is not None:
-            job_after = (
-                _job_committed(c, call["job_id"], exclude_call_id=call["id"])
-                + actual_micros
-            )
-            overrun = actual_micros > reserved or job_after > cap
-        else:
-            overrun = (
-                actual_micros > reserved
-                or new_spent + new_reserved + row["unknown_micros"]
-                > row["limit_micros"]
-            )
+        job_after = (
+            _job_committed(c, call["job_id"], exclude_call_id=call["id"])
+            + actual_micros
+        )
+        overrun = actual_micros > reserved or job_after > cap
         guard_state = "fail_closed" if overrun or row["guard_state"] != "ok" else "ok"
         c.execute(
             """UPDATE mobile_budget_calls SET state='settled', actual_micros=?,
@@ -542,8 +523,8 @@ def recover_after_restart(database, now: int) -> None:
         _fail("budget_guard_unavailable")
 
 
-def snapshot(database) -> dict:
-    """Read-only view for tests and operational evidence."""
+def snapshot(database, *, job_id: str | None = None) -> dict:
+    """Global audit totals and headroom for the specified job (default: new job)."""
     with closing(database.connect()) as c:
         row = _budget_row(c)
         calls = [
@@ -552,15 +533,19 @@ def snapshot(database) -> dict:
                 "SELECT stage,call_key,state,reserved_micros,actual_micros FROM mobile_budget_calls ORDER BY id"
             )
         ]
+        available = 0
+        if row:
+            available = min(row["limit_micros"], MAX_SINGLE_TASK_MICROS)
+            if job_id is not None:
+                grant = c.execute(
+                    "SELECT max_budget_micros FROM mobile_authorization_grants WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if grant:
+                    available = min(available, grant[0])
+                available = max(0, available - _job_committed(c, job_id))
     return {
         "ledger": dict(row) if row else None,
         "calls": calls,
-        "available_micros": (
-            row["limit_micros"]
-            - row["spent_micros"]
-            - row["reserved_micros"]
-            - row["unknown_micros"]
-            if row
-            else 0
-        ),
+        "available_micros": available,
     }

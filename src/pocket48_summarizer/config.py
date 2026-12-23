@@ -166,7 +166,7 @@ class Settings(BaseSettings):
     mobile_upload_only_enabled: bool = False
     mobile_oss_verified: bool = False
     mobile_oss_region: str | None = None
-    # Shared ASR + LLM hard budget (CNY). Never configurable above 5 CNY.
+    # Per-job ASR + LLM hard budget (CNY). Never configurable above 5 CNY.
     mobile_budget_cny: float = Field(
         default=5.0, gt=0, le=MAX_MOBILE_BUDGET_CNY
     )

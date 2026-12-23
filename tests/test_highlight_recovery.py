@@ -58,13 +58,13 @@ def test_prior_failed_or_frozen_blocks_are_terminal(checkpoint, frozen):
     db, blocks = checkpoint
     db.execute("UPDATE mobile_highlight_calls SET state=? WHERE block_no=22", (frozen,))
     with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [6000] * 43)
+        prepare(db, ("j", "scan"), blocks)
     assert error.value.code == "highlight_outcome_unknown"
     assert not can_resume(db, "j")
     # Failed attempts are terminal even when unknown blocks are resolved.
     _complete_prior(db, (22,))
     with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [6000] * 43)
+        prepare(db, ("j", "scan"), blocks)
     assert error.value.code == "highlight_invalid"
     assert not can_resume(db, "j")
 
@@ -72,7 +72,7 @@ def test_prior_failed_or_frozen_blocks_are_terminal(checkpoint, frozen):
 def test_only_fresh_blocks_are_eligible_and_done_without_payload_is_terminal(checkpoint):
     db, blocks = checkpoint
     _complete_prior(db)
-    cached, todo = prepare(db, ("j", "scan"), blocks, [6000] * 43)
+    cached, todo = prepare(db, ("j", "scan"), blocks)
     assert len(cached) == 24 and todo == list(range(24, 43))
     assert can_resume(db, "j")
     # A successful call whose payload was lost must never be regenerated.
@@ -80,36 +80,26 @@ def test_only_fresh_blocks_are_eligible_and_done_without_payload_is_terminal(che
         "UPDATE mobile_highlight_blocks SET payload_json=NULL WHERE block_no=0"
     )
     with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [6000] * 43)
+        prepare(db, ("j", "scan"), blocks)
     assert error.value.code == "highlight_invalid"
     assert not can_resume(db, "j")
 
 
-def test_existing_budget_and_input_digests_are_enforced(checkpoint):
+def test_existing_input_digests_are_enforced(checkpoint):
     db, blocks = checkpoint
     _complete_prior(db)
-    with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [64000] * 43)
-    assert error.value.code == "highlight_budget_exceeded"
     blocks[0] = ("changed", {}, set())
     with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [1] * 43)
+        prepare(db, ("j", "scan"), blocks)
     assert error.value.code == "plan_unavailable"
 
 
-def test_job_reserved_tokens_capacity_covers_raised_output_limit(checkpoint):
-    from pocket48_summarizer.mobile.highlights.scan import HIGHLIGHT_MAX_RESERVED_TOKENS
-
+def test_prior_token_estimates_do_not_limit_fresh_blocks(checkpoint):
     db, blocks = checkpoint
     _complete_prior(db)
-    # 24 prior calls * 6000 + 19 fresh calls * 55000 = 1,189,000 <= 1,200,000.
-    cached, todo = prepare(db, ("j", "scan"), blocks, [55000] * 43)
+    db.execute("UPDATE mobile_highlight_calls SET reserved=1200000")
+    cached, todo = prepare(db, ("j", "scan"), blocks)
     assert len(cached) == 24 and todo == list(range(24, 43))
-    # A per-block cost above the raised capacity is still rejected.
-    with pytest.raises(StageFailure) as error:
-        prepare(db, ("j", "scan"), blocks, [64000] * 43)
-    assert error.value.code == "highlight_budget_exceeded"
-    assert HIGHLIGHT_MAX_RESERVED_TOKENS == 1_200_000
 
 
 async def test_dispatch_drains_peers_and_stops_launching_after_failure():
