@@ -5,7 +5,7 @@
 | 交付物 | 使用方式 |
 |---|---|
 | [后端源码基线 OpenAPI](baseline.openapi.json) | 本地隔离目录从 FastAPI 0.141.1 的 app.openapi() 导出，65 条路径，未访问生产环境 |
-| [FastAPI 实际导出的移动端 OpenAPI](mobile-v1.openapi.json) | 相对服务器路径 /api/mobile/v1，共 11 条路径，供 11.2 Mock 联调 |
+| [FastAPI 实际导出的移动端 OpenAPI](mobile-v1.openapi.json) | 相对服务器路径 /api/mobile/v1，共 12 条路径（含 AI-04 按直播 ID 查询），供 11.2 Mock 联调 |
 | [一组关联 JSON](examples.json) | 按 schema 名取值。虚构签名、摘要和格式，仅演示请求及高光失败时如何取回总结 |
 
 ### 当前实现与启用条件

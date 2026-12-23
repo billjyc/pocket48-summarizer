@@ -82,7 +82,7 @@ def test_schema_045_keeps_old_release_queries_compatible(tmp_path):
     try:
         assert connection.execute(
             "SELECT COUNT(*) FROM schema_migrations"
-        ).fetchone()[0] == 46
+        ).fetchone()[0] == 47
     finally:
         connection.close()
 
@@ -215,4 +215,4 @@ def test_rollback_restores_queued_tasks_and_healthz_starts(
         ).fetchone()[0] == "queued"
         assert connection.execute(
             "SELECT COUNT(*) FROM schema_migrations"
-        ).fetchone()[0] == 46
+        ).fetchone()[0] == 47

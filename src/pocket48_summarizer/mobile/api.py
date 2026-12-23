@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, Request, Response
+from fastapi import Depends, FastAPI, Header, Path, Request, Response
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -30,6 +30,7 @@ from .schemas import (
     Failure,
     Grant,
     Login,
+    LiveLookup,
     Profile,
     Result,
     Status,
@@ -413,6 +414,19 @@ def mobile_app(service: MobileService, auth: AuthService):
             repo, service.settings, user, id, key, data
         )
         return result
+
+    @app.get(
+        "/analysis-jobs/by-live/{live_id}",
+        response_model=LiveLookup,
+        response_model_exclude_none=True,
+    )
+    def by_live(
+        live_id: Annotated[
+            str, Path(min_length=1, max_length=128, pattern=r"^[0-9A-Za-z_-]+$")
+        ],
+        user: str = Depends(owner),
+    ):
+        return repo.live_lookup(user, live_id)
 
     @app.get("/analysis-jobs/{id}", response_model=Status)
     def status(id: str, user: str = Depends(owner)):

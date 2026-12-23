@@ -373,6 +373,53 @@
         }
       }
     },
+    "/analysis-jobs/by-live/{live_id}": {
+      "get": {
+        "summary": "By Live",
+        "operationId": "by_live_analysis_jobs_by_live__live_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "live_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[0-9A-Za-z_-]+$",
+              "title": "Live Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveLookup"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/analysis-jobs/{id}": {
       "get": {
         "summary": "Status",
@@ -717,7 +764,7 @@
             "title": "Upload Id"
           },
           "source": {
-            "$ref": "#/components/schemas/Source"
+            "$ref": "#/components/schemas/CreateSource"
           },
           "audio": {
             "$ref": "#/components/schemas/Audio"
@@ -755,6 +802,50 @@
           "options"
         ],
         "title": "Create"
+      },
+      "CreateSource": {
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Id"
+          },
+          "source_fingerprint": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Fingerprint"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Duration Ms"
+          },
+          "live_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[0-9A-Za-z_-]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_id",
+          "source_fingerprint",
+          "duration_ms"
+        ],
+        "title": "CreateSource"
       },
       "Declare": {
         "properties": {
@@ -1081,6 +1172,144 @@
           "text"
         ],
         "title": "Item"
+      },
+      "LiveLookup": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "live_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[0-9A-Za-z_-]+$",
+            "title": "Live Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "not_found",
+              "pending",
+              "completed",
+              "partial_failed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "job_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "queued",
+                  "transcribing",
+                  "normalizing",
+                  "summarizing",
+                  "highlighting",
+                  "completed",
+                  "failed",
+                  "partial_failed",
+                  "cancelling",
+                  "cancelled"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Status"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "result_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Version"
+          },
+          "modules": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Modules"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warnings": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warnings"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Result"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "live_id",
+          "status"
+        ],
+        "title": "LiveLookup"
       },
       "Login": {
         "properties": {
@@ -1468,36 +1697,6 @@
           "mode"
         ],
         "title": "Reuse"
-      },
-      "Source": {
-        "properties": {
-          "source_id": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Source Id"
-          },
-          "source_fingerprint": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Source Fingerprint"
-          },
-          "duration_ms": {
-            "type": "integer",
-            "maximum": 18000000.0,
-            "exclusiveMinimum": 0.0,
-            "title": "Duration Ms"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "source_id",
-          "source_fingerprint",
-          "duration_ms"
-        ],
-        "title": "Source"
       },
       "Status": {
         "properties": {

@@ -17,6 +17,9 @@ MAX_BYTES = 256 * 1024 * 1024
 MAX_BODY = 256 * 1024
 MAX_ITEMS = 2000
 Id = Annotated[str, Field(min_length=1, max_length=128)]
+LiveId = Annotated[
+    str, Field(min_length=1, max_length=128, pattern=r"^[0-9A-Za-z_-]+$")
+]
 Duration = Annotated[int, Field(gt=0, le=MAX_MS)]
 Offset = Annotated[int, Field(ge=-MAX_MS, le=MAX_MS)]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -56,6 +59,10 @@ class Source(Model):
     duration_ms: Duration
 
 
+class CreateSource(Source):
+    live_id: LiveId | None = None
+
+
 class Audio(Model):
     audio_sha256: Digest
     duration_ms: Duration
@@ -88,7 +95,7 @@ class Options(Model):
 class Create(Model):
     schema_version: Literal[1]
     upload_id: Id
-    source: Source
+    source: CreateSource
     audio: Audio
     danmaku: Inline | NoDanmaku = Field(discriminator="mode")
     options: Options
@@ -253,3 +260,39 @@ class Result(Source):
     modules: Modules
     warnings: list[str]
     provenance: Provenance
+
+
+LookupState = Literal[
+    "not_found",
+    "pending",
+    "completed",
+    "partial_failed",
+    "failed",
+    "cancelled",
+]
+JobState = Literal[
+    "queued",
+    "transcribing",
+    "normalizing",
+    "summarizing",
+    "highlighting",
+    "completed",
+    "failed",
+    "partial_failed",
+    "cancelling",
+    "cancelled",
+]
+
+
+class LiveLookup(Model):
+    schema_version: Literal[1]
+    live_id: LiveId
+    status: LookupState
+    job_id: Id | None = None
+    job_status: JobState | None = None
+    revision: int | None = None
+    result_version: int | None = None
+    modules: Modules | None = None
+    warnings: list[str] | None = None
+    error: Error | None = None
+    result: Result | None = None

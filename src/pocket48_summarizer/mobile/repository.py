@@ -8,12 +8,14 @@ import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 
+from pydantic import ValidationError
+
 from ..auth import token_digest
 from ..db import Database
 from ..errors import AppError
 from . import authorization
 from .highlights.recovery import can_resume
-from .schemas import Create, Declare, Inline, Profile
+from .schemas import Create, Declare, Inline, Profile, Result
 from .store import PREFIX
 
 HOUR = 3_600_000
@@ -53,6 +55,44 @@ def required(row):
     if row is None:
         raise Problem(404, "not_found", "资源不存在")
     return row
+
+
+LIVE_RANK = {
+    "queued": 0,
+    "transcribing": 0,
+    "normalizing": 0,
+    "summarizing": 0,
+    "highlighting": 0,
+    "cancelling": 0,
+    "completed": 1,
+    "partial_failed": 2,
+    "failed": 3,
+    "cancelled": 4,
+}
+
+
+def live_state(value):
+    if value in ACTIVE:
+        return "pending"
+    return value
+
+
+def live_jobs(c, owner, live_id):
+    """Jobs for one owner and live ID, newest first (legacy source_id fallback)."""
+    return c.execute(
+        """SELECT * FROM mobile_jobs WHERE owner_id=?
+        AND (live_id=? OR (live_id IS NULL
+            AND json_extract(source_json,'$.source_id') IN (?,?)))
+        ORDER BY created_ms DESC,id DESC""",
+        (owner, live_id, live_id, "replay:" + live_id),
+    ).fetchall()
+
+
+def select_live_job(rows):
+    if not rows:
+        return None
+    # rows are already newest-first; stable sort keeps that order within a rank.
+    return sorted(rows, key=lambda row: LIVE_RANK.get(row["state"], 99))[0]
 
 
 def status(row):
@@ -467,17 +507,52 @@ class MobileRepository:
             not 0 <= x.time_ms + offset < data.source.duration_ms for x in items
         )
         payload = data.model_dump()
+        source = dict(payload["source"])
+        live_id = source.pop("live_id", None)
+        payload["source"] = source
+        if live_id is not None:
+            # Keep legacy payload digests stable when live_id is absent, while
+            # still distinguishing retries that change only the live ID.
+            payload["live_id"] = live_id
         with self.transaction() as c:
             now = self.clock()
             grant_policy = self._gate_policy()
-            old = action(c, owner, "create", key, payload, jid, now)
+            old = c.execute(
+                """SELECT request_digest,resource_id FROM mobile_actions
+                WHERE owner_id=? AND operation='create' AND key=?""",
+                (owner, key),
+            ).fetchone()
             if old:
+                if digest(payload) != old["request_digest"]:
+                    raise Problem(409, "idempotency_conflict", "请求内容已改变")
                 if one_job_gate_enabled:
                     if grant_policy == authorization.GRANT_POLICY:
-                        self._verify_grant_replay(c, owner, old)
+                        self._verify_grant_replay(c, owner, old["resource_id"])
                     else:
-                        _verify_one_job_gate_replay(c, owner, old)
-                return status(self.job(c, owner, old))
+                        _verify_one_job_gate_replay(c, owner, old["resource_id"])
+                return status(self.job(c, owner, old["resource_id"]))
+            if live_id is not None:
+                existing = select_live_job(live_jobs(c, owner, live_id))
+                if existing and (
+                    existing["state"] in ACTIVE
+                    or existing["state"] in ("completed", "partial_failed")
+                ):
+                    # Reuse the existing owner-scoped job without consuming a
+                    # new grant, binding the new upload, or calling providers.
+                    c.execute(
+                        "INSERT INTO mobile_actions VALUES (?,?,?,?,?,?,?)",
+                        (
+                            owner,
+                            "create",
+                            key,
+                            digest(payload),
+                            existing["id"],
+                            now,
+                            now + 91 * DAY,
+                        ),
+                    )
+                    return status(existing)
+            action(c, owner, "create", key, payload, jid, now)
             row = self.upload(c, owner, data.upload_id)
             if row["state"] == "bound":
                 raise Problem(409, "upload_bound", "音频已绑定")
@@ -510,8 +585,8 @@ class MobileRepository:
             )
             c.execute(
                 """INSERT INTO mobile_jobs(id,owner_id,upload_id,source_json,audio_json,
-                options_json,danmaku_offset_ms,state,modules_json,warnings_json,created_ms,updated_ms,next_run_ms)
-                VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
+                options_json,danmaku_offset_ms,state,modules_json,warnings_json,created_ms,updated_ms,next_run_ms,live_id)
+                VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
                 (
                     jid,
                     owner,
@@ -525,6 +600,7 @@ class MobileRepository:
                     now,
                     now,
                     now,
+                    live_id,
                 ),
             )
             c.executemany(
@@ -549,6 +625,59 @@ class MobileRepository:
             if not snapshot:
                 raise Problem(409, "result_not_ready", "结果尚未发布", True)
             return json.loads(snapshot[0])
+
+    def live_lookup(self, owner, live_id):
+        with closing(self.db.connect()) as c:
+            row = select_live_job(live_jobs(c, owner, live_id))
+            if row is None:
+                return {
+                    "schema_version": 1,
+                    "live_id": live_id,
+                    "status": "not_found",
+                }
+            state = live_state(row["state"])
+            current = retry_status(c, row, self.clock())
+            result = {
+                "schema_version": 1,
+                "live_id": live_id,
+                "status": state,
+                "job_id": row["id"],
+                "job_status": row["state"],
+                "revision": row["revision"],
+                "result_version": row["result_version"],
+                "modules": current["modules"],
+                "warnings": current["warnings"],
+                "error": current["error"],
+            }
+            if state == "completed" or (
+                state != "pending" and row["result_version"] > 0
+            ):
+                result["result"] = self._result_snapshot(c, row)
+            return result
+
+    def _result_snapshot(self, c, row):
+        if row["result_version"] <= 0:
+            raise Problem(503, "result_unavailable", "分析结果不可用", False)
+        try:
+            snapshot = c.execute(
+                """SELECT payload_json FROM mobile_results
+                WHERE job_id=? AND result_version=?""",
+                (row["id"], row["result_version"]),
+            ).fetchone()
+            if not snapshot:
+                raise ValueError("missing result")
+            payload = json.loads(snapshot[0])
+            validated = Result.model_validate(payload)
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise Problem(
+                503, "result_unavailable", "分析结果不可用", False
+            ) from exc
+        if (
+            validated.job_id != row["id"]
+            or validated.result_version != row["result_version"]
+        ):
+            raise Problem(503, "result_unavailable", "分析结果不可用", False)
+        return payload
 
     def change(self, owner, jid, key, op):
         with self.transaction() as c:

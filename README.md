@@ -114,7 +114,7 @@ https://h5.48.cn/2019appshare/memberLiveShare/index.html?id=1297967327104274432
 
 ## 移动端分析 API（Phase 11.1–11.4）
 
-移动端接口默认关闭。无 ASR 时可在联调环境单独开放上传，见[直传联调与短回放实测](docs/phase-11.2/README.md)。配置、安全直传限制、OpenAPI 与隔离测试命令见[移动端分析说明](docs/phase-11.1/README.md)。启动时自动执行迁移 038–041。[移动端 ASR 与章节总结](docs/phase-11.3/implementation.md) 通过 MOBILE_ANALYSIS_ENABLED 单独开启，默认关闭。[11.4 高光识别与重新排序](docs/phase-11.4/implementation.md) 由两个独立开关控制，默认关闭。
+移动端接口默认关闭。无 ASR 时可在联调环境单独开放上传，见[直传联调与短回放实测](docs/phase-11.2/README.md)。配置、安全直传限制、OpenAPI 与隔离测试命令见[移动端分析说明](docs/phase-11.1/README.md)。启动时自动执行迁移 038–047。[移动端 ASR 与章节总结](docs/phase-11.3/implementation.md) 通过 MOBILE_ANALYSIS_ENABLED 单独开启，默认关闭。[11.4 高光识别与重新排序](docs/phase-11.4/implementation.md) 由两个独立开关控制，默认关闭。[AI-04 云端历史分析结果持久化与按直播 ID 查询](docs/ai-04/README.md) 见对应说明，接口为 `GET /api/mobile/v1/analysis-jobs/by-live/{live_id}`，创建请求可选携带 `source.live_id`。
 
 ## 本地安装
 
