@@ -62,7 +62,7 @@ def _send_webhook(
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main_locked(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--print-summary", action="store_true")
     parser.add_argument(
@@ -249,7 +249,6 @@ def main(argv: list[str] | None = None) -> int:
             webhook_configured=bool(webhook_url),
             dry_run=False,
             requeue_dead_letters=args.requeue_dead_letters,
-            max_dead_letters=None,
             on_delivered=on_delivered,
             on_failure=on_failure,
             on_not_configured=on_not_configured,
@@ -313,6 +312,35 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    env = os.environ
+    state_dir = Path(
+        env.get("OPS_STATE_DIR", "/var/lib/pocket48-mobile/ops-monitor")
+    )
+    deadman_state_file = Path(
+        env.get("OPS_DEADMAN_STATE_FILE", str(state_dir / "deadman-state.json"))
+    )
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    print_summary = "--print-summary" in raw_argv
+    try:
+        with alert_outbox.state_lock(deadman_state_file):
+            return _main_locked(argv)
+    except OSError:
+        log.error("deadman alert state lock failed; delivery skipped")
+        summary = {
+            "state_error": "persistence_failed",
+            "delivered": 0,
+            "pending": 0,
+            "dead_letters": 0,
+            "external_watchdog": "not_configured_pending_authorization",
+        }
+        if print_summary:
+            print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        else:
+            print("deadman state_error=persistence_failed")
+        return 1
 
 
 if __name__ == "__main__":

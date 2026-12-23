@@ -38,6 +38,15 @@
    - 重复执行人工重投不会重复发送已送达事件；旧事件必须先于同 key 的新事件处理。
 5. **未配置 Webhook**
    - 仅记录 `not_configured`，保留 pending 状态，不视为送达；配置补齐后按顺序重试。
+6. **Dead Letter 完整保留**
+   - 不截断、不静默删除未送达 Dead Letter；保留完整脱敏 payload、`event_id`、`sequence`、`attempts`、`last_error`、`failed_at_ms`/`dead_lettered_ms`。
+   - 只有通过冷却自动重投或人工 `--requeue-dead-letters` 重新处理后，事件才离开 Dead Letter；主监控与 Deadman 统一策略。
+7. **跨进程互斥**
+   - 每个 Outbox 状态文件使用独立锁文件：`<state_file>.lock`（同目录、`0600`，属主与状态文件/状态目录一致；root 手工操作时对齐到服务账户属主）。
+   - 使用 Linux/macOS 支持的 `fcntl.flock(LOCK_EX)`，锁覆盖状态读取、修改、网络投递、死信操作和最终持久化；主监控与 Deadman 使用各自状态文件锁，`--requeue-dead-letters` 共享同一把锁。进程退出或崩溃后内核自动释放锁。
+8. **投递语义**
+   - 系统采用 **At-least-once** 语义，不承诺 Exactly-once；不假设飞书自定义机器人提供服务端幂等能力。
+   - 发送前持久化 `sending`。若飞书已成功响应但在持久化 `delivered` 前进程崩溃，恢复后会再次发送同一 `event_id`；消息正文包含 `事件ID：<event_id>`，供人工识别可能的重复通知。事件不会因崩溃丢失。
 
 ## 3. 状态迁移与兼容性
 

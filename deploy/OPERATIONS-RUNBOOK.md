@@ -92,13 +92,15 @@ sudo -u pocket48 "$R/.venv/bin/python" "$R/scripts/check_mobile_deploy.py" \
 - 同一 key 活跃期间按级别重发间隔去重：P0 15 分钟、P1 60 分钟、P2 240 分钟；条件恢复发送一次 recovery。
 - 主监控与独立 dead-man 共用有序 Outbox（`src/pocket48_summarizer/alert_outbox.py`）：每个事件持久化唯一 `event_id` 与同一告警 key 内单调 `sequence`；同一 key 仅发送最早未处理事件，**FIRING 未送达前 RECOVERY 不会越序发送**，不同告警 key 相互独立；状态明确区分 `pending`/`sending`/`retry_wait`/`delivered`/`dead_letter`。
 - 接收端发送失败进入重试队列：主监控默认 60s 起指数退避（上限 900s、最多 5 次）；dead-man 默认 60s 起指数退避（上限 900s、最多 3 次，`OPS_DEADMAN_RETRY_MAX_SECONDS`/`OPS_DEADMAN_MAX_ATTEMPTS` 可调）。发送前先持久化 `sending` 状态，进程被终止或服务重启后归并为 `retry_wait` 并继续恢复投递；状态写入失败时不发送网络请求。
-- 耗尽最大尝试后事件进入**可恢复** Dead Letter（保留完整脱敏 payload、状态 `dead_letter`，不再伪装成已送达）：默认冷却 3600 秒后自动重新入队重试（`OPS_ALERT_DEAD_LETTER_RETRY_SECONDS` / `OPS_DEADMAN_DEAD_LETTER_RETRY_SECONDS`），仍受指数退避、最大尝试和每 key 顺序保护；接收端恢复后也可由所有者授权执行人工安全重投：
+- 耗尽最大尝试后事件进入**可恢复** Dead Letter（保留完整脱敏 payload、`event_id`、`sequence`、`attempts`、`last_error` 与时间信息，状态 `dead_letter`，不再伪装成已送达）；**不截断、不静默删除**未送达死信（主监控与 Deadman 统一策略）。默认冷却 3600 秒后自动重新入队重试（`OPS_ALERT_DEAD_LETTER_RETRY_SECONDS` / `OPS_DEADMAN_DEAD_LETTER_RETRY_SECONDS`），仍受指数退避、最大尝试和每 key 顺序保护；接收端恢复后也可由所有者授权执行人工安全重投：
   ```bash
   sudo -u pocket48 /opt/pocket48-mobile/releases/<sha>/.venv/bin/pocket48-ops-monitor --requeue-dead-letters
   sudo -u pocket48 /opt/pocket48-mobile/releases/<sha>/.venv/bin/python \
     /opt/pocket48-mobile/releases/<sha>/scripts/ops_deadman.py --requeue-dead-letters
   ```
   人工重投仅跳过死信等待冷却，仍遵守事件顺序、唯一性、最大尝试与脱敏；已送达事件不会因重复执行而再次发送。
+- 跨进程互斥：主监控状态 `state.json` 与 Deadman 状态 `deadman-state.json` 各自使用同目录锁文件 `<state_file>.lock`（`0600`，定期服务与手动 `--requeue-dead-letters` 共用同一 `fcntl.flock` 排他锁）；覆盖读取、修改、发送、死信处理与最终持久化，进程异常退出后由内核自动释放。root 手工操作时锁文件属主自动对齐到状态文件/状态目录属主，避免阻塞 `pocket48` 服务账户。
+- **投递语义为 At-least-once，不是 Exactly-once**：不假设飞书自定义机器人提供商端幂等能力。飞书已返回成功但本地尚未持久化 `delivered` 时若进程崩溃，重启后会再次发送同一事件；消息正文包含 `事件ID：<event_id>` 用于人工识别重复通知。事件不会因崩溃丢失。
 - 未配置 webhook 仅写 journald 并标 `not_configured`，保留 pending 等待配置完成，**不视为生产送达**。
 - 告警状态文件（`state.json` / `deadman-state.json`）向后兼容旧版字段，加载时自动补齐 `outbox_version=2`、`event_id`、`sequence`、`status`；旧死信记录保留为历史归档。该修复**不修改 SQLite Schema，无需数据库 Migration**。
 - payload 仅固定字段（key/severity/title/message/runbook/value/threshold/timestamp/owner）；消息/状态/日志经 `logsafe.scrub` 脱敏。

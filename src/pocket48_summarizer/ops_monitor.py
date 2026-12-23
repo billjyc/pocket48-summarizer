@@ -2216,7 +2216,6 @@ class OpsMonitor:
             webhook_configured=bool(config.webhook_url),
             dry_run=config.dry_run,
             requeue_dead_letters=requeue_dead_letters,
-            max_dead_letters=50,
             on_delivered=on_delivered,
             on_failure=on_failure,
             on_not_configured=on_not_configured,
@@ -2389,6 +2388,14 @@ class OpsMonitor:
                 del entries[key]
 
     def run_once(
+        self, *, requeue_dead_letters: bool = False
+    ) -> dict[str, Any]:
+        with alert_outbox.state_lock(self.state_file):
+            return self._run_once_locked(
+                requeue_dead_letters=requeue_dead_letters
+            )
+
+    def _run_once_locked(
         self, *, requeue_dead_letters: bool = False
     ) -> dict[str, Any]:
         started = time.perf_counter()

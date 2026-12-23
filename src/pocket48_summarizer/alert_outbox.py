@@ -18,7 +18,11 @@ so FIRING/RECOVERY events share one state machine:
 
 from __future__ import annotations
 
-from typing import Any, Callable
+import contextlib
+import fcntl
+import os
+from pathlib import Path
+from typing import Any, Callable, Iterator
 
 OUTBOX_VERSION = 2
 STATE_PENDING = "pending"
@@ -33,6 +37,45 @@ OUTBOX_STATES = (
     STATE_DELIVERED,
     STATE_DEAD_LETTER,
 )
+
+
+@contextlib.contextmanager
+def state_lock(state_file: Path) -> Iterator[Path]:
+    """Cross-process exclusive lock for one alert outbox state file.
+
+    Lock file is ``<state_file>.lock`` in the same directory (mode 0600).
+    ``fcntl.flock`` is automatically released by the kernel when the process
+    exits or crashes, so a killed timer/manual command cannot leave a stale
+    lock. If a root operator creates the lock for a service-owned state file,
+    ownership is aligned with the state file/parent so the service account can
+    still acquire it later.
+    """
+
+    state_file = Path(state_file)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    descriptor = os.open(
+        lock_path, os.O_RDWR | os.O_CREAT, 0o600
+    )
+    try:
+        if os.geteuid() == 0:
+            target = state_file if state_file.exists() else state_file.parent
+            with contextlib.suppress(OSError):
+                target_stat = target.stat()
+                lock_stat = os.fstat(descriptor)
+                if lock_stat.st_uid == 0 and target_stat.st_uid != 0:
+                    os.fchown(
+                        descriptor, target_stat.st_uid, target_stat.st_gid
+                    )
+            with contextlib.suppress(OSError):
+                os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield lock_path
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(descriptor)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -226,6 +269,9 @@ def normalize_outbox(
             "event_id"
         ):
             item["event_id"] = f"{key}:{seq}:{item['event']}"
+        payload = item.get("payload")
+        if isinstance(payload, dict):
+            payload.setdefault("event_id", item["event_id"])
     state["outbox_sequences"] = sequences
     state["outbox_version"] = OUTBOX_VERSION
 
@@ -267,8 +313,12 @@ def create_event(
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     sequence = allocate_sequence(state, key)
+    event_id = f"{key}:{sequence}:{event}"
+    event_payload = dict(payload) if isinstance(payload, dict) else payload
+    if isinstance(event_payload, dict):
+        event_payload["event_id"] = event_id
     item: dict[str, Any] = {
-        "event_id": f"{key}:{sequence}:{event}",
+        "event_id": event_id,
         "key": key,
         "event": event,
         "sequence": sequence,
@@ -276,7 +326,7 @@ def create_event(
             now_ms if first_seen_ms is None else int(first_seen_ms)
         ),
         "status": STATE_PENDING,
-        "payload": payload,
+        "payload": event_payload,
         "attempts": 0,
         "created_ms": int(now_ms),
         "next_attempt_ms": int(now_ms),
@@ -403,7 +453,6 @@ def dispatch_outbox(
     webhook_configured: bool = True,
     dry_run: bool = False,
     requeue_dead_letters: bool = False,
-    max_dead_letters: int | None = 50,
     on_delivered: Callable[[dict[str, Any], int], None] | None = None,
     on_failure: Callable[
         [dict[str, Any], str, int, bool], None
@@ -532,9 +581,10 @@ def dispatch_outbox(
         dead["recoverable"] = isinstance(payload, dict)
         if isinstance(payload, dict):
             dead["severity"] = payload.get("severity")
+        # Never silently drop an undelivered event from the dead-letter set.
+        # Dead letters are removed only after explicit/automatic requeue and
+        # successful delivery or operator reconciliation.
         dead_letters.append(dead)
-        if max_dead_letters is not None and len(dead_letters) > max_dead_letters:
-            del dead_letters[: len(dead_letters) - max_dead_letters]
 
     for key in keys:
         # A key with a recoverable dead letter is blocked until that older

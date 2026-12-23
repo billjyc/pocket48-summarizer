@@ -5,13 +5,14 @@ import json
 import os
 import subprocess
 import sys
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from pocket48_summarizer import alert_outbox
+from pocket48_summarizer import alert_notify, alert_outbox
 from pocket48_summarizer.ops_monitor import Alert, OpsConfig, OpsMonitor, _save_state
 
 ROOT = Path(__file__).parents[1]
@@ -22,6 +23,7 @@ class MockReceiver:
     def __init__(self) -> None:
         self.status = 200
         self.body = json.dumps({"code": 0, "msg": "success"}).encode()
+        self.delay = 0.0
         self.requests: list[dict] = []
         self.lock = threading.Lock()
         outer = self
@@ -40,6 +42,8 @@ class MockReceiver:
                             "response_body": outer.body,
                         }
                     )
+                if outer.delay:
+                    time.sleep(outer.delay)
                 self.send_response(outer.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(outer.body)))
@@ -940,6 +944,338 @@ def test_deadman_firing_then_recovery_order_across_restart(
         ("firing", "monitor_stopped"),
         ("recovery", "monitor_stopped"),
     ]
+
+
+def test_dead_letter_exceeding_old_limit_is_never_dropped():
+    state = _state()
+    pending = state["pending"]
+    dead = state["dead_letters"]
+    for index in range(60):
+        pending.append(_event(state, f"key_{index:02d}", "firing"))
+
+    def fail(payload):
+        return False, f"error_{payload['key']}"
+
+    result = alert_outbox.dispatch_outbox(
+        pending,
+        dead,
+        now_ms=T0,
+        sender=fail,
+        persist=None,
+        max_attempts=1,
+        retry_base_seconds=0,
+        retry_max_seconds=900,
+    )
+    assert result["dead_letters"] == 60
+    assert pending == []
+    assert len(dead) == 60
+    keys = {item["key"] for item in dead}
+    assert keys == {f"key_{index:02d}" for index in range(60)}
+    for item in dead:
+        assert item["status"] == alert_outbox.STATE_DEAD_LETTER
+        assert item["recoverable"] is True
+        assert item["payload"]["key"] == item["key"]
+        assert item["payload"]["event_id"] == item["event_id"]
+        assert isinstance(item["sequence"], int) and item["sequence"] > 0
+        assert item["attempts"] == 1
+        assert item["last_error"].startswith("error_")
+        assert isinstance(item["failed_at_ms"], int)
+        assert isinstance(item["dead_lettered_ms"], int)
+
+
+def test_monitor_keeps_all_dead_letters_beyond_50(tmp_path):
+    clock[0] = T0
+    dead_keys = [f"key_{index:02d}" for index in range(55)]
+
+    def sender(payload):
+        return False, f"error_{payload['key']}"
+
+    monitor = _monitor(tmp_path, sender, alert_max_attempts=1)
+    monitor._collect_all = lambda *_args: [
+        Alert(
+            key=key,
+            severity="P1",
+            title="告警",
+            message="down",
+        )
+        for key in dead_keys
+    ]
+    summary = monitor.run_once()
+    assert summary["dead_letters"] == 55
+    state = json.loads(
+        (Path(tmp_path) / "state" / "state.json").read_text(encoding="utf-8")
+    )
+    assert len(state["dead_letters"]) == 55
+    assert {item["key"] for item in state["dead_letters"]} == set(dead_keys)
+
+
+def test_state_lock_is_cross_process_and_releases_after_crash(tmp_path):
+    state_file = tmp_path / "state.json"
+    marker = tmp_path / "locked"
+    hold_script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "from pocket48_summarizer import alert_outbox\n"
+        f"with alert_outbox.state_lock(Path({str(state_file)!r})):\n"
+        f"    Path({str(marker)!r}).write_text('locked', encoding='utf-8')\n"
+        "    time.sleep(0.6)\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", hold_script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.time() + 5
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.01)
+    assert marker.exists()
+    started = time.monotonic()
+    with alert_outbox.state_lock(state_file):
+        elapsed = time.monotonic() - started
+    child.wait(timeout=5)
+    assert child.returncode == 0
+    assert elapsed >= 0.3
+    lock_file = state_file.with_name(state_file.name + ".lock")
+    assert lock_file.exists()
+    assert lock_file.stat().st_mode & 0o777 == 0o600
+
+    crash_script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "from pocket48_summarizer import alert_outbox\n"
+        f"with alert_outbox.state_lock(Path({str(state_file)!r})):\n"
+        "    os._exit(77)\n"
+    )
+    crashed = subprocess.run(
+        [sys.executable, "-c", crash_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert crashed.returncode == 77
+    with alert_outbox.state_lock(state_file):
+        pass
+
+
+def _deadman_command(env: dict[str, str], *extra_args: str) -> list[str]:
+    return [
+        sys.executable,
+        str(ROOT / "scripts" / "ops_deadman.py"),
+        "--print-summary",
+        *extra_args,
+    ]
+
+
+def test_deadman_concurrent_timer_and_manual_requeue_no_duplicate(
+    tmp_path, receiver
+):
+    env, _ = _deadman_env(tmp_path, receiver)
+    receiver.body = json.dumps({"code": 19001}).encode()
+    assert _run_deadman(env).returncode == 0
+    assert _run_deadman(env).returncode == 0
+    state_path = Path(env["OPS_DEADMAN_STATE_FILE"])
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert len(state["dead_letters"]) == 1
+
+    env = {**env, "OPS_DEADMAN_DEAD_LETTER_RETRY_SECONDS": "0"}
+    receiver.body = json.dumps({"code": 0}).encode()
+    receiver.delay = 0.4
+    proc_timer = subprocess.Popen(
+        _deadman_command(env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, **env},
+    )
+    proc_manual = subprocess.Popen(
+        _deadman_command(env, "--requeue-dead-letters"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, **env},
+    )
+    timer_out, timer_err = proc_timer.communicate(timeout=15)
+    manual_out, manual_err = proc_manual.communicate(timeout=15)
+    assert proc_timer.returncode == 0, timer_err
+    assert proc_manual.returncode == 0, manual_err
+    delivered = json.loads(timer_out)["delivered"] + json.loads(
+        manual_out
+    )["delivered"]
+    assert delivered == 1
+    assert receiver.events() == [("firing", "monitor_stopped")]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["pending"] == []
+    assert state["dead_letters"] == []
+    assert state["outbox_sequences"]["monitor_stopped"] >= 1
+    assert state["last_notified_ms"] is not None
+
+
+def test_monitor_concurrent_processes_do_not_duplicate_or_regress_state(
+    tmp_path,
+):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    count_file = tmp_path / "deliveries.txt"
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "from pocket48_summarizer.ops_monitor import Alert, OpsConfig, OpsMonitor\n"
+        f"state_dir = {str(state_dir)!r}\n"
+        f"count_file = {str(count_file)!r}\n"
+        f"clock = {T0!r}\n"
+        "monitor = OpsMonitor(\n"
+        "    OpsConfig(state_dir=state_dir, webhook_url='http://127.0.0.1:1/hook'),\n"
+        "    clock_ms=lambda: clock,\n"
+        ")\n"
+        "monitor._collect_all = lambda *_a: [Alert(key='api_unavailable', "
+        "severity='P1', title='API', message='down')]\n"
+        "def sender(payload):\n"
+        "    with open(count_file, 'a', encoding='utf-8') as handle:\n"
+        "        handle.write(payload['event_id'] + '\\n')\n"
+        "    time.sleep(0.4)\n"
+        "    return True, ''\n"
+        "monitor._sender = sender\n"
+        "monitor.run_once()\n"
+    )
+    first = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    second = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _, first_err = first.communicate(timeout=15)
+    _, second_err = second.communicate(timeout=15)
+    assert first.returncode == 0, first_err
+    assert second.returncode == 0, second_err
+    lines = count_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    state = json.loads(
+        (state_dir / "state.json").read_text(encoding="utf-8")
+    )
+    assert state["pending_notifications"] == []
+    entry = state["alerts"]["api_unavailable"]
+    assert entry["delivery_state"] == "delivered"
+    assert entry["firing_sequence"] == 1
+    assert state["outbox_sequences"]["api_unavailable"] == 1
+
+
+def test_outbox_crash_after_success_before_delivered_is_at_least_once():
+    state = _state()
+    pending = state["pending"]
+    dead = state["dead_letters"]
+    pending.append(_event(state, "api_unavailable", "firing"))
+    disk: dict = {}
+    save_calls = 0
+    sent: list[dict] = []
+
+    def persist():
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 2:
+            raise KeyboardInterrupt
+        disk.clear()
+        disk.update(
+            json.loads(
+                json.dumps(
+                    {"pending": pending, "dead_letters": dead}
+                )
+            )
+        )
+
+    def ok(payload):
+        sent.append(payload)
+        return True, ""
+
+    with pytest.raises(KeyboardInterrupt):
+        alert_outbox.dispatch_outbox(
+            pending,
+            dead,
+            now_ms=T0,
+            sender=ok,
+            persist=persist,
+            max_attempts=3,
+            retry_base_seconds=60,
+            retry_max_seconds=900,
+        )
+    assert len(sent) == 1
+    assert disk["pending"][0]["status"] == alert_outbox.STATE_SENDING
+    first_event_id = sent[0]["event_id"]
+    assert first_event_id
+
+    # The receiver succeeded, but delivered was not persisted: restart is
+    # At-least-once and resends the same stable event_id (no data loss).
+    restart = copy.deepcopy(disk)
+    alert_outbox.normalize_outbox(
+        restart, "pending", "dead_letters", T0 + 60_000
+    )
+    assert restart["pending"][0]["status"] == alert_outbox.STATE_RETRY_WAIT
+    resent: list[dict] = []
+
+    def ok_again(payload):
+        resent.append(payload)
+        return True, ""
+
+    result = alert_outbox.dispatch_outbox(
+        restart["pending"],
+        restart["dead_letters"],
+        now_ms=T0 + 60_000,
+        sender=ok_again,
+        persist=None,
+        max_attempts=3,
+        retry_base_seconds=60,
+        retry_max_seconds=900,
+    )
+    assert result["delivered"][0]["event"] == "firing"
+    assert len(resent) == 1
+    assert resent[0]["event_id"] == first_event_id
+    assert restart["pending"] == []
+
+
+def test_outbox_pending_event_survives_crash_before_send():
+    state = _state()
+    state["pending"].append(_event(state, "api_unavailable", "recovery"))
+    disk = json.loads(json.dumps(state))
+    # Restart before any network attempt: pending event must remain sendable.
+    alert_outbox.normalize_outbox(disk, "pending", "dead_letters", T0 + 10)
+    sent = []
+
+    def ok(payload):
+        sent.append(payload)
+        return True, ""
+
+    result = alert_outbox.dispatch_outbox(
+        disk["pending"],
+        disk["dead_letters"],
+        now_ms=T0 + 10,
+        sender=ok,
+        persist=None,
+        max_attempts=3,
+        retry_base_seconds=60,
+        retry_max_seconds=900,
+    )
+    assert result["delivered"][0]["event"] == "recovery"
+    assert len(sent) == 1
+    assert sent[0]["event_id"].endswith(":recovery")
+
+
+def test_feishu_message_includes_event_id_for_duplicate_triage():
+    text = alert_notify.format_feishu_text(
+        _event(
+            _state(), "api_unavailable", "firing"
+        )["payload"]
+    )
+    assert "Pocket48" in text
+    assert "事件ID：api_unavailable:1:firing" in text
 
 
 def test_deadman_state_persistence_failure_does_not_send(tmp_path, receiver):
