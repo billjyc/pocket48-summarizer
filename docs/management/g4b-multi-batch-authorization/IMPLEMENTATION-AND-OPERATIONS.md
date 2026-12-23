@@ -59,7 +59,7 @@
 
 状态机：`available -> consumed`（与任务创建同事务、不可逆）、`available -> revoked`（管理员撤销，不可逆）、`available -> expired`（过期，不可逆；由新批次发放或有效状态判断体现）。
 
-- **发放（FIX-01/FIX-05）**：仅通过 `scripts/mobile_authorize.py issue --confirm`。校验操作人、授权依据、范围（`analysis` 必选，`highlight_reanalysis` 需先包含 `highlights`）、`max_budget_micros`（`0 < x <= ¥5` 且 `<=` 权威账本 `limit_micros`）、有效期（`>0` 且 `<=366 天`）、幂等键（同幂等键 + 相同请求参数含 `validity_ms` 返回原批次且不延长有效期；不同范围/预算/依据/有效期均明确冲突）；`restore-safety-gate` 生效、账本异常或 `unknown_micros>0` 一律拒绝；同一时刻仅允许一个可用批次；存在未完成任务、有效 Worker lease、未释放预算预占或 `calling` 调用时禁止发放新批次；过期旧批次在发放新批次时转为 `expired` 并写审计事件。签发在 `BEGIN IMMEDIATE` 写事务内重新校验全部关键条件。CLI dry-run 对同幂等键同参数明确返回 `replay=true`、`would_create=false`、`existing_grant_id`，不因已有可用授权或活跃任务产生误导性阻塞；不同参数明确 `issue_key_conflict`；新授权发放的全部门禁保持不变。
+- **发放（FIX-01/FIX-05/P2-01）**：仅通过 `scripts/mobile_authorize.py issue --confirm` 或核心 `issue_grant()`。校验顺序：请求参数 → 恢复安全门禁（含合法幂等重放优先阻断）→ `BEGIN IMMEDIATE` → 迁移/结构检查 → 已有幂等键检查与合法重放/冲突判定 → **新授权策略检查（仅 `g4b-multi-grant-v2` 允许创建；v1 或其他策略拒绝 `policy_mismatch`）** → 预算与并发安全检查 → 创建授权与审计事件 → 原子提交。校验操作人、授权依据、范围（`analysis` 必选，`highlight_reanalysis` 需先包含 `highlights`）、`max_budget_micros`（`0 < x <= ¥5` 且 `<=` 权威账本 `limit_micros`）、有效期（`>0` 且 `<=366 天`）、幂等键（同幂等键 + 相同请求参数含 `validity_ms` 返回原批次且不延长有效期；不同范围/预算/依据/有效期均明确冲突）；`restore-safety-gate` 生效、账本异常或 `unknown_micros>0` 一律拒绝；同一时刻仅允许一个可用批次；存在未完成任务、有效 Worker lease、未释放预算预占或 `calling` 调用时禁止发放新批次；过期旧批次在发放新批次时转为 `expired` 并写审计事件。CLI dry-run 对同幂等键同参数明确返回 `replay=true`、`would_create=false`、`existing_grant_id`，不因已有可用授权、活跃任务或策略切换产生误导性阻塞；不同参数明确 `issue_key_conflict`；新授权发放的全部门禁保持不变。
 - **消费（FIX-01）**：`POST /api/mobile/v1/analysis-jobs` 在 `BEGIN IMMEDIATE` 事务内：幂等重放校验（保留已消费历史任务的幂等重放）；校验上传/音频；`consume_grant()` 校验迁移就绪、恢复门禁、预算门禁、不存在未完成任务/Worker lease/未结算付费调用、唯一可用批次、generation 为最新、未过期、请求范围（`options.highlights`）被授权范围覆盖；条件更新为 `consumed` 并写 `consumed` 事件；随后执行队列限制并插入 Job/绑定上传/幂等记录。任一步失败事务整体回滚，授权恢复可用。
 - **重放（FIX-01/FIX-06）**：相同 `Idempotency-Key` + 同 payload 返回原 Job，并校验 grant 确为同一 Job、owner 一致且 Job 存在；v1 历史任务/迁移后消费任务均可重放；不同 payload 仍为 `409 idempotency_conflict`。
 - **撤销**：仅 `available` 且未过期批次可撤销；同操作人同原因重复撤销幂等返回；已消费/已过期/其他撤销请求拒绝。
@@ -106,6 +106,7 @@
 - 修改 `scripts/rollback_mobile_release.py`（Migration 046 不可回退提示与故障隔离指引）
 - 修改 `src/pocket48_summarizer/ops_monitor.py`（多批次策略下不把累计费用与单任务额度比值误报为累计预算告警）
 - 修改 `scripts/mobile_authorize.py`（只读预检 dry-run、稳定幂等有效期语义）
+- 修改 `src/pocket48_summarizer/mobile/authorization.py`（P2-01：`issue_grant()` 写事务内策略校验顺序与幂等重放一致；preflight 新授权/重放/冲突阻塞语义对齐）
 - 修改 `deploy/README.md`、`deploy/mobile-integration.env.example`、`.github/workflows/ci.yml`、`.github/ci/smoke-tests.txt`、`.github/ci/g4b-authorization-tests.txt`
 - 修改迁移相关既有测试断言（迁移总数 45→46）：`tests/test_db.py`、`tests/test_test_isolation.py`、`tests/test_mobile_worker_cli.py`、`tests/test_rollback_ops.py`、`tests/test_backup_restore.py`
 - 修改/新增回归测试：`tests/test_mobile_authorization_grants.py`、`tests/test_review_fix_mobile_ops.py`
@@ -120,7 +121,7 @@
 bash -c 'mapfile -t tests < <(grep -v "^[[:space:]]*#" .github/ci/g4b-authorization-tests.txt | sed "/^[[:space:]]*$/d"); .venv/bin/python -m pytest -q "${tests[@]}"'
 ```
 
-本地全量回归（`pytest -q`）：**972 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **43 passed**，覆盖 FIX-01～FIX-06 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、CLI 只读预检与幂等重放/冲突（合法重放返回已有授权且不产生误导性阻塞）、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
+本地全量回归（`pytest -q`）：**974 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **45 passed**，覆盖 FIX-01～FIX-06 与 P2-01 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、正式发放与 dry-run 策略一致性（v1 拒绝 policy_mismatch、v2 创建成功、策略切换合法重放、恢复门禁优先阻断重放、拒绝前后无副作用）、CLI 只读预检与幂等重放/冲突、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
 
 GitHub Actions 实测（PR #19）：
 
@@ -240,7 +241,7 @@ python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env statu
 集中验收结论：
 
 - P0-01（累计 ¥20 预算硬门禁）按负责人口径撤销，系统不设全局累计预算上限；保留 `MAX_MOBILE_BUDGET_CNY=5.0` 与单任务 ¥5 上限。
-- 所有 P1（FIX-01～FIX-04）已关闭；P2（FIX-05、FIX-06）已在本轮解决。
+- 所有 P1（FIX-01～FIX-04）已关闭；P2（FIX-05、FIX-06）已在本轮解决；最终 P2-01（`issue_grant()` 写事务内补齐 `g4b-multi-grant-v2` 策略校验，拒绝 v1/异常策略发放新授权同时保留已有合法幂等重放）已关闭。
 - PR #19 的 GitHub Actions 实际测试结果、commit SHA、Run ID 与日志链接以 PR 页面和最终验收报告为准（不将本地结果冒充 CI 实测结果）。
 - 尚未解决风险：当前不存在包含 Migration 046 的旧应用 Release，因此迁移后无法版本回退到生产基线 `e41617...`，只能通过付费关闭/撤销批次/前向修复隔离恢复；`mobile_prod_preflight.py` 的付费门禁关闭基线检查在授权窗口内会按设计报告 `paid_gate_enabled:*`。
 - 建议：在 GitHub Actions 完整相关回归与独立代码复审通过后合并；不自动合并、不自动部署、不自动发放生产授权。

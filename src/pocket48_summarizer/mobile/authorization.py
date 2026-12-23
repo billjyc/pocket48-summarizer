@@ -578,6 +578,12 @@ def issue_grant(
                 result = _grant_dict(existing, now)
                 result["created"] = False
                 return result
+            if settings.mobile_authorization_policy != GRANT_POLICY:
+                raise GrantRefused(
+                    409,
+                    "policy_mismatch",
+                    "授权策略不匹配，仅 g4b-multi-grant-v2 可创建新授权批次",
+                )
             failure = budget.submission_gate(c, settings)
             if failure == "budget_unknown_present":
                 raise GrantRefused(
@@ -799,14 +805,14 @@ def preflight_issue(
             except GrantRefused:
                 blockers = ["active_job_in_progress"]
                 checks["database_consistent"] = False
-                if not replay:
+                if existing is None:
                     blocking.append("authorization_gate_unavailable")
             checks["no_active_jobs"] = "active_job" not in blockers
             checks["no_active_worker_lease"] = "active_worker_lease" not in blockers
             checks["no_unsettled_calls_or_reservations"] = (
                 "unsettled_budget_calls" not in blockers
             )
-            if not replay:
+            if existing is None:
                 if "active_job" in blockers or "active_worker_lease" in blockers:
                     blocking.append("active_job_in_progress")
                 if "unsettled_budget_calls" in blockers:
@@ -820,7 +826,7 @@ def preflight_issue(
                 ).fetchone()
                 if available is not None:
                     checks["no_available_grant"] = False
-                    if not replay:
+                    if existing is None:
                         blocking.append("authorization_already_available")
             if has_table("mobile_budget"):
                 ledger = connection.execute(
@@ -831,20 +837,20 @@ def preflight_issue(
                 if failure == "budget_unknown_present":
                     checks["budget_guard_ok"] = True
                     checks["no_unknown_costs"] = False
-                    if not replay:
+                    if existing is None:
                         blocking.append("budget_unknown_present")
                 elif failure is not None:
                     checks["budget_guard_ok"] = False
                     checks["no_unknown_costs"] = (
                         ledger is None or ledger["unknown_micros"] == 0
                     )
-                    if not replay:
+                    if existing is None:
                         blocking.append(failure)
                 else:
                     checks["budget_guard_ok"] = True
                     checks["no_unknown_costs"] = True
                 if ledger is None:
-                    if not replay:
+                    if existing is None:
                         blocking.append("budget_guard_unavailable")
                     checks["ledger_limit_covers_grant"] = False
                 else:
@@ -852,14 +858,14 @@ def preflight_issue(
                         max_budget_micros
                         <= min(ledger["limit_micros"], MAX_GRANT_BUDGET_MICROS)
                     )
-                    if not checks["ledger_limit_covers_grant"] and not replay:
+                    if not checks["ledger_limit_covers_grant"] and existing is None:
                         blocking.append("grant_budget_exceeds_ledger")
             else:
                 checks["budget_ledger_present"] = False
                 checks["budget_guard_ok"] = False
                 checks["no_unknown_costs"] = False
                 checks["ledger_limit_covers_grant"] = False
-                if not replay:
+                if existing is None:
                     blocking.append("budget_guard_unavailable")
         except sqlite3.Error:
             checks["database_accessible"] = False
@@ -867,7 +873,7 @@ def preflight_issue(
         finally:
             if connection is not None:
                 connection.close()
-    if not checks["authorization_policy"] and not replay:
+    if not checks["authorization_policy"] and existing is None:
         blocking.append("policy_mismatch")
     blocking = sorted(set(blocking))
     if replay:

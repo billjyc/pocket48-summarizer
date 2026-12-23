@@ -1578,7 +1578,7 @@ async def test_worker_restart_does_not_reset_single_task_budget(tmp_path):
 # --- FIX-05: CLI preflight and idempotency semantics ----------------------
 
 
-def _cli_env(tmp_path, monkeypatch):
+def _cli_env(tmp_path, monkeypatch, *, policy="g4b-multi-grant-v2"):
     data_dir = tmp_path / "data"
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("DATABASE_NAME", "cli.sqlite3")
@@ -1590,7 +1590,7 @@ def _cli_env(tmp_path, monkeypatch):
                 f"DATA_DIR={data_dir}",
                 "DATABASE_NAME=cli.sqlite3",
                 "MOBILE_SINGLE_JOB_GATE_ENABLED=true",
-                "MOBILE_AUTHORIZATION_POLICY=g4b-multi-grant-v2",
+                f"MOBILE_AUTHORIZATION_POLICY={policy}",
                 "MOBILE_BUDGET_CNY=5",
                 "AUTH_REQUIRED=true",
             ]
@@ -1943,6 +1943,206 @@ async def test_preflight_and_issue_idempotency_semantics(tmp_path):
         assert migration["ok"] is False
         assert "migration_incomplete" in migration["blocking"]
         assert migration["checks"]["migration_applied"] is False
+
+
+def test_cli_issue_confirm_rejects_v1_policy_without_side_effects(
+    tmp_path, capsys, monkeypatch
+):
+    cli = _load_cli()
+    env_file, _settings, database = _cli_env(
+        tmp_path, monkeypatch, policy="g4b-one-job-v1"
+    )
+    before_grants = grant_status(database)
+    before_budget = budget.snapshot(database)
+    issue_args = [
+        "--env-file",
+        str(env_file),
+        "issue",
+        "--scope",
+        "analysis,highlights",
+        "--max-budget-cny",
+        "5",
+        "--authorization-reference",
+        "CHANGE-V1-DENIED",
+        "--operator",
+        "owner",
+        "--expires-in-hours",
+        "24",
+        "--idempotency-key",
+        "cli-v1-denied",
+    ]
+    dry = cli.main(issue_args)
+    dry_output = json.loads(capsys.readouterr().out)
+    assert dry == 2
+    assert dry_output["ok"] is False
+    assert "policy_mismatch" in dry_output["blocking"]
+    assert dry_output["would_create"] is True
+    assert cli.main(issue_args + ["--confirm"]) == 2
+    error = capsys.readouterr().err
+    assert "policy_mismatch" in error
+    assert grant_status(database) == before_grants
+    assert budget.snapshot(database) == before_budget
+
+
+async def test_issue_grant_enforces_policy_and_preserves_idempotent_replay(tmp_path):
+    async with mobile_app(tmp_path / "v1", policy="g4b-one-job-v1") as (
+        _,
+        _service,
+        settings,
+        database,
+        _,
+        _,
+    ):
+        before_grants = grant_status(database)
+        before_budget = budget.snapshot(database)
+        now = authorization.now_ms()
+        preflight = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + HOUR,
+            issue_key="v1-new",
+            at_ms=now,
+            restore_gate=False,
+        )
+        assert preflight["ok"] is False
+        assert preflight["would_create"] is True
+        assert preflight["blocking"] == ["policy_mismatch"]
+        with pytest.raises(GrantRefused) as exc:
+            issue(database, settings, key="v1-new", at_ms=now, expires_ms=now + HOUR)
+        assert exc.value.code == "policy_mismatch"
+        assert grant_status(database) == before_grants
+        assert budget.snapshot(database) == before_budget
+
+        gate = Path(settings.data_dir) / GATE_FILENAME
+        gate.write_text('{"version":1}', encoding="utf-8")
+        with pytest.raises(GrantRefused) as exc:
+            issue(database, settings, key="v1-gated", at_ms=now, expires_ms=now + HOUR)
+        assert exc.value.code == "restore_safety_gate"
+        gate.unlink()
+        assert grant_status(database) == before_grants
+        assert budget.snapshot(database) == before_budget
+
+    async with mobile_app(tmp_path / "v2", policy="g4b-multi-grant-v2") as (
+        _,
+        _service,
+        settings,
+        database,
+        _,
+        _,
+    ):
+        now = authorization.now_ms()
+        preflight_new = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + HOUR,
+            issue_key="policy-replay",
+            at_ms=now,
+            restore_gate=False,
+        )
+        assert preflight_new["ok"] is True
+        assert preflight_new["would_create"] is True
+        created = issue(
+            database, settings, key="policy-replay", at_ms=now, expires_ms=now + HOUR
+        )
+        assert created["created"] is True
+        rows_before = rows(database, "SELECT * FROM mobile_authorization_grants")
+        events_before = rows(database, "SELECT * FROM mobile_authorization_events")
+
+        # Policy switch does not break read-only idempotent replay of an existing grant.
+        settings.mobile_authorization_policy = "g4b-one-job-v1"
+        replay = issue(
+            database,
+            settings,
+            key="policy-replay",
+            at_ms=now + 60_000,
+            expires_ms=now + 60_000 + HOUR,
+        )
+        assert replay["created"] is False
+        assert replay["grant_id"] == created["grant_id"]
+        assert replay["expires_ms"] == created["expires_ms"]
+        assert rows(database, "SELECT * FROM mobile_authorization_grants") == rows_before
+        assert rows(database, "SELECT * FROM mobile_authorization_events") == events_before
+        replay_preflight = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 60_000 + HOUR,
+            issue_key="policy-replay",
+            validity_ms=HOUR,
+            at_ms=now + 60_000,
+            restore_gate=False,
+        )
+        assert replay_preflight["ok"] is True
+        assert replay_preflight["replay"] is True
+        assert replay_preflight["would_create"] is False
+        assert replay_preflight["blocking"] == []
+        assert replay_preflight["existing_grant_id"] == created["grant_id"]
+
+        with pytest.raises(GrantRefused) as exc:
+            issue(
+                database,
+                settings,
+                key="policy-replay",
+                reference="CHANGE-DIFFERENT",
+                at_ms=now + 60_000,
+                expires_ms=now + 60_000 + HOUR,
+            )
+        assert exc.value.code == "issue_key_conflict"
+        conflict_preflight = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-DIFFERENT",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 60_000 + HOUR,
+            issue_key="policy-replay",
+            validity_ms=HOUR,
+            at_ms=now + 60_000,
+            restore_gate=False,
+        )
+        assert conflict_preflight["ok"] is False
+        assert conflict_preflight["blocking"] == ["issue_key_conflict"]
+
+        # Restore safety gate keeps priority even for a valid idempotent replay.
+        gate = Path(settings.data_dir) / GATE_FILENAME
+        gate.write_text('{"version":1}', encoding="utf-8")
+        with pytest.raises(GrantRefused) as exc:
+            issue(
+                database,
+                settings,
+                key="policy-replay",
+                at_ms=now + 60_000,
+                expires_ms=now + 60_000 + HOUR,
+            )
+        assert exc.value.code == "restore_safety_gate"
+        gated_preflight = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 60_000 + HOUR,
+            issue_key="policy-replay",
+            validity_ms=HOUR,
+            at_ms=now + 60_000,
+        )
+        assert gated_preflight["ok"] is False
+        assert gated_preflight["replay"] is True
+        assert "restore_safety_gate" in gated_preflight["blocking"]
+        gate.unlink()
 
 
 # --- FIX-06: migration compatibility --------------------------------------
