@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import alert_notify, logsafe, ops_profile
+from . import alert_notify, alert_outbox, logsafe, ops_profile
 from .mobile.safety_gate import GATE_FILENAME
 
 log = logging.getLogger("pocket48_summarizer.ops_monitor")
@@ -168,6 +168,7 @@ class OpsConfig:
     alert_max_attempts: int = 5
     alert_retry_base_seconds: int = 60
     alert_retry_max_seconds: int = 900
+    alert_dead_letter_retry_seconds: int = 3600
     maintenance_suppress_keys: tuple[str, ...] = (
         "worker_unhealthy",
         "worker_heartbeat_stale",
@@ -401,6 +402,9 @@ def load_config(env: dict[str, str] | None = None) -> OpsConfig:
         alert_retry_max_seconds=_env_int(
             env, "OPS_ALERT_RETRY_MAX_SECONDS", 900
         ),
+        alert_dead_letter_retry_seconds=_env_int(
+            env, "OPS_ALERT_DEAD_LETTER_RETRY_SECONDS", 3600
+        ),
         tls_cert_path=env.get("OPS_TLS_CERT_PATH", ""),
         tls_hostname=tls_hostname,
         tls_ca_file=env.get("OPS_TLS_CA_FILE", ""),
@@ -447,6 +451,8 @@ def _default_state() -> dict[str, Any]:
         "alerts": {},
         "pending_notifications": [],
         "dead_letters": [],
+        "outbox_sequences": {},
+        "outbox_version": alert_outbox.OUTBOX_VERSION,
         "metrics_samples": [],
     }
 
@@ -2077,20 +2083,18 @@ class OpsMonitor:
             if (
                 item.get("key") == alert.key
                 and item.get("event") == event
-                and item.get("first_seen_ms") == first_seen_ms
+                and _parse_int(item.get("first_seen_ms")) == first_seen_ms
                 and bool(item_payload.get("renotify", False)) == renotify
             ):
                 return item
-        item = {
-            "key": alert.key,
-            "event": event,
-            "first_seen_ms": first_seen_ms,
-            "payload": self._payload(alert, event, now_ms, details),
-            "attempts": 0,
-            "created_ms": now_ms,
-            "next_attempt_ms": now_ms,
-            "last_error": "",
-        }
+        item = alert_outbox.create_event(
+            state,
+            key=alert.key,
+            event=event,
+            payload=self._payload(alert, event, now_ms, details),
+            now_ms=now_ms,
+            first_seen_ms=first_seen_ms,
+        )
         pending.append(item)
         return item
 
@@ -2099,42 +2103,42 @@ class OpsMonitor:
         state: dict[str, Any],
         now_ms: int,
         summary: dict[str, Any],
+        *,
+        requeue_dead_letters: bool = False,
     ) -> None:
         config = self.config
-        remaining: list[dict[str, Any]] = []
-        dead_letters: list[dict[str, Any]] = state["dead_letters"]
-        for item in state["pending_notifications"]:
-            if _parse_int(item.get("next_attempt_ms")) > now_ms:
-                remaining.append(item)
-                continue
-            payload = item["payload"]
-            if not config.webhook_url:
-                log.warning(
-                    "ALERT not_configured key=%s event=%s severity=%s "
-                    "reason=OPS_ALERT_WEBHOOK_URL_missing",
-                    item.get("key"),
-                    item.get("event"),
-                    payload.get("severity"),
-                )
-                self._mark_delivered(
-                    state, item, now_ms, delivered=False
-                )
-                summary["not_configured"] += 1
-                continue
-            if config.dry_run:
-                remaining.append(item)
-                summary["dry_run_pending"] += 1
-                continue
-            delivered, error = self._sender(payload)
-            if delivered:
-                self._mark_delivered(
-                    state, item, now_ms, delivered=True, summary=summary
-                )
-                continue
-            attempts = _parse_int(item.get("attempts")) + 1
-            item["attempts"] = attempts
-            item["last_error"] = error
-            item["last_attempt_ms"] = now_ms
+
+        def on_not_configured(item: dict[str, Any]) -> None:
+            payload = item.get("payload") or {}
+            log.warning(
+                "ALERT not_configured key=%s event=%s severity=%s "
+                "reason=OPS_ALERT_WEBHOOK_URL_missing",
+                item.get("key"),
+                item.get("event"),
+                payload.get("severity"),
+            )
+            summary["not_configured"] += 1
+            entry = state["alerts"].get(item.get("key"))
+            if entry is not None:
+                entry["last_delivery"] = "not_configured"
+
+        def entry_matches(
+            entry: dict[str, Any], item: dict[str, Any]
+        ) -> bool:
+            if item.get("event") == "recovery":
+                expected = entry.get("recovery_sequence")
+            else:
+                expected = entry.get("firing_sequence")
+            if expected is None:
+                return True
+            return item.get("sequence") == expected
+
+        def on_failure(
+            item: dict[str, Any],
+            error: str,
+            attempts: int,
+            dead_lettered: bool,
+        ) -> None:
             summary["delivery_failures"] += 1
             log.warning(
                 "ALERT delivery failed key=%s event=%s attempt=%s error=%s",
@@ -2143,67 +2147,85 @@ class OpsMonitor:
                 attempts,
                 error,
             )
-            if attempts >= config.alert_max_attempts:
-                dead = {
-                    "key": item.get("key"),
-                    "event": item.get("event"),
-                    "severity": payload.get("severity"),
-                    "first_seen_ms": item.get("first_seen_ms"),
-                    "attempts": attempts,
-                    "last_error": error,
-                    "failed_at_ms": now_ms,
-                }
-                dead_letters.append(dead)
-                if len(dead_letters) > 50:
-                    del dead_letters[:-50]
-                entry = state["alerts"].get(item.get("key"))
-                if entry is not None and item.get("event") == "firing":
-                    entry["last_notified_ms"] = now_ms
-                    entry["last_delivery"] = "dead_letter"
+            if dead_lettered:
                 summary["dead_letters"] += 1
-                continue
-            delay = min(
-                config.alert_retry_max_seconds,
-                config.alert_retry_base_seconds * (2 ** (attempts - 1)),
-            )
-            item["next_attempt_ms"] = now_ms + delay * 1000
-            remaining.append(item)
-        state["pending_notifications"] = remaining
-
-    def _mark_delivered(
-        self,
-        state: dict[str, Any],
-        item: dict[str, Any],
-        now_ms: int,
-        *,
-        delivered: bool,
-        summary: dict[str, Any] | None = None,
-    ) -> None:
-        entry = state["alerts"].get(item.get("key"))
-        if entry is not None:
-            if item.get("event") == "recovery":
-                entry["resolved_notified_ms"] = now_ms
-                entry["last_delivery"] = (
-                    "delivered" if delivered else "not_configured"
-                )
+            entry = state["alerts"].get(item.get("key"))
+            if entry is None or not entry_matches(entry, item):
+                return
+            entry["last_attempt_ms"] = now_ms
+            if dead_lettered:
+                if item.get("event") == "recovery":
+                    entry["recovery_delivery_state"] = (
+                        alert_outbox.STATE_DEAD_LETTER
+                    )
+                else:
+                    entry["delivery_state"] = (
+                        alert_outbox.STATE_DEAD_LETTER
+                    )
+                    entry["last_delivery"] = alert_outbox.STATE_DEAD_LETTER
             else:
-                entry["last_notified_ms"] = now_ms
-                entry["notify_count"] = (
-                    _parse_int(entry.get("notify_count")) + 1
-                )
-                entry["last_delivery"] = (
-                    "delivered" if delivered else "not_configured"
-                )
-        if summary is not None and delivered:
+                if item.get("event") == "recovery":
+                    entry["recovery_delivery_state"] = (
+                        alert_outbox.STATE_RETRY_WAIT
+                    )
+                else:
+                    entry["delivery_state"] = (
+                        alert_outbox.STATE_RETRY_WAIT
+                    )
+
+        def on_delivered(item: dict[str, Any], delivered_ms: int) -> None:
             summary["delivered"] += 1
             if summary.get("events") is not None:
+                payload = item.get("payload") or {}
                 summary["events"].append(
                     {
                         "key": item.get("key"),
                         "event": item.get("event"),
-                        "severity": item["payload"].get("severity"),
+                        "severity": payload.get("severity"),
                     }
                 )
+            entry = state["alerts"].get(item.get("key"))
+            if entry is None or not entry_matches(entry, item):
+                return
+            if item.get("event") == "recovery":
+                entry["resolved_notified_ms"] = delivered_ms
+                entry["recovery_delivery_state"] = alert_outbox.STATE_DELIVERED
+                entry["last_delivery"] = alert_outbox.STATE_DELIVERED
+            else:
+                entry["last_notified_ms"] = delivered_ms
+                entry["delivery_state"] = alert_outbox.STATE_DELIVERED
+                entry["notify_count"] = (
+                    _parse_int(entry.get("notify_count")) + 1
+                )
+                entry["last_delivery"] = alert_outbox.STATE_DELIVERED
+
+        result = alert_outbox.dispatch_outbox(
+            state["pending_notifications"],
+            state["dead_letters"],
+            now_ms=now_ms,
+            sender=self._sender,
+            persist=(
+                None
+                if config.dry_run
+                else (lambda: _save_state(self.state_file, state))
+            ),
+            max_attempts=config.alert_max_attempts,
+            retry_base_seconds=config.alert_retry_base_seconds,
+            retry_max_seconds=config.alert_retry_max_seconds,
+            dead_letter_retry_seconds=config.alert_dead_letter_retry_seconds,
+            webhook_configured=bool(config.webhook_url),
+            dry_run=config.dry_run,
+            requeue_dead_letters=requeue_dead_letters,
+            max_dead_letters=50,
+            on_delivered=on_delivered,
+            on_failure=on_failure,
+            on_not_configured=on_not_configured,
+        )
+        summary["dry_run_pending"] += result["dry_run_pending"]
+        summary["requeued_dead_letters"] = result[
+            "requeued_dead_letters"
+        ]
+        summary["outbox_states"] = result["outbox_states"]
 
     def _process_alerts(
         self,
@@ -2249,16 +2271,22 @@ class OpsMonitor:
                     "resolved_at_ms": None,
                     "resolved_notified_ms": None,
                     "recovery_enqueued": False,
+                    "delivery_state": alert_outbox.STATE_PENDING,
+                    "recovery_delivery_state": None,
+                    "firing_sequence": None,
+                    "recovery_sequence": None,
+                    "last_attempt_ms": None,
                     "message": alert.message,
                 }
                 entries[key] = entry
-                self._enqueue(
+                item = self._enqueue(
                     state,
                     alert,
                     "firing",
                     now_ms,
                     {"first_seen_ms": now_ms},
                 )
+                entry["firing_sequence"] = item.get("sequence")
                 continue
             entry.update(
                 {
@@ -2270,22 +2298,32 @@ class OpsMonitor:
             )
             last_notified = entry.get("last_notified_ms")
             if last_notified is None:
-                pending_exists = any(
-                    item.get("key") == key and item.get("event") == "firing"
-                    for item in state["pending_notifications"]
+                pending_exists = alert_outbox.has_unresolved_event(
+                    state["pending_notifications"],
+                    state["dead_letters"],
+                    key,
+                    "firing",
                 )
                 if not pending_exists:
-                    self._enqueue(
+                    entry["delivery_state"] = alert_outbox.STATE_PENDING
+                    item = self._enqueue(
                         state,
                         alert,
                         "firing",
                         now_ms,
                         {"first_seen_ms": entry["first_seen_ms"]},
                     )
+                    entry["firing_sequence"] = item.get("sequence")
             elif now_ms - _parse_int(last_notified) >= self._renotify_ms(
                 alert.severity
+            ) and not alert_outbox.has_unresolved_event(
+                state["pending_notifications"],
+                state["dead_letters"],
+                key,
+                "firing",
             ):
-                self._enqueue(
+                entry["delivery_state"] = alert_outbox.STATE_PENDING
+                item = self._enqueue(
                     state,
                     alert,
                     "firing",
@@ -2295,6 +2333,7 @@ class OpsMonitor:
                         "renotify": True,
                     },
                 )
+                entry["firing_sequence"] = item.get("sequence")
         for key, entry in entries.items():
             if not isinstance(entry, dict) or not entry.get("active"):
                 continue
@@ -2304,6 +2343,17 @@ class OpsMonitor:
             entry["resolved_at_ms"] = now_ms
             entry["resolved_notified_ms"] = None
             if not entry.get("recovery_enqueued"):
+                if alert_outbox.has_unresolved_event(
+                    state["pending_notifications"],
+                    state["dead_letters"],
+                    key,
+                    "recovery",
+                ):
+                    entry["recovery_enqueued"] = True
+                    entry["recovery_delivery_state"] = (
+                        alert_outbox.STATE_PENDING
+                    )
+                    continue
                 old_alert = Alert(
                     key=key,
                     severity=str(entry.get("severity", "P1")),
@@ -2314,7 +2364,7 @@ class OpsMonitor:
                         f"resolved_ms={now_ms}"
                     ),
                 )
-                self._enqueue(
+                item = self._enqueue(
                     state,
                     old_alert,
                     "recovery",
@@ -2322,6 +2372,10 @@ class OpsMonitor:
                     {"first_seen_ms": entry.get("first_seen_ms")},
                 )
                 entry["recovery_enqueued"] = True
+                entry["recovery_sequence"] = item.get("sequence")
+                entry["recovery_delivery_state"] = (
+                    alert_outbox.STATE_PENDING
+                )
                 summary["recoveries"].append(key)
         # Prune long-resolved entries to keep state small.
         cutoff = now_ms - 7 * 86_400_000
@@ -2334,7 +2388,9 @@ class OpsMonitor:
             ):
                 del entries[key]
 
-    def run_once(self) -> dict[str, Any]:
+    def run_once(
+        self, *, requeue_dead_letters: bool = False
+    ) -> dict[str, Any]:
         started = time.perf_counter()
         self.stats = {
             "network_requests": 0.0,
@@ -2344,6 +2400,9 @@ class OpsMonitor:
         }
         now_ms = int(self.clock_ms())
         state, state_corrupt = _load_state(self.state_file)
+        alert_outbox.normalize_outbox(
+            state, "pending_notifications", "dead_letters", now_ms
+        )
         summary: dict[str, Any] = {
             "timestamp_ms": now_ms,
             "active": {},
@@ -2356,10 +2415,17 @@ class OpsMonitor:
             "dead_letters": 0,
             "dry_run_pending": 0,
             "pending": 0,
+            "requeued_dead_letters": 0,
+            "outbox_states": {},
         }
         alerts = self._collect_all(now_ms, state, state_corrupt)
         self._process_alerts(state, alerts, now_ms, summary)
-        self._dispatch_pending(state, now_ms, summary)
+        self._dispatch_pending(
+            state,
+            now_ms,
+            summary,
+            requeue_dead_letters=requeue_dead_letters,
+        )
         state["last_run_ms"] = now_ms
         state["last_success_ms"] = now_ms
         summary["pending"] = len(state["pending_notifications"])
@@ -2424,6 +2490,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print the sanitized run summary as JSON",
     )
+    parser.add_argument(
+        "--requeue-dead-letters",
+        action="store_true",
+        help=(
+            "safely requeue recoverable dead-letter alert events before "
+            "dispatching; existing ordering/idempotency rules still apply"
+        ),
+    )
     args = parser.parse_args(argv)
     logsafe.install()
     try:
@@ -2438,7 +2512,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     monitor = OpsMonitor(config)
     try:
-        summary = monitor.run_once()
+        summary = monitor.run_once(
+            requeue_dead_letters=args.requeue_dead_letters
+        )
     except OSError as exc:
         log.error(
             "ops monitor run failed: %s", type(exc).__name__

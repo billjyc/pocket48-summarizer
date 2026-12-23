@@ -90,10 +90,20 @@ sudo -u pocket48 "$R/.venv/bin/python" "$R/scripts/check_mobile_deploy.py" \
 ### 3.3 告警去重/恢复/重试/脱敏
 
 - 同一 key 活跃期间按级别重发间隔去重：P0 15 分钟、P1 60 分钟、P2 240 分钟；条件恢复发送一次 recovery。
-- 接收端发送失败进入 pending 队列，60s 起指数退避（上限 900s，默认最多 5 次）；耗尽后写脱敏 `dead_letters`；未配置 webhook 仅写 journald 并标 `not_configured`，**不视为生产送达**。
+- 主监控与独立 dead-man 共用有序 Outbox（`src/pocket48_summarizer/alert_outbox.py`）：每个事件持久化唯一 `event_id` 与同一告警 key 内单调 `sequence`；同一 key 仅发送最早未处理事件，**FIRING 未送达前 RECOVERY 不会越序发送**，不同告警 key 相互独立；状态明确区分 `pending`/`sending`/`retry_wait`/`delivered`/`dead_letter`。
+- 接收端发送失败进入重试队列：主监控默认 60s 起指数退避（上限 900s、最多 5 次）；dead-man 默认 60s 起指数退避（上限 900s、最多 3 次，`OPS_DEADMAN_RETRY_MAX_SECONDS`/`OPS_DEADMAN_MAX_ATTEMPTS` 可调）。发送前先持久化 `sending` 状态，进程被终止或服务重启后归并为 `retry_wait` 并继续恢复投递；状态写入失败时不发送网络请求。
+- 耗尽最大尝试后事件进入**可恢复** Dead Letter（保留完整脱敏 payload、状态 `dead_letter`，不再伪装成已送达）：默认冷却 3600 秒后自动重新入队重试（`OPS_ALERT_DEAD_LETTER_RETRY_SECONDS` / `OPS_DEADMAN_DEAD_LETTER_RETRY_SECONDS`），仍受指数退避、最大尝试和每 key 顺序保护；接收端恢复后也可由所有者授权执行人工安全重投：
+  ```bash
+  sudo -u pocket48 /opt/pocket48-mobile/releases/<sha>/.venv/bin/pocket48-ops-monitor --requeue-dead-letters
+  sudo -u pocket48 /opt/pocket48-mobile/releases/<sha>/.venv/bin/python \
+    /opt/pocket48-mobile/releases/<sha>/scripts/ops_deadman.py --requeue-dead-letters
+  ```
+  人工重投仅跳过死信等待冷却，仍遵守事件顺序、唯一性、最大尝试与脱敏；已送达事件不会因重复执行而再次发送。
+- 未配置 webhook 仅写 journald 并标 `not_configured`，保留 pending 等待配置完成，**不视为生产送达**。
+- 告警状态文件（`state.json` / `deadman-state.json`）向后兼容旧版字段，加载时自动补齐 `outbox_version=2`、`event_id`、`sequence`、`status`；旧死信记录保留为历史归档。该修复**不修改 SQLite Schema，无需数据库 Migration**。
 - payload 仅固定字段（key/severity/title/message/runbook/value/threshold/timestamp/owner）；消息/状态/日志经 `logsafe.scrub` 脱敏。
 - 接收端配置（`/etc/pocket48-mobile/ops-monitor.env` 0640 root:pocket48）：`OPS_ALERT_WEBHOOK_URL`（HTTPS，隔离回环 HTTP 仅演练）、`OPS_ALERT_WEBHOOK_HEADER`、`OPS_ALERT_WEBHOOK_TOKEN`、`OPS_ALERT_OWNER`（默认占位 `unassigned (待所有者确认)`）。
-- 飞书自定义机器人传输：主监控与独立 dead-man 共用适配模块，把内部告警转换为带 `Pocket48` 标识的 `msg_type=text` 消息（含环境/级别/FIRING 或 RECOVERY/标题/详情/时间/负责人）；仅 HTTP 2xx 且响应 JSON `code=0` 视为送达，否则进入既有重试/Dead Letter。Webhook URL 仅通过 URL 鉴权，`OPS_ALERT_WEBHOOK_TOKEN` 留空时不附加 Authorization Header；错误日志与消息不输出完整 Webhook 或凭据。
+- 飞书自定义机器人传输：主监控与独立 dead-man 共用适配模块，把内部告警转换为带 `Pocket48` 标识的 `msg_type=text` 消息（含环境/级别/FIRING 或 RECOVERY/标题/详情/时间/负责人）；仅 HTTP 2xx 且响应 JSON `code=0` 视为送达，否则进入重试/Dead Letter。Webhook URL 仅通过 URL 鉴权，`OPS_ALERT_WEBHOOK_TOKEN` 留空时不附加 Authorization Header；错误日志与消息不输出完整 Webhook 或凭据。
 - 维护静默：发布/恢复前创建 `/run/pocket48-mobile/ops-maintenance`（deploy/恢复脚本也会创建 `worker-maintenance`）；仅抑制非 P0，P0 永不静默。
 - **待所有者确认（仍阻塞发布）**：真实负责人/值班升级、真实接收渠道、生产送达验证、阈值标定、`OPS_METRICS_ENABLED` 生产启用、外部 watchdog 渠道。
 

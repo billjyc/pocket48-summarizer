@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from pocket48_summarizer import alert_notify, logsafe  # noqa: E402
+from pocket48_summarizer import alert_notify, alert_outbox, logsafe  # noqa: E402
 
 log = logging.getLogger("pocket48_summarizer.ops_deadman")
 
@@ -65,6 +65,14 @@ def _send_webhook(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--print-summary", action="store_true")
+    parser.add_argument(
+        "--requeue-dead-letters",
+        action="store_true",
+        help=(
+            "safely requeue recoverable dead-letter deadman events before "
+            "dispatching; ordering/idempotency rules still apply"
+        ),
+    )
     args = parser.parse_args(argv)
     logsafe.install()
     now_ms = time.time_ns() // 1_000_000
@@ -81,6 +89,13 @@ def main(argv: list[str] | None = None) -> int:
     timeout = float(env.get("OPS_ALERT_TIMEOUT_SECONDS", "5"))
     max_attempts = int(env.get("OPS_DEADMAN_MAX_ATTEMPTS", "3"))
     retry_base = int(env.get("OPS_DEADMAN_RETRY_BASE_SECONDS", "60"))
+    retry_max = int(env.get("OPS_DEADMAN_RETRY_MAX_SECONDS", "900"))
+    dead_letter_retry = int(
+        env.get(
+            "OPS_DEADMAN_DEAD_LETTER_RETRY_SECONDS",
+            env.get("OPS_ALERT_DEAD_LETTER_RETRY_SECONDS", "3600"),
+        )
+    )
     deadman_state_file = Path(
         env.get("OPS_DEADMAN_STATE_FILE", str(state_dir / "deadman-state.json"))
     )
@@ -91,7 +106,12 @@ def main(argv: list[str] | None = None) -> int:
             "status": "unknown",
             "pending": [],
             "dead_letters": [],
+            "outbox_sequences": {},
+            "outbox_version": alert_outbox.OUTBOX_VERSION,
         },
+    )
+    alert_outbox.normalize_outbox(
+        state, "pending", "dead_letters", now_ms
     )
     monitor_state = _load_state(monitor_state_file, {})
     last_success = monitor_state.get("last_success_ms") or monitor_state.get(
@@ -110,39 +130,44 @@ def main(argv: list[str] | None = None) -> int:
         "reason": reason,
         "monitor_age_seconds": age_seconds,
         "delivered": 0,
+        "delivery_failures": 0,
         "not_configured": 0,
         "pending": 0,
         "dead_letters": 0,
+        "requeued_dead_letters": 0,
+        "outbox_states": {},
         "external_watchdog": "not_configured_pending_authorization",
     }
 
     def enqueue(event: str, key: str, message: str) -> None:
-        for item in state["pending"]:
-            if item.get("event") == event and item.get("key") == key:
-                return
+        if alert_outbox.has_unresolved_event(
+            state["pending"], state["dead_letters"], key, event
+        ):
+            return
+        payload = {
+            "version": 1,
+            "event": event,
+            "key": key,
+            "severity": "P1",
+            "title": (
+                "主监控 timer 停止或状态过期"
+                if event == "firing"
+                else "主监控状态恢复"
+            ),
+            "message": logsafe.scrub(message),
+            "timestamp_ms": now_ms,
+            "owner": logsafe.scrub(alert_owner),
+            "source": "pocket48-ops-deadman",
+        }
         state["pending"].append(
-            {
-                "key": key,
-                "event": event,
-                "message": logsafe.scrub(message),
-                "attempts": 0,
-                "next_attempt_ms": now_ms,
-                "payload": {
-                    "version": 1,
-                    "event": event,
-                    "key": key,
-                    "severity": "P1",
-                    "title": (
-                        "主监控 timer 停止或状态过期"
-                        if event == "firing"
-                        else "主监控状态恢复"
-                    ),
-                    "message": logsafe.scrub(message),
-                    "timestamp_ms": now_ms,
-                    "owner": logsafe.scrub(alert_owner),
-                    "source": "pocket48-ops-deadman",
-                },
-            }
+            alert_outbox.create_event(
+                state,
+                key=key,
+                event=event,
+                payload=payload,
+                now_ms=now_ms,
+                extra={"message": logsafe.scrub(message)},
+            )
         )
 
     if stale:
@@ -174,54 +199,74 @@ def main(argv: list[str] | None = None) -> int:
             )
         state["status"] = "ok"
 
-    remaining = []
-    for item in state["pending"]:
-        if int(item.get("next_attempt_ms", 0)) > now_ms:
-            remaining.append(item)
-            continue
-        if not webhook_url:
-            item["not_configured"] = True
-            summary["not_configured"] += 1
-            log.warning(
-                "ALERT not_configured key=%s event=%s "
-                "reason=OPS_ALERT_WEBHOOK_URL_missing",
-                item.get("key"),
-                item.get("event"),
-            )
-            remaining.append(item)
-            continue
-        ok, error = _send_webhook(
-            webhook_url,
-            webhook_header,
-            webhook_token,
-            item["payload"],
-            timeout,
+    def on_not_configured(item: dict) -> None:
+        summary["not_configured"] += 1
+        log.warning(
+            "ALERT not_configured key=%s event=%s "
+            "reason=OPS_ALERT_WEBHOOK_URL_missing",
+            item.get("key"),
+            item.get("event"),
         )
-        if ok:
-            summary["delivered"] += 1
-            if item.get("event") == "firing":
-                state["last_notified_ms"] = now_ms
-            continue
-        item["attempts"] = int(item.get("attempts", 0)) + 1
-        item["last_error"] = error
-        if item["attempts"] >= max_attempts:
-            state.setdefault("dead_letters", []).append(
-                {
-                    "key": item.get("key"),
-                    "event": item.get("event"),
-                    "attempts": item["attempts"],
-                    "last_error": error,
-                    "failed_at_ms": now_ms,
-                }
-            )
+
+    def on_failure(
+        item: dict, error: str, attempts: int, dead_lettered: bool
+    ) -> None:
+        summary["delivery_failures"] += 1
+        log.warning(
+            "ALERT delivery failed key=%s event=%s attempt=%s error=%s",
+            item.get("key"),
+            item.get("event"),
+            attempts,
+            error,
+        )
+        if dead_lettered:
             summary["dead_letters"] += 1
-            continue
-        item["next_attempt_ms"] = now_ms + retry_base * 1000 * (
-            2 ** (item["attempts"] - 1)
+
+    def on_delivered(item: dict, delivered_ms: int) -> None:
+        summary["delivered"] += 1
+        if item.get("event") == "firing":
+            state["last_notified_ms"] = delivered_ms
+        elif item.get("event") == "recovery":
+            state["last_recovery_ms"] = delivered_ms
+
+    try:
+        result = alert_outbox.dispatch_outbox(
+            state["pending"],
+            state["dead_letters"],
+            now_ms=now_ms,
+            sender=lambda payload: _send_webhook(
+                webhook_url,
+                webhook_header,
+                webhook_token,
+                payload,
+                timeout,
+            ),
+            persist=lambda: _save_state(deadman_state_file, state),
+            max_attempts=max_attempts,
+            retry_base_seconds=retry_base,
+            retry_max_seconds=retry_max,
+            dead_letter_retry_seconds=dead_letter_retry,
+            webhook_configured=bool(webhook_url),
+            dry_run=False,
+            requeue_dead_letters=args.requeue_dead_letters,
+            max_dead_letters=None,
+            on_delivered=on_delivered,
+            on_failure=on_failure,
+            on_not_configured=on_not_configured,
         )
-        remaining.append(item)
-    state["pending"] = remaining
-    summary["pending"] = len(remaining)
+    except OSError:
+        log.error("deadman alert state persistence failed; delivery skipped")
+        summary["state_error"] = "persistence_failed"
+        if args.print_summary:
+            print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        else:
+            print("deadman state_error=persistence_failed")
+        return 1
+    summary["pending"] = len(state["pending"])
+    summary["requeued_dead_letters"] = result[
+        "requeued_dead_letters"
+    ]
+    summary["outbox_states"] = result["outbox_states"]
     state["last_run_ms"] = now_ms
     state["last_external_watchdog"] = summary["external_watchdog"]
 
@@ -245,7 +290,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         summary["external_watchdog_ping"] = "not_configured"
 
-    _save_state(deadman_state_file, state)
+    try:
+        _save_state(deadman_state_file, state)
+    except OSError:
+        log.error("deadman state persistence failed at run completion")
+        summary["state_error"] = "persistence_failed"
+        if args.print_summary:
+            print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        else:
+            print("deadman state_error=persistence_failed")
+        return 1
     if args.print_summary:
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     else:
