@@ -60,6 +60,12 @@ def _truncate(text: str, limit: int) -> str:
     return text[: limit - len(TRUNCATION_SUFFIX)] + TRUNCATION_SUFFIX
 
 
+def redact_sensitive_text(text: str, secrets: Iterable[str] = ()) -> str:
+    """Redact credentials, webhook URLs and hook paths from arbitrary text."""
+
+    return _sanitize_text(text, secrets)
+
+
 def _format_timestamp(value: Any) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return "unknown"

@@ -77,10 +77,31 @@ requires_real_root = pytest.mark.skipif(
 )
 
 
+def _prepare_env_dir(env_dir: Path) -> None:
+    """Create the mapped ENV_DIR with installer-compatible permissions."""
+    env_dir.mkdir(parents=True)
+    service_gid = None
+    if os.geteuid() == 0:
+        try:
+            import grp
+            import pwd
+
+            pwd.getpwnam("pocket48")
+            service_gid = grp.getgrnam("pocket48").gr_gid
+        except KeyError:
+            service_gid = None
+    if service_gid is not None:
+        os.chown(env_dir, 0, service_gid)
+        env_dir.chmod(0o750)
+    else:
+        # Non-root mapped-root tests cannot chown; keep it traversable.
+        env_dir.chmod(0o755)
+
+
 def make_layout(tmp_path: Path, *, sha: str = SHA) -> tuple[Path, Path, Path]:
     """Create a mapped production root with app.env and a release venv."""
     root = tmp_path / "root"
-    (root / "etc" / "pocket48-mobile").mkdir(parents=True)
+    _prepare_env_dir(root / "etc" / "pocket48-mobile")
     (root / "etc" / "pocket48-mobile" / "app.env").write_text(
         "DATA_DIR=/var/lib/pocket48-mobile\nDATABASE_NAME=db.sqlite3\n",
         encoding="utf-8",

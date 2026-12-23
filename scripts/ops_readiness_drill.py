@@ -11,9 +11,11 @@ Runs three suites in a temporary directory and prints a sanitized JSON report:
 from __future__ import annotations
 
 import argparse
+import grp
 import hashlib
 import json
 import os
+import pwd
 import resource
 import shutil
 import sqlite3
@@ -30,7 +32,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from pocket48_summarizer import ops_monitor, ops_preflight  # noqa: E402
+from pocket48_summarizer import alert_notify, ops_monitor, ops_preflight  # noqa: E402
 from pocket48_summarizer.config import Settings  # noqa: E402
 from pocket48_summarizer.db import Database  # noqa: E402
 from pocket48_summarizer.mobile import budget  # noqa: E402
@@ -39,6 +41,110 @@ import ops_restore  # noqa: E402
 
 MIGRATIONS = ROOT / "src" / "pocket48_summarizer" / "migrations"
 RELEASE = "a" * 40
+ISOLATED_ROOT_PLACEHOLDER = "<isolated-root>"
+
+
+def _service_identity() -> tuple[int | None, int | None]:
+    """Resolve the service account the same way install_mobile_ops.py does."""
+    user = os.environ.get("POCKET48_SERVICE_USER", "pocket48")
+    group = os.environ.get("POCKET48_SERVICE_GROUP", "pocket48")
+    try:
+        return pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid
+    except KeyError:
+        return None, None
+
+
+def _unresolved_isolated_identity() -> str:
+    """Pick an account name that cannot resolve in the current namespace."""
+    index = 0
+    while True:
+        suffix = "" if index == 0 else f"-{index}"
+        candidate = f"pocket48-drill-isolated{suffix}"
+        exists = False
+        try:
+            pwd.getpwnam(candidate)
+            exists = True
+        except KeyError:
+            pass
+        try:
+            grp.getgrnam(candidate)
+            exists = True
+        except KeyError:
+            pass
+        if not exists:
+            return candidate
+        index += 1
+
+
+def _installer_identity_args() -> list[str]:
+    """Root runs enforce real UID/GID; non-root mapped-root runs isolate.
+
+    The installer only enforces ownership when running as root with a
+    resolvable service account. Passing an explicitly unresolved identity on
+    non-root hosts keeps the mapped-root drill deterministic even when the
+    host itself has a real ``pocket48`` account.
+    """
+    if os.geteuid() == 0:
+        return []
+    identity = _unresolved_isolated_identity()
+    return ["--service-user", identity, "--service-group", identity]
+
+
+def _prepare_isolated_env_dir(env_dir: Path) -> None:
+    """Create the mapped ENV_DIR with installer-compatible permissions.
+
+    Production requires ``root:<service-group> 0750``. A root drill applies
+    that ownership/mode; non-root runs cannot chown to root, so they keep the
+    safe mode and use an unresolved isolated identity.
+    """
+    env_dir.mkdir(parents=True, exist_ok=True)
+    service_uid, service_gid = _service_identity()
+    if os.geteuid() == 0 and service_uid is not None and service_gid is not None:
+        os.chown(env_dir, 0, service_gid)
+    env_dir.chmod(0o750)
+
+
+def _parse_install_output(stdout: str | None) -> tuple[dict, str | None]:
+    text = (stdout or "").strip()
+    if not text:
+        return {}, "empty_stdout"
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return {}, f"invalid_json: {exc.msg}"
+    if not isinstance(payload, dict):
+        return {}, "non_object_json"
+    return payload, None
+
+
+def _sanitize_install_output(
+    text: str | None, roots: tuple[Path, ...]
+) -> str:
+    sanitized = alert_notify.redact_sensitive_text(text or "")
+    replacements = sorted(
+        {str(root) for root in roots if str(root)}, key=len, reverse=True
+    )
+    for root in replacements:
+        sanitized = sanitized.replace(root, ISOLATED_ROOT_PLACEHOLDER)
+    return sanitized.strip()
+
+
+def _install_diagnostics(
+    result: subprocess.CompletedProcess[str],
+    *,
+    expected_status: str,
+    roots: tuple[Path, ...],
+) -> dict:
+    payload, parse_error = _parse_install_output(result.stdout)
+    return {
+        "returncode": result.returncode,
+        "expected_status": expected_status,
+        "actual_status": payload.get("status"),
+        "stdout_json_error": parse_error,
+        "ownership_enforced": payload.get("ownership_enforced"),
+        "stdout": _sanitize_install_output(result.stdout, roots),
+        "stderr": _sanitize_install_output(result.stderr, roots),
+    }
 
 
 def _parse_feishu_alert(body: bytes) -> dict:
@@ -1064,11 +1170,15 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
     # Install/rollback of mobile ops assets and application release rollback.
     install_root = tmp_path / "install-root"
     install_app = install_root / "etc" / "pocket48-mobile" / "app.env"
-    install_app.parent.mkdir(parents=True)
+    _prepare_isolated_env_dir(install_app.parent)
     install_app.write_text(
         "DATA_DIR=/var/lib/pocket48-mobile\nDATABASE_NAME=pocket48.sqlite3\n",
         encoding="utf-8",
     )
+    service_uid, service_gid = _service_identity()
+    if os.geteuid() == 0 and service_uid is not None and service_gid is not None:
+        os.chown(install_app, 0, service_gid)
+    install_app.chmod(0o640)
     old_release = _make_release(
         install_root / "opt" / "pocket48-mobile" / "releases" / RELEASE,
     )
@@ -1092,11 +1202,16 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
         "--systemctl-bin",
         str(install_systemctl),
         "--json",
+        *_installer_identity_args(),
     ]
-    installed = subprocess.run(install_cmd, capture_output=True, text=True)
-    installed_payload = json.loads(installed.stdout) if installed.stdout else {}
-    unchanged = subprocess.run(install_cmd, capture_output=True, text=True)
-    unchanged_payload = json.loads(unchanged.stdout) if unchanged.stdout else {}
+    installed = subprocess.run(
+        install_cmd, capture_output=True, text=True, check=False
+    )
+    installed_payload, _ = _parse_install_output(installed.stdout)
+    unchanged = subprocess.run(
+        install_cmd, capture_output=True, text=True, check=False
+    )
+    unchanged_payload, _ = _parse_install_output(unchanged.stdout)
 
     ready_db_dir = install_root / "var" / "lib" / "pocket48-mobile"
     # The installer already provisions this directory (0750) for the ops state.
@@ -1152,6 +1267,23 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
         "safety_gate_unchanged": rollback_payload.get("safety_gate_unchanged") is True
         and gate.exists(),
     }
+    diagnostic_roots = (
+        tmp_path,
+        tmp_path.resolve(),
+        install_root,
+        install_root.resolve(),
+    )
+    install_diagnostics = {
+        "failed_checks": [
+            key for key, passed in release_rollback.items() if not passed
+        ],
+        "first_install": _install_diagnostics(
+            installed, expected_status="installed", roots=diagnostic_roots
+        ),
+        "second_install": _install_diagnostics(
+            unchanged, expected_status="unchanged", roots=diagnostic_roots
+        ),
+    }
 
     return {
         "duration_ms": round((time.monotonic() - started) * 1000.0, 1),
@@ -1170,6 +1302,7 @@ def _run_review_fix_drill(tmp_path: Path) -> dict:
         },
         "deadman": deadman,
         "release_rollback": release_rollback,
+        "install_diagnostics": install_diagnostics,
     }
 
 
