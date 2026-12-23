@@ -1,0 +1,211 @@
+# RELEASE-03 后续验收报告：飞书告警异常与 G4B Migration 046 恢复兼容性
+
+日期：2026-12-23
+评审基线：Git Main `bb274f4`（`bb274f4` 合并提交，含 G4B multi-batch authorization）
+验收范围：飞书 `feishu_code_11232` 调查、Migration 046 备份恢复与版本兼容性审查、针对性自动化测试
+
+> 执行边界：本任务为只读代码审查、临时隔离测试和文档整理；未修改生产代码、生产配置、生产数据库或 systemd 服务；未创建真实授权、未执行真实付费调用、未修改付费功能开关、未调用真实飞书 Webhook。生产日志原文未包含在本仓库内，本报告基于已观测日志错误码 `feishu_code_11232`、当前 Main 代码和飞书官方文档进行分析。
+
+## 1. 结论摘要
+
+| 领域 | 结论 | 状态 |
+| --- | --- | --- |
+| 飞书 `feishu_code_11232` 含义 | 飞书自定义机器人频率限制（frequency limited），官方说明单租户单机器人 100 次/分钟、5 次/秒，整点/半点系统压力时也可能触发 | 已确认 |
+| 当前飞书响应识别与重试 | HTTP 2xx + 合法 JSON + `code != 0` 被识别为失败并进入重试；观察到的错误码来自此分支，不会误判为成功，不输出 Webhook/Token | PASS（带运维风险） |
+| worker_unhealthy 触发/恢复 | 服务 inactive/failed、状态未知、切换中、缺少心跳/就绪标记、心跳超时可触发；维护期抑制；恢复由条件消失触发 | PASS（带低/中风险） |
+| 告警重复/丢失/错误恢复 | 正常路径有 pending 去重与 recovery_enqueued；发现 1 项高危运维风险与 2 项中风险（见 2.4） | 需跟进 |
+| Migration 046 数据备份与恢复 | 备份保留 grants/events；当前 Main 的 `ops_restore` 校验、快照恢复、审计与安全门禁覆盖 046；隔离回环验证通过 | PASS |
+| 新旧版本兼容 | 旧 Release 回滚脚本会拒绝 046 schema 且不修改数据库/门禁；旧版本 `ops_restore` 对 046 备份的审计覆盖不足，需版本匹配 | 有条件通过 |
+| 授权记录与审计事件完整性 | append-only 触发器、幂等键/摘要、状态校验、事件完整性校验、恢复差异审计通过 | PASS |
+| 恢复失败保护 | 损坏备份、校验失败、审批/门禁、写入方检查、故障注入和切换失败保护测试通过 | PASS |
+| 5 元单次预算门禁 | 单任务/单批次 5 元上限、预算账本一致性、fail-closed 路径通过；多批次累计可超过 5 元，需业务确认 | PASS（需业务确认） |
+| Worker 独立运行和单作业保护 | 独立 worker 识别、单实例锁、lease 恢复、单活跃任务/未结算调用门禁通过 | PASS |
+| G4B 正式授权启用条件 | **有条件具备进入准备/启用阶段（Conditional GO）**；须先完成 2.4/3.5 的运维前置项 | 有条件通过 |
+
+## 2. 飞书告警异常调查
+
+### 2.1 错误码 11232 的官方含义
+
+飞书官方《自定义机器人使用指南》与通用错误码文档说明：
+
+- `11232` 为 **frequency limited（频率限制）**。
+- 自定义机器人频率控制为单租户单机器人 **100 次/分钟、5 次/秒**。
+- 官方明确提示：整点、半点等高峰时段（如 10:00、17:30）可能因飞书系统压力触发 `11232` 限流，导致消息发送失败。
+- 因此生产日志中的 `feishu_code_11232` 表示：飞书接受了 HTTP 请求并返回合法 JSON，但业务码为 11232，消息未被飞书接收，而不是本地网络超时或 Webhook 鉴权错误。
+
+参考：飞书开放平台自定义机器人使用指南、通用错误码文档（见文末参考链接）。
+
+### 2.2 响应处理与重试逻辑
+
+| 位置 | 行为 |
+| --- | --- |
+| `src/pocket48_summarizer/alert_notify.py:147-161` | `_verify_feishu_response` 检查空响应、JSON、`code` 是否为整数；`code != 0` 返回 `(False, f"feishu_code_{code}")`，11232 因此被判定为发送失败。 |
+| `src/pocket48_summarizer/alert_notify.py:164-230` | `send_feishu_alert` 发送 POST；HTTP 非 2xx、超时、TLS、连接失败、非法 JSON 等均返回脱敏错误码；只返回错误码，不拼接 Webhook URL、Token 或异常字符串。 |
+| `src/pocket48_summarizer/ops_monitor.py:2097-2171` | 主监控 `_dispatch_pending` 对失败增加 `attempts`，记录 `last_error=feishu_code_11232`，按指数退避设置 `next_attempt_ms`；默认参数见 `ops_monitor.py:168-170`：最多 5 次，基础 60s，最大 900s（60/120/240/480s 退避，5 次失败后进入 Dead Letter）。失败日志只输出 key/event/attempt/error（`ops_monitor.py:2139-2145`），不泄漏敏感信息。 |
+| `scripts/ops_deadman.py:52-62, 177-224` | Deadman 复用同一个 `alert_notify.send_feishu_alert`；默认最多 3 次，基础 60s，二次退避 120s（`2^(attempts-1)`），第 3 次失败进入 Dead Letter。Deadman 的状态、队列和 Dead Letter 独立存放。 |
+
+**已确认**：
+
+- `feishu_code_11232` 不会被视为成功，不会丢失重试机会（在重试上限内）。
+- 主监控在失败期间不会因为同一告警再次入队而重复发送；pending 中同 key/event/first_seen/renotify 会去重（`ops_monitor.py:2060-2095`），活动告警在 pending 未完成前不会重复入队（`ops_monitor.py:2271-2284`）。
+- 错误日志与状态文件不包含 Webhook URL、Token；已有测试覆盖。
+
+### 2.3 worker_unhealthy 触发与恢复过程
+
+- 维护文件存在时直接抑制采集（`ops_monitor.py:985-986`；默认抑制键包括 `worker_unhealthy`、`worker_heartbeat_stale`、`queue_backlog`，见 `ops_monitor.py:171-175`）。维护期间不会把已有告警错误标记为恢复（`ops_monitor.py:2301-2302`）。
+- 触发条件（`ops_monitor.py:984-1106`）：
+  - systemd 状态为 `inactive` / `failed` → `worker_unhealthy`（`P1`，`reason=process_lost`）。
+  - systemd 查询失败/未知状态（`not_found`、`query_failed`、`unavailable`、`timeout`、`permission_denied`、`systemd_unavailable`、`unknown`）→ `worker_unhealthy`（`reason=service_status_unknown`）。
+  - `deactivating` / `reloading` 且无维护标记 → `worker_unhealthy`（`reason=transitioning`）。
+  - 缺少心跳/就绪标记 → `worker_unhealthy`（`heartbeat_missing` / `worker_not_running`）。
+  - 心跳文件不可读或超时 → `worker_heartbeat_stale`。
+- 恢复：当上述条件消失（worker active 且心跳新鲜）且不在维护抑制中时，`_process_alerts` 为不再活动的告警入队一次 RECOVERY（`ops_monitor.py:2298-2325`），并通过 `recovery_enqueued` 避免重复恢复发送。
+- **边界风险（低/中）**：`service_state == "activating"` 时直接返回空告警列表（`ops_monitor.py:1041-1042`）。若此前 `worker_unhealthy` 正在 firing，worker 重启进入 `activating` 时会先产生一次 RECOVERY；若随后启动失败，又会再次 FIRING。这会造成短暂错误恢复/告警抖动，建议增加连续确认或 activating 宽限期。
+
+### 2.4 重复发送、错误恢复与告警丢失风险
+
+| 编号 | 风险 | 等级 | 证据与影响 | 修复建议 |
+| --- | --- | --- | --- | --- |
+| R-01 | 飞书 11232 限流导致主监控/Deadman 告警延迟 | 中 | 官方限流 + 本代码重试退避；主监控约 15 分钟内最多 5 次，Deadman 约 3 分钟内 3 次；监控 Timer 每分钟触发，可能在整点/半点与飞书高峰叠加。不会误判成功，但 P1 告警可能延迟或进入 Dead Letter。 | 为告警发送增加轻微抖动/错峰；避免整点集中；对 11232 使用更长退避或特殊重试策略；增加 Dead Letter 指标/告警。 |
+| R-02 | **Deadman 进入 Dead Letter 后，主监控持续失联期间不再重发 FIRING** | **高（运维可观测性）** | `scripts/ops_deadman.py:148-166` 仅在 `status != "stale"` 或 `last_notified_ms is not None` 且间隔达 1 小时时入队；失败/Dead Letter 分支（`ops_deadman.py:205-218`）不更新 `last_notified_ms`，也不改变状态。因此首次 FIRING 连续 3 次失败进入 Dead Letter 后，只要 `status` 仍为 `stale` 且 `last_notified_ms is None`，后续运行不会再次发送 FIRING，直到状态恢复后再次变 stale。 | 失败/Dead Letter 时记录 `last_attempt_ms` 或 Dead Letter 重试锚点；在仍 stale 时按间隔重新入队；增加 Dead Letter 独立重放/告警；补充测试。 |
+| R-03 | FIRING 重试期间告警恢复，可能先发 RECOVERY、随后补发 FIRING | 中 | 主监控 pending 中旧 FIRING 的 `next_attempt_ms` 未到期时被跳过，而新 RECOVERY `next_attempt_ms=now` 会先发送（`ops_monitor.py:2106-2109, 2306-2324`）；Deadman 同样按 pending 顺序跳过未到期 FIRING、先发送 recovery（`ops_deadman.py:168-180`）。之后旧 FIRING 到期仍可能发送，造成顺序倒置和额外消息。 | 告警恢复时取消同一 key 的未发送 FIRING，或保证 RECOVERY 的 `next_attempt_ms` 不早于该 key 的 FIRING；增加“恢复发生在退避期间”的回归测试。 |
+| R-04 | 主监控 RECOVERY 进入 Dead Letter 后无自动重发 | 中 | `ops_monitor.py:2146-2164` 的 Dead Letter 分支只对 firing 设置 `last_notified_ms` / `last_delivery`；recovery 被记录 Dead Letter 后 `resolved_notified_ms` 仍为空，且后续不会重新入队 RECOVERY。 | 为 recovery Dead Letter 提供周期性重试或人工重放机制；在状态中明确 `recovery_dead_letter`。 |
+| R-05 | `worker_unhealthy` 在 `activating` 阶段短暂错误恢复 | 低/中 | `ops_monitor.py:1041-1042` 对 activating 返回空告警，可能触发 RECOVERY 后再 FIRING。 | activating 多次连续确认或宽限期内不产生恢复。 |
+
+### 2.5 生产影响
+
+- 当前观察到的 `feishu_code_11232` 属于外部限流，不是授权数据损坏或本地凭据错误。
+- 主监控重试不会输出 Webhook URL/Token；无需修改生产 Webhook 或密钥。
+- 由于 R-02 可能导致主监控长时间故障期间 Deadman 告警丢失，建议将 R-02/R-03 修复列入 G4B 正式启用前的运维加固项；本报告不修改生产代码。
+
+## 3. Migration 046 恢复兼容性审查
+
+### 3.1 数据结构与授权语义
+
+| 检查点 | 证据 | 结论 |
+| --- | --- | --- |
+| 授权批次表 `mobile_authorization_grants`、审计事件表 `mobile_authorization_events`、状态约束、append-only 触发器 | `src/pocket48_summarizer/migrations/046_mobile_authorization_grants.sql:5-76` | grants 禁止 DELETE，consumed/revoked/expired 终态禁止 UPDATE；events 禁止 UPDATE/DELETE；字段有长度、JSON scope、时间与状态一致性 CHECK。 |
+| 历史 legacy 授权保留与回填 | `046_mobile_authorization_grants.sql:78-118` | 只在旧 `mobile_g4b_authorization#1` 已 consumed 时回填 generation=1 的 legacy 记录及 consumed 事件；不会修改 legacy 表；新库不产生免费授权。 |
+| 授权发放、额度、幂等键 | `src/pocket48_summarizer/mobile/authorization.py:531-688` | 强制 schema 完整（`authorization.py:178-202`）；`issue_key` 唯一并以 `request_digest` 做幂等重放/冲突拒绝（`569-580`）；单批额度不得超过账本限额（`598-604`）；只允许一个 available 批次（`637-645`）；发放写 `issued` 审计事件（`670-679`）。 |
+| 授权消费与单作业保护 | `authorization.py:960-1077`；`authorization.py:261-290` | 同一事务内校验 restore safety gate、预算门禁、单活跃任务/lease/未结算调用（`977-994`），只消费最新 generation 的 available 批次，条件 UPDATE 防止并发重复消费（`1018-1038`），写 `consumed` 事件（`1039-1049`）。 |
+| 幂等重放保护 | `authorization.py:1080-1108` | replay 校验 consumed 状态、owner、job 关联；缺失/tampered 授权返回 `authorization_gate_unavailable` fail-closed。 |
+| 授权额度与剩余额度 | `src/pocket48_summarizer/mobile/budget.py:163-248, 310-340, 393-417` | 授权任务按 `max_budget_micros` 单任务上限预留/结算；缺授权或异常授权不静默回退；预算账本一致性由 `_check_integrity` 校验（`budget.py:129-151`）。 |
+| 5 元单次门禁 | `src/pocket48_summarizer/config.py:24-26, 171`；`budget.py:44-45, 201-248` | 配置上限 `MAX_MOBILE_BUDGET_CNY = 5.0`；单任务/单批次授权额度不得超过 5,000,000 micros；`test_budget_cannot_exceed_five_cny_or_use_unbounded_llm` 等通过。 |
+
+**额度语义提示（需业务确认）**：G4B v2 是“多批次”授权，每个批次单作业 5 元上限，但累计多个合法批次的 `spent_micros` 可以超过 5 元；测试 `tests/test_mobile_authorization_grants.py::test_multiple_batches_cumulative_spend_exceeds_twenty_cny` 明确验证 5 个批次累计花费 25 元且 `guard_state=ok`。这是多批次策略的既有设计语义，不是 5 元单次门禁回归；若业务目标是“单账户总计 5 元”，需要额外累计上限，正式授权启用前应由业务确认该策略。
+
+### 3.2 SQLite 备份与 ops_restore
+
+| 检查点 | 证据 | 结论 |
+| --- | --- | --- |
+| 在线 SQLite 备份 | `scripts/backup_sqlite.py:31-130` | 使用 SQLite `source.backup(target)` 生成一致性副本，包含 046 表、触发器、事件及 WAL 已提交数据；校验 `integrity_check`、`foreign_key_check`，写 SHA-256 marker，文件 `0600`。 |
+| 备份校验 | `scripts/ops_restore.py:360-391, 417-471, 494-504` | 先校验 SQLite 完整性/外键/迁移；若备份包含目标 migrations 目录不存在的迁移（如 046 备份交给旧版本目录）直接拒绝；校验预算账本与调用一致性；存在 `mobile_authorization_grants` 时执行 `_authorization_snapshot` 完整性检查并限制最多一个 available 批次。 |
+| 授权快照完整性 | `scripts/ops_restore.py:162-352` | 校验 grant 字段、policy/state/scope/budget/时间边界、终态字段一致性、consumed job/owner 关联、generation 连续、events 归属与状态事件完整性、issue_key/request_digest 成对出现。 |
+| 恢复差异审计 | `scripts/ops_restore.py:705-762, 932-961` | 比较 current/backup 的 grants 与 events 新增、删除、字段变化、状态迁移和当前完整性错误；授权差异置为 `blocking=true`，不会静默忽略授权记录或审计历史。 |
+| 恢复安全门禁 | `scripts/ops_restore.py:1686-1711, 1739-1772, 1926-2036` | 恢复前保存 current 数据库快照到 preserve 目录；生产恢复有差异/风险时需要 `--confirm-production`、灾难恢复授权与计划，并设置持久 restore safety gate；失败在切换前保护原库，切换后失败保留 journal/门禁并阻止付费能力。 |
+| 隔离恢复回环 | 临时隔离脚本（不接触生产） | 含 046 available grant + issued event 的数据库：`verify_backup` 通过（migrations=46）；`restore_backup(isolate=True)` 成功；恢复后 grant/event 完整，目标文件 `0600`。 |
+| 旧备份兼容边界 | 临时隔离脚本 + `ops_restore.py:384-391, 705-762, 960-961` | 带 046 的备份交给缺少 046 的旧 migrations 目录时被 `VerifyError` 拒绝；将缺少 046 表的旧备份恢复到当前 046 数据时，`verify_backup` 仅按“备份迁移是目标迁移子集”允许，但 `audit_restore_diff` 检出授权差异并置 `blocking=true`，生产恢复必须走灾难恢复授权并落持久门禁；新版本应用还会因 `_schema_ready` 缺少 046 而 fail-closed。未发生静默丢失。 |
+
+### 3.3 rollback_mobile_release.py 兼容性
+
+- `scripts/rollback_mobile_release.py:174-190` 在回滚前读取当前数据库 `schema_migrations`，若包含目标 Release migrations 目录不存在的迁移（例如 046），直接拒绝，并给出 `Migration 046 cannot be reverted: keep the current release with paid capabilities disabled or deploy a 046-compatible forward fix` 提示。
+- 拒绝发生在 systemd drop-in 改写、服务重启和数据库变更之前；现有测试 `tests/test_review_fix_mobile_ops.py::test_rollback_mobile_release_refuses_pre_046_and_preserves_forward_recovery_state` 验证回滚失败时数据库 SHA-256、restore gate SHA-256、046 migration、legacy 授权和预算账本全部保持不变。
+- 因此**应用回滚到 pre-046 旧 Release 不会破坏或静默删除 046 授权数据**。
+
+### 3.4 旧版本恢复程序风险
+
+- 按此前生产基线，生产 Ops Tools Release 为 `e85d792`；在 `e85d792:scripts/ops_restore.py` 中不存在 `mobile_authorization_grants` / `_authorization_snapshot` 逻辑（0 处匹配）。
+- 如果旧 `ops_restore.py` 使用旧 Release 的 migrations 目录恢复含 046 的备份：仍会因 `046_mobile_authorization_grants.sql` 不在目标迁移集合而拒绝，不会静默接受。
+- **但风险场景**：若生产仍运行旧 Ops Tools，却把新 Release 的 migrations 目录传给旧 `ops_restore.py`，旧脚本不会检查 046 授权表、审计事件和 grant 差异，可能在没有授权审计告警的情况下恢复旧快照，造成授权记录/审计信息回退。这是版本配套运维风险，不是当前 Main 代码缺陷。
+- **要求**：G4B 正式启用 046 前，必须确认生产 `/opt/pocket48-mobile` 运维工具（`ops_restore.py`、备份/回滚脚本）升级到包含 046 恢复审计的 Main 对应版本；禁止旧 Ops Tools 与新 migrations 目录混用。
+
+### 3.5 恢复失败保护与测试结论
+
+- 已覆盖：损坏备份拒绝且目标不变、迁移不兼容拒绝、预算账本不一致拒绝、写入方/锁/journal/权限检查、生产确认与灾难恢复门禁、切换前故障注入不触碰目标、切换后失败保留 journal/门禁、WAL/SHM 隔离、根权限回归。
+- 未在真实生产数据库上执行破坏性恢复失败验证（沿用之前的 `PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED` 边界）；本任务未操作生产数据库。
+
+## 4. 自动化测试执行结果
+
+未重复执行完整 Readiness Drill；未调用真实飞书 Webhook、真实付费供应商或生产数据库。
+
+### 4.1 飞书告警与监控测试
+
+```sh
+.venv/bin/python -m pytest -q tests/test_alert_feishu.py tests/test_ops_monitor.py
+```
+
+结果：**47 passed, 18 warnings in 25.29s**（warnings 为 pytest 临时目录清理/既有告警，不影响断言；非失败）。
+
+覆盖：飞书 `code` 业务响应成功/非零失败、HTTP 400/500、非法 JSON、空响应、超时/TLS/连接错误、错误脱敏、主监控重试/Dead Letter/恢复、Deadman 独立重试/Dead Letter、worker 状态与维护抑制、重复告警去重。
+
+### 4.2 Migration 046 与授权/预算/Worker 测试
+
+```sh
+.venv/bin/python -m pytest -q tests/test_mobile_authorization_grants.py
+```
+
+结果：**45 passed, 18 warnings in 22.64s**。
+
+覆盖：046 fresh/upgrade/重复迁移与中断恢复、legacy 回填、授权发放/消费/撤销/过期、幂等键与重放、并发单消费、回滚原子性、审计事件、恢复快照/差异审计/tamper 检测、restore safety gate、5 元单次预算、多批次累计语义、单 Worker 实例锁与 lease 恢复。
+
+### 4.3 备份恢复、回滚、Mobile Ops 与预算测试
+
+```sh
+.venv/bin/python -m pytest -q \
+  tests/test_backup_restore.py \
+  tests/test_review_fix_restore.py \
+  tests/test_rollback_ops.py \
+  tests/test_review_fix_mobile_ops.py \
+  tests/test_mobile_budget.py
+```
+
+结果：**61 passed, 1 skipped, 19 warnings in 14.43s**。
+
+跳过项为需要 Linux root + 真实 `pocket48` 账户的 root-only 权限测试（本机非 root，按设计跳过）。覆盖：WAL 备份、损坏备份拒绝与目标保护、迁移不兼容拒绝、生产恢复审批/门禁、恢复故障注入与切换保护、046 回滚拒绝且数据库/门禁不变、独立 Worker 识别、单 Worker 锁、未结算预算冻结、5 元上限与 fail-closed。
+
+### 4.4 临时隔离补充验证（不写入仓库、不接触生产）
+
+使用临时目录脚本验证 046 数据备份/恢复闭环：
+
+- `verify_backup(source)`：`integrity=ok`，`migrations=46`，`tables=63`。
+- `restore_backup(isolate=True)`：`restored=True`，恢复后 grants `[('grant_accept_1', 'available', 1)]`、events `[('grant_accept_1', 'issued')]`，迁移数 `46`，目标文件权限 `0600`。
+- 缺少 046 表的旧备份：`verify_backup` 作为目标迁移子集可读，但 `audit_restore_diff` 返回 `blocking=True`、authorization changed=True（grants/events 均检出 current 新增差异）；生产恢复需灾难恢复授权并落门禁。
+- 旧 migrations 目录（不含 046）校验 046 备份：被 `VerifyError` 以 `046_mobile_authorization_grants.sql` 不兼容拒绝。
+
+## 5. 风险汇总与生产环境影响
+
+| 编号 | 问题/风险 | 等级 | 生产影响 | 建议 |
+| --- | --- | --- | --- | --- |
+| R-01 | 飞书 11232 频率限制 | 中 | 告警延迟（主监控最多约 15 分钟，Deadman 约 3 分钟），潜在 Dead Letter；无静默成功、无凭据泄漏 | 发送错峰/抖动、11232 延长退避、监控 Dead Letter；避免整点高峰。 |
+| R-02 | Deadman 失效后不再重发 FIRING | 高（运维可见性） | 主监控长期故障且 Deadman 3 次失败后，可能无后续告警提醒 | 失败/死信后按间隔重新入队 FIRING，或增加 Dead Letter 重放与告警；补测试。 |
+| R-03 | FIRING/RECOVERY 退避期间顺序倒置 | 中 | 可能先收到 RECOVERY 后收到旧 FIRING，增加困惑与消息量 | 恢复时取消同 key 未发 FIRING 或将 RECOVERY 排在其后；补测试。 |
+| R-04 | 主监控 recovery 死信无自动重试 | 中 | 恢复通知可能只存在 Dead Letter，不自动补发 | 增加 recovery 重试/人工重放状态。 |
+| R-05 | worker `activating` 阶段短暂恢复 | 低/中 | 重启抖动可能产生 RECOVERY→FIRING 反复 | 连续确认或启动宽限期。 |
+| R-06 | 旧生产 Ops Tools `e85d792` 与 046 版本不匹配 | 高（若未升级即启用 046） | 旧恢复脚本缺少新授权表审计，混用新 migrations 时可能绕过授权差异告警 | 正式启用 046 前升级 Ops Tools 到包含 046 审计的 Main 版本，并验证备份恢复；禁止混用版本。 |
+| R-07 | 旧 pre-046 备份恢复到 046 生产库 | 中 | 审计阻断、需灾难恢复授权、持久门禁、应用 fail-closed，且有 pre-restore 快照；但经显式灾难恢复仍可能回退 schema/授权数据 | 禁止把 pre-046 备份作为常规回滚；如灾难恢复须在审批计划中先保留 046 数据并明确修复步骤。 |
+| R-08 | 多批次授权累计花费可超过 5 元 | 中（业务/资金控制） | 单作业 5 元门禁有效，但 5 个批次可累计 25 元；若业务误解为总量 5 元存在超预算预期风险 | 正式启用前书面确认“单次/单批次 5 元”与累计策略；如需总上限，新增累计预算控制。 |
+| R-09 | SQLite 触发器可被具备 DDL 权限的主体移除 | 低（本地完整性） | 应用正常路径不可改终态/删审计；但拥有数据库写权限的主体可移除触发器；`ops_restore` 和测试能检测一致性破坏 | 保持数据库文件与 root/service 权限隔离；恢复前使用新版 `ops_restore.verify_backup` 与审计。 |
+
+## 6. 是否具备进入 G4B 正式授权启用阶段的条件
+
+**结论：有条件具备（Conditional GO），不建议在下列前置条件关闭前直接开放真实付费授权。**
+
+已满足的技术条件：
+
+1. Migration 046 升级、备份、快照恢复、授权记录/事件完整性、幂等键与历史记录保护通过。
+2. 旧应用回滚被明确拒绝且不修改数据库/门禁；旧备份/新 schema 差异被审计阻断，不存在静默丢失路径。
+3. 5 元单次预算门禁、恢复失败保护、Worker 独立运行与单作业保护通过针对性测试。
+
+正式启用前必须完成/确认：
+
+1. **升级生产 Ops Tools**：确认生产 Ops Tools 升级到包含 Migration 046 `_authorization_snapshot`、恢复差异审计和安全门禁逻辑的 Main 版本；禁止旧 `e85d792` 版本与新 migrations 目录混用（R-06）。
+2. **飞书告警可靠性加固**：修复或书面接受 R-02（Deadman Dead Letter 后不再重发）、R-03（FIRING/RECOVERY 倒序）；建议同时处理 R-04/R-05。G4B 付费任务高度依赖 P1 告警，不建议在 Deadman 可能丢失告警的状态下扩大授权。
+3. **确认预算策略**：业务确认“5 元单次/单批次”与多批次累计超 5 元为预期；如要求总计上限，补充累计控制（R-08）。
+4. **生产启用前备份与验证**：按既有流程先完成最新生产备份及（经批准的）恢复/校验演练；继续保留生产破坏性恢复验证为未执行边界，不通过破坏性操作关闭该事项。
+
+## 7. 参考链接
+
+- 飞书开放平台：自定义机器人使用指南（含 11232 限流与 100 次/分钟、5 次/秒说明）  
+  https://open.larkoffice.com/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN
+- 飞书开放平台：服务端 API 通用错误码  
+  https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code?lang=zh-CN
