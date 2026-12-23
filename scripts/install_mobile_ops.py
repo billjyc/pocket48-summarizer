@@ -142,6 +142,7 @@ class Identities:
     service_gid: int | None
     service_user: str
     service_group: str
+    service_groups: tuple[int, ...] = ()
 
     def owner_for(self, role: str) -> tuple[int, int] | None:
         if not self.enforced:
@@ -271,10 +272,61 @@ def _resolve_identities(args, *, strict: bool) -> Identities:
         service_gid=service_gid,
         service_user=args.service_user,
         service_group=args.service_group,
+        service_groups=_service_group_ids(args.service_user, service_uid, service_gid),
     )
 
 
-def _dir_owner_unsafe(st: os.stat_result, identities: Identities) -> str | None:
+def _service_group_ids(user: str, uid: int | None, gid: int | None) -> tuple[int, ...]:
+    """All groups the service account belongs to (primary plus supplementary)."""
+    if uid is None or gid is None:
+        return ()
+    try:
+        groups = os.getgrouplist(user, gid)
+    except OSError:
+        return (gid,)
+    return tuple(dict.fromkeys(groups))
+
+
+SERVICE_WRITABLE_DIRS = frozenset({DATA_DIR, STATE_DIR, SQLITE_BACKUP_DIR})
+SERVICE_TRAVERSE_DIRS = frozenset(
+    {
+        "/var",
+        "/var/lib",
+        "/var/backups",
+        "/usr",
+        "/usr/local",
+        "/usr/local/lib",
+        LIB_DIR,
+        DATA_DIR,
+        STATE_DIR,
+        SQLITE_BACKUP_DIR,
+    }
+)
+
+
+def _service_can_write(st: os.stat_result, identities: Identities) -> bool:
+    if st.st_mode & 0o002:
+        return True
+    if (
+        identities.service_uid is not None
+        and st.st_uid == identities.service_uid
+        and st.st_mode & 0o200
+    ):
+        return True
+    return bool(st.st_mode & 0o020) and st.st_gid in identities.service_groups
+
+
+def _service_can_traverse(st: os.stat_result, identities: Identities) -> bool:
+    if identities.service_uid is None:
+        return True
+    if st.st_uid == identities.service_uid and st.st_mode & 0o100:
+        return True
+    if st.st_gid in identities.service_groups and st.st_mode & 0o010:
+        return True
+    return bool(st.st_mode & 0o001)
+
+
+def _service_write_reason(st: os.stat_result, identities: Identities) -> str | None:
     if st.st_mode & 0o002:
         return "world-writable directory"
     if (
@@ -283,25 +335,9 @@ def _dir_owner_unsafe(st: os.stat_result, identities: Identities) -> str | None:
         and st.st_mode & 0o200
     ):
         return "directory owned and writable by the service account"
-    if (
-        identities.service_gid is not None
-        and st.st_gid == identities.service_gid
-        and st.st_mode & 0o020
-    ):
-        return "directory group-writable for the service group"
+    if st.st_gid in identities.service_groups and st.st_mode & 0o020:
+        return "group-writable for the service group"
     return None
-
-
-def _state_dir_unsafe(st: os.stat_result, identities: Identities) -> str | None:
-    if st.st_mode & 0o002:
-        return "world-writable service-writable directory"
-    if identities.service_uid is None or identities.service_gid is None:
-        return None
-    if st.st_uid == identities.service_uid and st.st_mode & 0o200:
-        return None
-    if st.st_gid == identities.service_gid and st.st_mode & 0o020:
-        return None
-    return "directory is not writable by the service account"
 
 
 def _component_logical(current: Path, base: Path, root: str) -> str:
@@ -314,46 +350,59 @@ def _component_unsafe(
     st: os.stat_result,
     identities: Identities,
     *,
-    is_leaf: bool,
-    service_writable: bool,
-    allow_service_write: bool,
+    logical: str,
 ) -> str | None:
-    """Return why a directory component is unsafe for this install.
+    """Return why an existing directory component violates its policy.
 
-    Ancestors must never be writable by the service account: a writable
-    ``/usr/local/lib`` lets ``pocket48`` replace the root-owned trusted script
-    directory even when the leaf itself is correctly ``root:root``. Only the
-    profile data directory above the ops state directory may be service-owned.
+    The policy for every component is explicit (owner role and mode). The
+    service account must never gain write access on root-managed paths, and it
+    must be able to traverse every path its services depend on.
     """
-    if is_leaf:
-        return (
-            _state_dir_unsafe(st, identities)
-            if service_writable
-            else _dir_owner_unsafe(st, identities)
-        )
+    expected_mode, role = COMPONENT_POLICIES[logical]
+    service_write_required = logical in SERVICE_WRITABLE_DIRS
     if st.st_mode & 0o002:
-        return "world-writable ancestor directory"
-    if allow_service_write:
+        return "world-writable directory"
+    if identities.service_uid is None:
+        # Service identity unresolved: service access cannot be evaluated.
         return None
-    if (
-        identities.service_uid is not None
-        and st.st_uid == identities.service_uid
-        and st.st_mode & 0o200
-    ):
-        return "ancestor directory owned and writable by the service account"
-    if (
-        identities.service_gid is not None
-        and st.st_gid == identities.service_gid
-        and st.st_mode & 0o020
-    ):
-        return "ancestor directory group-writable for the service group"
+    write_reason = _service_write_reason(st, identities)
+    if write_reason and not service_write_required:
+        return write_reason
+    if service_write_required and not _service_can_write(st, identities):
+        return "directory is not writable by the service account"
+    if identities.enforced:
+        expected_uid = 0 if role == ROLE_ROOT_ROOT else identities.service_uid
+        expected_gid = 0 if role == ROLE_ROOT_ROOT else identities.service_gid
+        if st.st_uid != expected_uid:
+            return f"owned by uid {st.st_uid}, policy requires uid {expected_uid}"
+        if expected_gid is not None and st.st_gid != expected_gid:
+            return f"owned by gid {st.st_gid}, policy requires gid {expected_gid}"
+        service_bits = 0
+        if st.st_uid == identities.service_uid:
+            service_bits |= 0o700
+        if st.st_gid in identities.service_groups:
+            service_bits |= 0o070
+        extra = st.st_mode & ~expected_mode & ~service_bits & 0o777
+        if extra:
+            return (
+                f"mode {_mode_str(st.st_mode)} is more permissive than policy "
+                f"{_mode_str(expected_mode)}"
+            )
+    if logical in SERVICE_TRAVERSE_DIRS and not _service_can_traverse(st, identities):
+        return "service account cannot traverse this directory"
     return None
 
 
-def _unsafe_directory_error(path: Path, reason: str) -> InstallError:
+def _unsafe_directory_error(
+    path: Path, reason: str, st: os.stat_result, logical: str, identities: Identities
+) -> InstallError:
+    expected_mode, role = COMPONENT_POLICIES[logical]
     return InstallError(
-        f"unsafe directory {path}: {reason}; fix ownership/mode manually "
-        "(the installer never recurses into /etc, /opt or /var/lib permissions)"
+        f"unsafe directory {path}: {reason}; "
+        f"actual {st.st_uid}:{st.st_gid} mode {_mode_str(st.st_mode)}; "
+        f"expected {identities.label(role)} mode {_mode_str(expected_mode)}; "
+        "fix ownership/mode manually (the installer never recurses into "
+        "/etc, /opt or /var/lib permissions)"
     )
 
 
@@ -361,16 +410,13 @@ def _verify_directory_chain(
     root: str,
     logical: str,
     identities: Identities,
-    *,
-    service_writable: bool,
-    trusted_ancestors: frozenset[str] = frozenset(),
 ) -> None:
     """Read-only check of every existing component from root down to the leaf."""
     pure = _parse_logical(logical)
     base = Path(root) if root else Path("/")
     current = base
     parts = list(pure.parts[1:])
-    for index, part in enumerate(parts):
+    for part in parts:
         current = current / part
         if current.is_symlink():
             raise InstallError(f"refusing to use symbolic link directory: {current}")
@@ -378,16 +424,11 @@ def _verify_directory_chain(
             continue
         if not current.is_dir():
             raise InstallError(f"install target is not a directory: {current}")
-        reason = _component_unsafe(
-            current.stat(),
-            identities,
-            is_leaf=index == len(parts) - 1,
-            service_writable=service_writable,
-            allow_service_write=_component_logical(current, base, root)
-            in trusted_ancestors,
-        )
+        component = _component_logical(current, base, root)
+        st = current.stat()
+        reason = _component_unsafe(st, identities, logical=component)
         if reason:
-            raise _unsafe_directory_error(current, reason)
+            raise _unsafe_directory_error(current, reason, st, component, identities)
 
 
 def _ensure_directory(
@@ -395,10 +436,8 @@ def _ensure_directory(
     logical: str,
     *,
     identities: Identities,
-    service_writable: bool,
     created: list[dict[str, Any]],
     existing: list[dict[str, Any]],
-    trusted_ancestors: frozenset[str] = frozenset(),
 ) -> Path:
     """Create a directory (recording every created ancestor) or verify it."""
     pure = _parse_logical(logical)
@@ -409,21 +448,16 @@ def _ensure_directory(
         current = current / part
         if current.is_symlink():
             raise InstallError(f"refusing to use symbolic link directory: {current}")
-        is_leaf = index == len(parts) - 1
         component = _component_logical(current, base, root)
         if current.exists():
             if not current.is_dir():
                 raise InstallError(f"install target is not a directory: {current}")
             st = current.stat()
-            reason = _component_unsafe(
-                st,
-                identities,
-                is_leaf=is_leaf,
-                service_writable=service_writable,
-                allow_service_write=component in trusted_ancestors,
-            )
+            reason = _component_unsafe(st, identities, logical=component)
             if reason:
-                raise _unsafe_directory_error(current, reason)
+                raise _unsafe_directory_error(
+                    current, reason, st, component, identities
+                )
             existing.append(
                 {
                     "logical": component,
@@ -783,7 +817,7 @@ def _verify_state_dir(root: str, identities: Identities) -> list[str]:
     path = _target(root, STATE_DIR)
     if not path.is_dir():
         return [f"state directory missing after install: {STATE_DIR}"]
-    reason = _state_dir_unsafe(path.stat(), identities)
+    reason = _component_unsafe(path.stat(), identities, logical=STATE_DIR)
     return [f"{STATE_DIR}: {reason}"] if reason else []
 
 
@@ -838,13 +872,7 @@ def _install(args) -> dict[str, Any]:
         service_writable,
         trusted_ancestors,
     ) in ALL_MANAGED_DIRECTORIES:
-        _verify_directory_chain(
-            root,
-            logical,
-            identities,
-            service_writable=service_writable,
-            trusted_ancestors=trusted_ancestors,
-        )
+        _verify_directory_chain(root, logical, identities)
     app_env_path = _mapped(root, ENV_DIR + "/app.env")
     app_env = ops_profile.read_env_file_if_present(app_env_path)
     if not app_env:
@@ -1042,10 +1070,8 @@ def _install(args) -> dict[str, Any]:
                 root,
                 TRANSACTION_DIRECTORY[0],
                 identities=identities,
-                service_writable=TRANSACTION_DIRECTORY[3],
                 created=directory_changes,
                 existing=directory_existing,
-                trusted_ancestors=TRANSACTION_DIRECTORY[4],
             )
             backup_dir.mkdir(parents=True, exist_ok=False)
             os.chmod(backup_dir, 0o700)
@@ -1083,10 +1109,8 @@ def _install(args) -> dict[str, Any]:
                 root,
                 logical,
                 identities=identities,
-                service_writable=service_writable,
                 created=directory_changes,
                 existing=directory_existing,
-                trusted_ancestors=trusted_ancestors,
             )
         manifest["directories"] = directory_changes + directory_existing
         if backup_dir.exists():

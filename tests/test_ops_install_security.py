@@ -1388,6 +1388,7 @@ def test_fix08_real_root_backup_permission_matrix(tmp_path):
         f'printf x > "{daily}/probe" && mv "{daily}/probe" "{daily}/probe.renamed"'
     )
     assert daily_write.returncode == 0, daily_write.stderr
+    assert backups_parent.stat().st_mode & 0o777 == 0o755
     transaction_enter = _run_as_service(
         f'test -x "{transaction}" && ls "{transaction}"'
     )
@@ -1396,3 +1397,69 @@ def test_fix08_real_root_backup_permission_matrix(tmp_path):
     assert manifest_read.returncode != 0
     manifest_write = _run_as_service(f'printf x >> "{transaction_dir}/manifest.json"')
     assert manifest_write.returncode != 0
+
+
+# ---------------------------------------------------------------------------
+# Permission model convergence: traverse, policy mismatch, service writability
+# ---------------------------------------------------------------------------
+
+
+def test_permission_model_rejects_non_traversable_backup_parent(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    user, group = _group_writable_identity()
+    (root / "var" / "backups").mkdir(parents=True)
+    (root / "var").chmod(0o755)
+    (root / "var" / "backups").chmod(0o700)
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(
+        root, systemctl, "--service-user", user, "--service-group", group
+    )
+    _assert_fix06_rejected(root, result, log, state)
+    assert "cannot traverse" in result.stderr
+    assert "expected" in result.stderr
+
+
+def test_permission_model_rejects_readonly_daily_backup_dir(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    user, group = _group_writable_identity()
+    (root / "var" / "backups").mkdir(parents=True)
+    (root / "var").chmod(0o755)
+    (root / "var" / "backups").chmod(0o755)
+    daily = _sqlite_backup_dir(root)
+    daily.mkdir()
+    daily.chmod(0o700)
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(
+        root, systemctl, "--service-user", user, "--service-group", group
+    )
+    assert result.returncode != 0
+    assert "not writable by the service account" in result.stderr
+    assert "expected" in result.stderr
+    assert log.read_text(encoding="utf-8") == ""
+    assert list(daily.iterdir()) == []
+    assert json.loads(state.read_text(encoding="utf-8")) == {}
+
+
+def test_permission_model_rejects_world_writable_script_parent(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    (root / "usr" / "local").mkdir(parents=True)
+    (root / "usr").chmod(0o755)
+    (root / "usr" / "local").chmod(0o777)
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    _assert_fix06_rejected(root, result, log, state)
+    assert "world-writable" in result.stderr
+
+
+@requires_real_root
+def test_permission_model_real_root_rejects_more_permissive_backup_parent(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    (root / "var" / "backups").mkdir(parents=True)
+    (root / "var").chmod(0o755)
+    (root / "var" / "backups").chmod(0o777)
+    systemctl, log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode != 0
+    assert "unsafe directory" in result.stderr
+    assert "expected root:root mode 0755" in result.stderr
+    assert log.read_text(encoding="utf-8") == ""

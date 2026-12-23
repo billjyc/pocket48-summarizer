@@ -156,3 +156,75 @@ FIX-06 将 `/var/backups/pocket48-mobile` 设为 `root:root 0700`，而 `pocket4
 ### 测试
 
 新增 `test_fix08_missing_ancestors_use_their_own_policy`（映射根：`/var`、`/var/backups`、`/usr*` 均为 0755 且无 group/other 写位；事务 0700；日常 0750 且可创建/rename）与 `test_fix08_real_root_backup_permission_matrix`（root-only，本机跳过）。真实 DAC 验收未执行。
+
+## 13. 权限模型完整收敛（一次性审查）
+
+此前逐项修补导致相邻边界反复暴露。本节对安装器涉及的**全部路径**做一次完整审查，并以策略表驱动校验与创建。
+
+### 13.1 完整路径清单
+
+| 路径 | 类型 | 创建者 | 用途 |
+| --- | --- | --- | --- |
+| `/etc/systemd/system/pocket48-mobile-backup.{service,timer}` | 文件 | root（安装器） | 日常备份单元 |
+| `/etc/systemd/system/pocket48-ops-monitor-mobile.{service,timer}` | 文件 | root（安装器） | 监控单元 |
+| `/etc/systemd/system/pocket48-ops-deadman-mobile.{service,timer}` | 文件 | root（安装器） | Deadman 单元 |
+| `/usr/local/lib/pocket48-mobile/{backup-sqlite.sh,ops_monitor_mobile.py,ops_deadman.py}` | 文件 | root（安装器） | 受信任运维脚本 |
+| `/etc/pocket48-mobile/ops-monitor.env` | 文件 | root（安装器） | 运维 EnvironmentFile |
+| `/etc`、`/etc/systemd`、`/etc/systemd/system`、`/etc/pocket48-mobile` | 目录 | 系统 / 安装器 | 单元与配置 |
+| `/usr`、`/usr/local`、`/usr/local/lib`、`/usr/local/lib/pocket48-mobile` | 目录 | 系统 / 安装器 | 受信任脚本 |
+| `/var`、`/var/lib`、`/var/lib/pocket48-mobile` | 目录 | 系统 / 应用 | 数据目录链 |
+| `/var/lib/pocket48-mobile/ops-monitor` | 目录 | 安装器 | 监控状态（服务可写） |
+| `/var/backups` | 目录 | 系统 / 安装器 | 备份共享父目录 |
+| `/var/backups/pocket48-mobile` | 目录 | 安装器 | 日常 SQLite 备份（服务可写） |
+| `/var/backups/pocket48-ops-installer` | 目录 | 安装器 | 安装事务备份（root-only） |
+| `/run/pocket48-mobile` | 目录 | systemd `RuntimeDirectory` | 运行期文件（0750，非安装器管理） |
+
+安装器不创建 `/tmp`、日志目录或业务数据库路径；服务日志走 journald，临时文件由 `PrivateTmp` 隔离。
+
+### 13.2 统一权限矩阵
+
+| 路径 | Owner | Mode | 服务 traverse | 服务写 | 已存在时 |
+| --- | --- | --- | --- | --- | --- |
+| `/etc` | root:root | 0755 | 否 | 否 | 校验，违规拒绝 |
+| `/etc/systemd`、`/etc/systemd/system` | root:root | 0755 | 否 | 否 | 校验，违规拒绝 |
+| `/etc/pocket48-mobile` | root:root | 0750 | 否（systemd 以 root 读取） | 否 | 校验，违规拒绝 |
+| `/usr`、`/usr/local`、`/usr/local/lib` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
+| `/usr/local/lib/pocket48-mobile` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
+| `/var`、`/var/lib` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
+| `/var/lib/pocket48-mobile` | pocket48:pocket48 | 0750 | 是 | 是 | 校验可写，违规拒绝 |
+| `/var/lib/pocket48-mobile/ops-monitor` | pocket48:pocket48 | 0750 | 是 | 是 | 校验可写，违规拒绝 |
+| `/var/backups` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
+| `/var/backups/pocket48-mobile` | pocket48:pocket48 | 0750 | 是 | 是 | 校验可写，违规拒绝 |
+| `/var/backups/pocket48-ops-installer` | root:root | 0700 | 否 | 否 | 校验，违规拒绝 |
+| 6 个 systemd 单元 | root:root | 0644 | — | — | 内容/元数据可恢复 |
+| 3 个运维脚本 | root:root | 0755 | 读+执行（经父目录） | 否 | 内容/元数据可恢复 |
+| `ops-monitor.env` | root:pocket48 | 0640 | 否 | 否 | 保留既有内容，不覆盖 |
+
+### 13.3 校验规则（已存在目录）
+
+对每条受管理路径从 `/` 逐级校验，任一命中即 fail closed，且不自动 chmod/chown：
+
+1. 任一组件为符号链接 → 拒绝。
+2. world-writable（`0002`）→ 拒绝。
+3. 服务账户（UID 或任一附属组）可写，且该路径不属于服务可写集合 → 拒绝。
+4. 服务可写集合（`/var/lib/pocket48-mobile`、`ops-monitor`、`/var/backups/pocket48-mobile`）必须对服务账户可写，否则拒绝。
+5. root 运行且服务账户可解析时：实际 UID/GID 必须与策略一致；mode 不得比策略更宽松（服务身份自身可用的位除外）。
+6. 服务依赖路径（`/var`、`/var/lib`、`/var/backups`、`/usr*`、脚本目录、状态与备份目录）必须对服务账户可 traverse，否则拒绝。
+7. 错误信息包含实际 `uid:gid mode`、预期 `owner mode` 与需人工修复的具体路径。
+
+### 13.4 创建规则（目录缺失）
+
+- 每一级组件使用自己的 `COMPONENT_POLICIES`（mode + owner 角色），不再继承 leaf。
+- 没有显式策略的组件直接拒绝创建，避免出现新的“未定义边界”。
+- 创建顺序按路径由浅到深；失败进入既有事务回滚，删除本次创建的空目录。
+- 事务 manifest、0600 文件权限与既有回滚格式不变。
+
+### 13.5 systemd 沙箱与实际账户核对
+
+| 单元 | User/Group | EnvironmentFile | ReadWritePaths | 其他 |
+| --- | --- | --- | --- | --- |
+| backup | pocket48:pocket48 | `app.env`（root 读取） | `/var/lib/pocket48-mobile`、`/var/backups/pocket48-mobile`、`/run/pocket48-mobile` | `UMask=0077`、`ProtectSystem=strict`、`PrivateTmp`、`RuntimeDirectoryMode=0750` |
+| ops-monitor | pocket48:pocket48 | `app.env` + `ops-monitor.env` | `/var/lib/pocket48-mobile`、`/run/pocket48-mobile` | 同上 |
+| ops-deadman | pocket48:pocket48 | 同上 | `/var/lib/pocket48-mobile/ops-monitor` | 同上 |
+
+结论：`EnvironmentFile` 由 systemd（root）读取，`0640 root:pocket48` 可用；事务目录不在任何 `ReadWritePaths` 中且为 `0700 root:root`，`ProtectSystem=strict` 下服务无法写入；日常备份与状态目录均在 `ReadWritePaths` 且由服务拥有。未把任何服务改为 root。

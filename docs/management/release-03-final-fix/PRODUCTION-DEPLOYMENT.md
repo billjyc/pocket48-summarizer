@@ -68,7 +68,7 @@ sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" \
 | `/var/backups/pocket48-ops-installer`（安装事务） | `root:root` | `0700` |
 | `/var/backups/pocket48-mobile`（日常 SQLite 备份） | `pocket48:pocket48` | `0750` |
 
-并核对 `plan.directories`：`/var/backups` 由安装器按 0755 创建（仅供 traverse，服务账户不可写）；`/var/lib/pocket48-mobile/ops-monitor` 与 `/var/backups/pocket48-mobile` 需 `pocket48:pocket48 0750`、`writable_by_service=true`；`/var/backups/pocket48-ops-installer` 需 `root:root 0700`、`writable_by_service=false`；`plan.timers` 为三个 Timer 的 `enabled/active/action`。Dry-run 不写文件、不 chmod、不 daemon-reload、不改 Timer；如出现 `unsafe directory` 或符号链接报错，先人工修复所属目录后再继续。
+并核对 `plan.directories`：`/var/backups` 需 `root:root 0755`（仅 traverse，服务不可写）；`/var/backups/pocket48-mobile` 与 `/var/lib/pocket48-mobile/ops-monitor` 需 `pocket48:pocket48 0750`、`writable_by_service=true`；`/var/backups/pocket48-ops-installer` 需 `root:root 0700`、`writable_by_service=false`；任一目录的所有者/权限与策略不符时安装会 fail closed，错误信息包含实际 `uid:gid mode` 与预期策略。
 
 ## 6. 正式安装（暂不启用 Timer）
 

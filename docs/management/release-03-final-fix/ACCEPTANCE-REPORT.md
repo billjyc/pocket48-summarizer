@@ -226,3 +226,51 @@ ruff format --check <同上>                                                    
 
 - Commit `bfecd30`：https://github.com/billjyc/pocket48-summarizer/actions/runs/51210476842 — success
 - Smoke：29 个选择 → `30 passed, 1 warning in 11.61s`（含 `test_fix08_missing_ancestors_use_their_own_policy`）
+
+## 10. 权限模型完整收敛（本轮一次性审查）
+
+### 10.1 测试矩阵与结果
+
+| 类别 | 场景 | 测试 | 结果 |
+| --- | --- | --- | --- |
+| 祖先/leaf | 所有目录正常 | `test_t07_first_install_succeeds` 等 | 通过 |
+| 祖先/leaf | 多级父目录缺失 | `test_fix08_missing_ancestors_use_their_own_policy` | 通过（逐级 0755/0700/0750） |
+| 祖先/leaf | 祖先 group-writable | `test_fix01_group_writable_ancestor_chain_is_refused`、`test_fix06_var_backups_group_writable_is_refused` | 通过（拒绝） |
+| 祖先/leaf | 祖先 world-writable | `test_permission_model_rejects_world_writable_script_parent` | 通过（拒绝） |
+| 祖先/leaf | 祖先不可 traverse | `test_permission_model_rejects_non_traversable_backup_parent` | 通过（拒绝） |
+| 祖先/leaf | 祖先/leaf 符号链接 | `test_fix06_backup_root_symlink_is_refused`、`test_fix06_backup_ancestor_symlink_is_refused`、`test_t14_*` | 通过（拒绝） |
+| 祖先/leaf | 目录被文件替代 | `test_t14_unsafe_symlink_and_target_paths_are_refused` | 通过（拒绝） |
+| 服务可写 | 日常目录不可写 | `test_permission_model_rejects_readonly_daily_backup_dir` | 通过（拒绝） |
+| 服务可写 | 日常目录创建/写入/rename | `test_fix07_daily_backup_dir_is_service_writable_and_separate` | 通过（映射根模拟） |
+| 备份隔离 | 服务不可进入事务目录 / 不可读写 manifest | `test_fix08_real_root_backup_permission_matrix` | 跳过（需 Linux + root + `pocket48`） |
+| 事务 | 首次/重复安装、Dry-run | T06–T08 | 通过 |
+| 事务 | 中途失败回滚（文件/UID/GID/mode/目录/Timer） | T10–T13 | 通过 |
+| 事务 | 原 Timer 四种 enabled/active 组合 | T12、`test_fix02_*` | 通过 |
+| systemd | unit 静态契约（User/Group、EnvironmentFile、ReadWritePaths、沙箱） | `test_t18_systemd_units_static_contract` | 通过 |
+| systemd | 首次 Backup / Monitor / Deadman 实际执行 | T19（隔离环境，假 systemctl + 真实脚本） | 通过 |
+| 安全 | 无密钥泄露、无付费调用、无生产库修改 | T20 | 通过 |
+
+### 10.2 定向与完整回归
+
+```sh
+.venv/bin/python -m pytest -q tests/test_ops_install_security.py
+# 32 passed, 7 skipped
+.venv/bin/python -m pytest -q tests/test_review_fix_mobile_ops.py tests/test_ops_install_security.py
+# 37 passed, 7 skipped
+.venv/bin/python -m pytest -q
+# 888 passed, 7 skipped, 2 warnings in 271.84s
+.venv/bin/python scripts/ops_readiness_drill.py --output /tmp/drill-perm.json   # 退出码 0
+ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py     # All checks passed!
+ruff format --check <同上>                                                      # 2 files already formatted
+.venv/bin/python -m compileall -q src scripts                                   # 通过
+```
+
+### 10.3 模拟 vs 真实 DAC
+
+- **Level 1（映射根，已在 macOS 本地执行）**：权限策略、mode/owner 断言、fail-closed 分支、幂等、Dry-run、事务回滚、Timer 状态恢复。服务账户访问能力由当前进程代替，属于模拟验证。
+- **Level 2（真实 Linux root + `pocket48` + `runuser`）**：`test_fix08_real_root_backup_permission_matrix`、`test_fix07_real_root_service_writes_backups_but_not_transactions`、T01/T02/T10 的 root 部分。**本机未执行（skipped）**，不得视为已通过。
+- 未验证：真实 UID/GID 与 DAC 拒绝、`namei -l`/`stat` 实测、生产目录现状、`systemd-analyze verify`（本机无该命令，仅静态契约测试 T18）、生产服务实际启动。
+
+### 10.4 本轮 CI 结果
+
+见下节 CI 记录（提交后回填）。
