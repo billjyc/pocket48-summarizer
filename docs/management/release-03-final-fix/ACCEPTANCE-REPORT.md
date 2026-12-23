@@ -303,4 +303,5 @@ ruff format --check <同上>                                                    
 
 - 未验证：真实 `runuser -u pocket48` DAC 行为（root-only 用例本机 skipped）、`systemd-analyze verify`、生产实际安装。
 - 生产权限对照：`/etc/pocket48-mobile` = `root:pocket48 0750`、`/etc/pocket48-mobile/app.env` = `root:pocket48 0640`、`/etc/pocket48-mobile/ops-monitor.env` = `root:pocket48 0640`，与修正后的策略一致；无需修改生产目录权限。
-- 本轮 CI 结果见 PR（提交后回填）。
+- CI（PR #12）：`4fcb109` — https://github.com/billjyc/pocket48-summarizer/actions/runs/51222983307 — success
+- Smoke：34 个选择 → `35 passed, 1 warning in 10.23s`
