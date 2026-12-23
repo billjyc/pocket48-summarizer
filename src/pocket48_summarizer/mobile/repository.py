@@ -15,7 +15,14 @@ from ..db import Database
 from ..errors import AppError
 from . import authorization
 from .highlights.recovery import can_resume
-from .schemas import Create, Declare, Inline, Profile, Result
+from .schemas import (
+    Create,
+    Declare,
+    HighlightReviewUpdate,
+    Inline,
+    Profile,
+    Result,
+)
 from .store import PREFIX
 
 HOUR = 3_600_000
@@ -316,18 +323,24 @@ class MobileRepository:
         except authorization.GrantRefused as exc:
             raise Problem(exc.status, exc.code, exc.message, False) from exc
 
+    def check_grant_feature(
+        self, c: sqlite3.Connection, owner: str, jid: str, feature: str
+    ) -> None:
+        if self.settings is None or not self.settings.mobile_single_job_gate_enabled:
+            return
+        try:
+            if self._gate_policy() == authorization.GRANT_POLICY:
+                authorization.require_job_feature(c, owner, jid, feature)
+            else:
+                authorization.require_legacy_feature(c, owner, jid, feature)
+        except authorization.GrantRefused as exc:
+            raise Problem(exc.status, exc.code, exc.message, False) from exc
+
     def require_grant_feature(self, owner: str, jid: str, feature: str) -> None:
-        if (
-            self.settings is None
-            or not self.settings.mobile_single_job_gate_enabled
-            or self._gate_policy() != authorization.GRANT_POLICY
-        ):
+        if self.settings is None or not self.settings.mobile_single_job_gate_enabled:
             return
         with closing(self.db.connect()) as c:
-            try:
-                authorization.require_job_feature(c, owner, jid, feature)
-            except authorization.GrantRefused as exc:
-                raise Problem(exc.status, exc.code, exc.message, False) from exc
+            self.check_grant_feature(c, owner, jid, feature)
 
     @contextmanager
     def transaction(self):
@@ -654,6 +667,198 @@ class MobileRepository:
             ):
                 result["result"] = self._result_snapshot(c, row)
             return result
+
+    @staticmethod
+    def _review_conflict(row, highlights, duration_ms):
+        if row["highlight_id"] not in highlights:
+            return "highlight_missing"
+        if row["edited_start_ms"] is not None and not (
+            0 <= row["edited_start_ms"] < row["edited_end_ms"] <= duration_ms
+        ):
+            return "range_invalid"
+        return None
+
+    @classmethod
+    def _review_dict(cls, row, payload):
+        highlights = {item["id"]: item for item in payload["highlights"]}
+        return {
+            "highlight_id": row["highlight_id"],
+            "status": row["status"],
+            "edited_start_ms": row["edited_start_ms"],
+            "edited_end_ms": row["edited_end_ms"],
+            "base_result_version": row["base_result_version"],
+            "result_version": row["result_version"],
+            "review_version": row["review_version"],
+            "updated_at_ms": row["updated_at_ms"],
+            "conflict": cls._review_conflict(
+                row, highlights, payload["duration_ms"]
+            ),
+        }
+
+    @staticmethod
+    def _migrate_reviews(c, jid, version, payload):
+        """Carry reviews forward when analysis publishes a newer result version.
+
+        A review migrates only when its highlight still exists and the edited
+        range remains valid for the new source duration; otherwise it stays
+        untouched and is reported with a conflict for explicit resolution.
+        """
+        highlights = {item["id"]: item for item in payload["highlights"]}
+        duration_ms = payload["duration_ms"]
+        rows = c.execute(
+            """SELECT highlight_id,edited_start_ms,edited_end_ms,review_version
+            FROM mobile_highlight_reviews WHERE job_id=? AND result_version<?""",
+            (jid, version),
+        ).fetchall()
+        for row in rows:
+            if row["highlight_id"] not in highlights:
+                continue
+            if row["edited_start_ms"] is not None and not (
+                0 <= row["edited_start_ms"] < row["edited_end_ms"] <= duration_ms
+            ):
+                continue
+            c.execute(
+                """UPDATE mobile_highlight_reviews
+                SET result_version=?,review_version=review_version+1
+                WHERE job_id=? AND highlight_id=? AND review_version=?""",
+                (version, jid, row["highlight_id"], row["review_version"]),
+            )
+
+    @staticmethod
+    def _current_review(c, owner, jid, highlight_id):
+        row = c.execute(
+            """SELECT * FROM mobile_highlight_reviews
+            WHERE job_id=? AND highlight_id=?""",
+            (jid, highlight_id),
+        ).fetchone()
+        if row is not None and row["owner_id"] != owner:
+            raise Problem(503, "review_unavailable", "审核记录不可用", False)
+        return row
+
+    def _review_payload(self, c, job):
+        version = job["result_version"]
+        if version <= 0:
+            raise Problem(409, "result_not_ready", "结果尚未发布", True)
+        payload = self._result_snapshot(c, job)
+        self._migrate_reviews(c, job["id"], version, payload)
+        return version, payload
+
+    def highlight_reviews(self, owner, jid):
+        with self.transaction() as c:
+            job = self.job(c, owner, jid)
+            version, payload = self._review_payload(c, job)
+            rows = c.execute(
+                """SELECT * FROM mobile_highlight_reviews
+                WHERE job_id=? AND owner_id=? ORDER BY highlight_id""",
+                (jid, owner),
+            ).fetchall()
+            return {
+                "schema_version": 1,
+                "job_id": jid,
+                "result_version": version,
+                "reviews": [self._review_dict(row, payload) for row in rows],
+            }
+
+    def update_highlight_review(
+        self,
+        owner: str,
+        jid: str,
+        highlight_id: str,
+        key: str,
+        data: HighlightReviewUpdate,
+    ):
+        with self.transaction() as c:
+            now = self.clock()
+            job = self.job(c, owner, jid)
+            version, payload = self._review_payload(c, job)
+            existing = self._current_review(c, owner, jid, highlight_id)
+            request_digest = digest(
+                {
+                    "job_id": jid,
+                    "highlight_id": highlight_id,
+                    "body": data.model_dump(),
+                }
+            )
+            if existing is not None and existing["last_request_id"] == key:
+                if existing["last_request_digest"] != request_digest:
+                    raise Problem(409, "idempotency_conflict", "请求内容已改变")
+                return self._review_dict(existing, payload)
+            if data.base_result_version != version:
+                raise Problem(
+                    409,
+                    "result_version_conflict",
+                    "分析结果已更新，请刷新后再审核",
+                    False,
+                )
+            expected = existing["review_version"] if existing is not None else 0
+            if data.expected_review_version != expected:
+                raise Problem(
+                    409,
+                    "review_conflict",
+                    "审核记录已在其他设备更新，请刷新后重试",
+                    False,
+                )
+            highlights = {item["id"]: item for item in payload["highlights"]}
+            if highlight_id not in highlights:
+                raise Problem(
+                    409, "highlight_not_found", "当前结果中不存在该高光", False
+                )
+            if data.edited_start_ms is not None and not (
+                0 <= data.edited_start_ms < data.edited_end_ms <= payload["duration_ms"]
+            ):
+                raise Problem(422, "invalid_range", "时间范围无效")
+            review_version = expected + 1
+            if existing is None:
+                c.execute(
+                    """INSERT INTO mobile_highlight_reviews(job_id,highlight_id,owner_id,
+                    status,edited_start_ms,edited_end_ms,base_result_version,result_version,
+                    review_version,updated_at_ms,last_request_id,last_request_digest)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        jid,
+                        highlight_id,
+                        owner,
+                        data.status,
+                        data.edited_start_ms,
+                        data.edited_end_ms,
+                        data.base_result_version,
+                        version,
+                        review_version,
+                        now,
+                        key,
+                        request_digest,
+                    ),
+                )
+            else:
+                updated = c.execute(
+                    """UPDATE mobile_highlight_reviews SET status=?,edited_start_ms=?,
+                    edited_end_ms=?,base_result_version=?,result_version=?,
+                    review_version=?,updated_at_ms=?,last_request_id=?,last_request_digest=?
+                    WHERE job_id=? AND highlight_id=? AND review_version=?""",
+                    (
+                        data.status,
+                        data.edited_start_ms,
+                        data.edited_end_ms,
+                        data.base_result_version,
+                        version,
+                        review_version,
+                        now,
+                        key,
+                        request_digest,
+                        jid,
+                        highlight_id,
+                        expected,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise Problem(
+                        409,
+                        "review_conflict",
+                        "审核记录已在其他设备更新，请刷新后重试",
+                        False,
+                    )
+            row = self._current_review(c, owner, jid, highlight_id)
+            return self._review_dict(row, payload)
 
     def _result_snapshot(self, c, row):
         if row["result_version"] <= 0:

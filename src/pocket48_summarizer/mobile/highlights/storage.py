@@ -105,6 +105,8 @@ def queue(repo, settings, owner, jid, key, data):
     with repo.transaction() as c:
         now = repo.clock()
         job = repo.job(c, owner, jid)
+        # 入队前在同一事务内复核授权范围，避免创建无法执行的 queued 任务。
+        repo.check_grant_feature(c, owner, jid, "highlight_reanalysis")
         payload = data.model_dump()
         if data.preferences.review_budget == "standard":
             payload["preferences"].pop("review_budget")

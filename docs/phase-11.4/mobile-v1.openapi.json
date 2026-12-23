@@ -508,6 +508,127 @@
         }
       }
     },
+    "/analysis-jobs/{id}/highlight-reviews": {
+      "get": {
+        "summary": "Highlight Reviews",
+        "operationId": "highlight_reviews_analysis_jobs__id__highlight_reviews_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HighlightReviews"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/highlight-reviews/{highlight_id}": {
+      "put": {
+        "summary": "Update Highlight Review",
+        "operationId": "update_highlight_review_analysis_jobs__id__highlight_reviews__highlight_id__put",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "highlight_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Highlight Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HighlightReviewUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HighlightReview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/analysis-jobs/{id}/retry": {
       "post": {
         "summary": "Retry",
@@ -1105,6 +1226,198 @@
           "needs_review"
         ],
         "title": "Highlight"
+      },
+      "HighlightReview": {
+        "properties": {
+          "highlight_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Highlight Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "adopted",
+              "rejected"
+            ],
+            "title": "Status"
+          },
+          "edited_start_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited Start Ms"
+          },
+          "edited_end_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited End Ms"
+          },
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Result Version"
+          },
+          "review_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Review Version"
+          },
+          "updated_at_ms": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Updated At Ms"
+          },
+          "conflict": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "highlight_missing",
+                  "range_invalid"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "highlight_id",
+          "status",
+          "base_result_version",
+          "result_version",
+          "review_version",
+          "updated_at_ms"
+        ],
+        "title": "HighlightReview"
+      },
+      "HighlightReviewUpdate": {
+        "properties": {
+          "expected_review_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Expected Review Version"
+          },
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "adopted",
+              "rejected"
+            ],
+            "title": "Status"
+          },
+          "edited_start_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited Start Ms"
+          },
+          "edited_end_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited End Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected_review_version",
+          "base_result_version",
+          "status"
+        ],
+        "title": "HighlightReviewUpdate"
+      },
+      "HighlightReviews": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "job_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Job Id"
+          },
+          "result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Result Version"
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/components/schemas/HighlightReview"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Reviews"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "job_id",
+          "result_version",
+          "reviews"
+        ],
+        "title": "HighlightReviews"
       },
       "Inline": {
         "properties": {

@@ -204,7 +204,7 @@ print(json.dumps({
     assert env_maintenance_dir == isolated_root / "run"
     assert "/p48-pytest-isolated-" in str(isolated_root)
     assert payload["db_exists"] is True
-    assert payload["migrations"] == 47
+    assert payload["migrations"] == 48
 
     assert paths["data_dir"] == isolated_root / "data"
     assert paths["database_path"] == isolated_root / "data" / "pytest-isolated.sqlite3"

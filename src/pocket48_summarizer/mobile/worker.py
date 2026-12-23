@@ -336,7 +336,8 @@ class MobileWorker:
                     c, self.settings, jid, stage=stage
                 )
             except authorization.GrantRefused as exc:
-                raise StageFailure(False, code=exc.code) from exc
+                self.refuse(c, row, stage, exc, now)
+                return None
             epoch = slot["epoch"] + 1
             modules = json.loads(row["modules_json"])
             modules[MODULE[stage]] = "running"
@@ -384,6 +385,57 @@ class MobileWorker:
                     ),
                 )
             return jid, stage, epoch, attempt, op
+
+    def refuse(self, c, row, stage, exc, now):
+        """Persist an explicit terminal state when the worker refuses authorization.
+
+        A queued reanalysis that the grant scope cannot execute must never stay
+        queued forever: keep any published result_version intact and mark the
+        job failed/partial_failed so by-live queries fall back to visible history.
+        """
+        jid = row["id"]
+        modules = json.loads(row["modules_json"])
+        if stage in MODULE:
+            modules[MODULE[stage]] = "failed"
+        state = (
+            "partial_failed"
+            if row["result_version"] > 0 or stage == "summarizing"
+            else "failed"
+        )
+        error = {
+            "code": exc.code or "authorization_refused",
+            "message": exc.message or "当前授权范围不包含请求能力",
+            "retryable": False,
+            "request_id": secrets.token_hex(16),
+        }
+        c.execute(
+            """UPDATE mobile_jobs SET state=?,modules_json=?,error_json=?,failed_stage=?,
+            revision=revision+1,updated_ms=?,next_run_ms=?,lease_owner=NULL,
+            lease_until_ms=NULL WHERE id=?""",
+            (
+                state,
+                encode(modules),
+                encode(error),
+                stage,
+                now,
+                now,
+                jid,
+            ),
+        )
+        c.execute(
+            """UPDATE mobile_stages SET submit_state='failed',ended_ms=?
+            WHERE job_id=? AND stage=? AND submit_state='pending'""",
+            (now, jid, stage),
+        )
+        slot = c.execute("SELECT job_id FROM mobile_slots WHERE id=1").fetchone()
+        if slot is not None and slot["job_id"] == jid:
+            self.release(c)
+        log.warning(
+            "Mobile claim refused: job=%s stage=%s code=%s",
+            jid,
+            stage,
+            error["code"],
+        )
 
     def inputs(self, jid, stage):
         with closing(self.repo.db.connect()) as c:

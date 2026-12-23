@@ -29,6 +29,9 @@ from .schemas import (
     Declare,
     Failure,
     Grant,
+    HighlightReview,
+    HighlightReviews,
+    HighlightReviewUpdate,
     Login,
     LiveLookup,
     Profile,
@@ -90,8 +93,16 @@ async def check_body(request):
     ):
         raise Problem(422, "invalid_request", "请求头重复")
     path = request.url.path
-    expects_json = request.method == "POST" and path.endswith(
-        ("/auth/login", "/uploads/audio", "/analysis-jobs", "/highlight-runs")
+    review_update = (
+        request.method == "PUT"
+        and "/analysis-jobs/" in path
+        and "/highlight-reviews/" in path
+    )
+    expects_json = review_update or (
+        request.method == "POST"
+        and path.endswith(
+            ("/auth/login", "/uploads/audio", "/analysis-jobs", "/highlight-runs")
+        )
     )
     limit = (4096 if path.endswith("/auth/login") else MAX_BODY) if expects_json else 0
     if request.headers.get("content-encoding", "identity") != "identity" or (
@@ -439,6 +450,28 @@ def mobile_app(service: MobileService, auth: AuthService):
     )
     def result(id: str, user: str = Depends(owner)):
         return repo.get(user, id, result=True)
+
+    @app.get(
+        "/analysis-jobs/{id}/highlight-reviews",
+        response_model=HighlightReviews,
+        response_model_exclude_none=True,
+    )
+    def highlight_reviews(id: str, user: str = Depends(owner)):
+        return repo.highlight_reviews(user, id)
+
+    @app.put(
+        "/analysis-jobs/{id}/highlight-reviews/{highlight_id}",
+        response_model=HighlightReview,
+        response_model_exclude_none=True,
+    )
+    def update_highlight_review(
+        id: str,
+        highlight_id: Annotated[str, Path(min_length=1, max_length=128)],
+        data: HighlightReviewUpdate,
+        key: Key,
+        user: str = Depends(owner),
+    ):
+        return repo.update_highlight_review(user, id, highlight_id, key, data)
 
     @app.post("/analysis-jobs/{id}/retry", response_model=Status, status_code=202)
     def retry(id: str, key: Key, user: str = Depends(owner)):

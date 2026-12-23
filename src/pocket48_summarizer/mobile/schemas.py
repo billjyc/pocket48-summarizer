@@ -284,6 +284,59 @@ JobState = Literal[
 ]
 
 
+ReviewStatus = Literal["pending", "adopted", "rejected"]
+ReviewConflict = Literal["highlight_missing", "range_invalid"]
+
+
+class HighlightReview(Model):
+    highlight_id: Id
+    status: ReviewStatus
+    edited_start_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    edited_end_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+    base_result_version: int = Field(gt=0, le=2**63 - 1)
+    result_version: int = Field(gt=0, le=2**63 - 1)
+    review_version: int = Field(gt=0, le=2**63 - 1)
+    updated_at_ms: int = Field(ge=0, le=2**63 - 1)
+    conflict: ReviewConflict | None = None
+
+    @model_validator(mode="after")
+    def validate_edited_range(self):
+        if (self.edited_start_ms is None) != (self.edited_end_ms is None):
+            raise ValueError("edited range incomplete")
+        if (
+            self.edited_start_ms is not None
+            and self.edited_end_ms <= self.edited_start_ms
+        ):
+            raise ValueError("invalid edited range")
+        return self
+
+
+class HighlightReviews(Model):
+    schema_version: Literal[1]
+    job_id: Id
+    result_version: int = Field(ge=0, le=2**63 - 1)
+    reviews: list[HighlightReview] = Field(max_length=100)
+
+
+class HighlightReviewUpdate(Model):
+    expected_review_version: int = Field(ge=0, le=2**63 - 1)
+    base_result_version: int = Field(gt=0, le=2**63 - 1)
+    status: ReviewStatus
+    edited_start_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    edited_end_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+
+    @model_validator(mode="after")
+    def validate_edited_range(self):
+        if (self.edited_start_ms is None) != (self.edited_end_ms is None):
+            raise ValueError("edited range incomplete")
+        if (
+            self.edited_start_ms is not None
+            and self.edited_end_ms <= self.edited_start_ms
+        ):
+            raise ValueError("invalid edited range")
+        return self
+
+
 class LiveLookup(Model):
     schema_version: Literal[1]
     live_id: LiveId
