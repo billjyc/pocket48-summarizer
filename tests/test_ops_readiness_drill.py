@@ -71,14 +71,20 @@ def test_parse_install_output_handles_empty_invalid_and_non_object():
 
 def test_install_diagnostics_saves_and_sanitizes_output(tmp_path):
     isolated = tmp_path / "isolated"
+    stdout = (
+        '{"status":"failed","env":"OPS_ALERT_WEBHOOK_TOKEN=stdout-token-secret"}'
+        " broken"
+    )
     result = subprocess.CompletedProcess(
         args=["installer"],
         returncode=1,
-        stdout="{broken",
+        stdout=stdout,
         stderr=(
             f"FAIL: unsafe directory {isolated}/etc/pocket48-mobile: "
             "password=drill-secret "
-            "https://open.feishu.cn/open-apis/bot/v2/hook/secret-hook"
+            "OPS_ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/secret-hook "
+            "OPS_EXTERNAL_WATCHDOG_TOKEN=watchdog-secret "
+            "OPS_METRICS_TOKEN=metrics-secret"
         ),
     )
     diagnostics = drill._install_diagnostics(
@@ -90,11 +96,20 @@ def test_install_diagnostics_saves_and_sanitizes_output(tmp_path):
     assert diagnostics["expected_status"] == "installed"
     assert diagnostics["actual_status"] is None
     assert diagnostics["stdout_json_error"].startswith("invalid_json")
-    assert diagnostics["stdout"] == "{broken"
+    assert "stdout-token-secret" not in diagnostics["stdout"]
+    assert "OPS_ALERT_WEBHOOK_TOKEN=[REDACTED]" in diagnostics["stdout"]
     assert str(tmp_path) not in diagnostics["stderr"]
     assert "<isolated-root>/isolated/etc/pocket48-mobile" in diagnostics["stderr"]
-    assert "drill-secret" not in diagnostics["stderr"]
-    assert "secret-hook" not in diagnostics["stderr"]
+    for secret in (
+        "drill-secret",
+        "secret-hook",
+        "watchdog-secret",
+        "metrics-secret",
+    ):
+        assert secret not in diagnostics["stderr"]
+    assert "OPS_ALERT_WEBHOOK_URL=[REDACTED]" in diagnostics["stderr"]
+    assert "OPS_EXTERNAL_WATCHDOG_TOKEN=[REDACTED]" in diagnostics["stderr"]
+    assert "OPS_METRICS_TOKEN=[REDACTED]" in diagnostics["stderr"]
     assert "[REDACTED]" in diagnostics["stderr"]
 
 
@@ -127,3 +142,24 @@ def test_review_fix_drill_reports_install_diagnostics_and_passes(tmp_path):
     if os.geteuid() != 0:
         assert first["ownership_enforced"] is False
         assert second["ownership_enforced"] is False
+
+
+def test_full_readiness_report_contains_no_known_secrets(tmp_path):
+    output = tmp_path / "readiness.json"
+    assert drill.main(["--output", str(output)]) == 0
+    text = output.read_text(encoding="utf-8")
+    report = json.loads(text)
+    for marker in (
+        "drill-receiver-token-secret",
+        "deadman-secret",
+        "user-secret",
+        "OPS_ALERT_WEBHOOK_TOKEN=",
+        "OPS_EXTERNAL_WATCHDOG_TOKEN=",
+    ):
+        assert marker not in text
+    rollback = report["review_fix_01"]["release_rollback"]
+    assert all(rollback.values()), rollback
+    diagnostics = report["review_fix_01"]["install_diagnostics"]
+    assert diagnostics["failed_checks"] == []
+    assert diagnostics["first_install"]["actual_status"] == "installed"
+    assert diagnostics["second_install"]["actual_status"] == "unchanged"

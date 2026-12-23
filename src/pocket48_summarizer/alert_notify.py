@@ -34,7 +34,8 @@ _HOOK_PATH = re.compile(
     r"(?i)(open-apis/bot/v2/hook/)[A-Za-z0-9._-]+"
 )
 _GENERIC_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(\b(?:webhook(?:_url|_token)?|token|passwd|password|pwd)\s*[:=]\s*)[^\s,;\"']+"
+    r"(?i)(\b[A-Z0-9_]*(?:webhook(?:_url|_token)?|token|passwd|password|pwd)\b"
+    r"\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
 )
 
 
