@@ -273,4 +273,6 @@ ruff format --check <同上>                                                    
 
 ### 10.4 本轮 CI 结果
 
-见下节 CI 记录（提交后回填）。
+- Commit `2e789fc`：https://github.com/billjyc/pocket48-summarizer/actions/runs/51214218119 — success
+- Smoke：32 个选择 → `33 passed, 1 warning in 15.09s`
+- 完整 pytest（本地）：`888 passed, 7 skipped, 2 warnings in 271.84s`
