@@ -1473,7 +1473,9 @@ def test_permission_model_real_root_rejects_more_permissive_backup_parent(tmp_pa
 def test_env_dir_requires_service_traverse(tmp_path):
     root, release, app_env = make_layout(tmp_path)
     env_dir = app_env.parent
-    env_dir.chmod(0o600)
+    # 0700 keeps the test process able to inspect children while denying the
+    # simulated service identity (uid 0) traversal.
+    env_dir.chmod(0o700)
     user, group = _group_writable_identity()
     systemctl, log, state = make_systemctl(tmp_path, release)
     result = run_installer(
@@ -1483,7 +1485,7 @@ def test_env_dir_requires_service_traverse(tmp_path):
     assert "cannot traverse" in result.stderr
     assert "expected root:" in result.stderr
     assert "mode 0750" in result.stderr
-    assert env_dir.stat().st_mode & 0o777 == 0o600
+    assert env_dir.stat().st_mode & 0o777 == 0o700
 
 
 def test_env_dir_plan_uses_root_service_policy(tmp_path):
