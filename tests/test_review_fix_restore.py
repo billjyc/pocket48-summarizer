@@ -778,8 +778,12 @@ def test_post_switch_validation_failure_reports_changed_and_keeps_journal(
     assert (tmp_path / "run" / "ops-restore-in-progress.json").exists()
 
 
-def test_permissions_preserved_and_inaccessible_target_refused(tmp_path):
+def test_permissions_preserved_and_inaccessible_target_refused(
+    isolated_traversable_tmp,
+):
+    tmp_path = isolated_traversable_tmp
     current, backup = _isolated_case(tmp_path)
+    current.parent.chmod(0o711)
     os.chmod(current, 0o640)
     stat_before = current.stat()
     result = ops_restore.restore_backup(
@@ -797,9 +801,14 @@ def test_permissions_preserved_and_inaccessible_target_refused(tmp_path):
     assert stat_after.st_uid == stat_before.st_uid
     assert stat_after.st_gid == stat_before.st_gid
     assert stat_after.st_mode & 0o777 == 0o640
+    assert ops_restore._permission_ok(
+        current, stat_after.st_uid, stat_after.st_gid, write=True
+    )
 
-    new_target = tmp_path / "new-data" / "pocket48.sqlite3"
-    new_target.parent.mkdir()
+    new_dir = tmp_path / "new-data"
+    new_dir.mkdir()
+    new_dir.chmod(0o711)
+    new_target = new_dir / "pocket48.sqlite3"
     result2 = ops_restore.restore_backup(
         backup,
         new_target,

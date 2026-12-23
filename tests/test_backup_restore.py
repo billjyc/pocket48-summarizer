@@ -70,7 +70,10 @@ def seed_db(path: Path) -> Path:
     return path
 
 
-def test_backup_includes_committed_wal_frames_and_verifies(tmp_path):
+def test_backup_includes_committed_wal_frames_and_verifies(
+    isolated_traversable_tmp,
+):
+    tmp_path = isolated_traversable_tmp
     database = seed_db(tmp_path / "data" / "pocket48.sqlite3")
     writer = sqlite3.connect(database)
     try:
@@ -109,10 +112,25 @@ def test_backup_includes_committed_wal_frames_and_verifies(tmp_path):
         "guard_state": "ok",
         "calls": 2,
     }
-    restored = tmp_path / "restore" / "pocket48.sqlite3"
-    result = ops_restore.restore_backup(backup, restored, MIGRATIONS, isolate=True)
+    restored_dir = tmp_path / "restore"
+    restored_dir.mkdir()
+    restored_dir.chmod(0o711)
+    restored = restored_dir / "pocket48.sqlite3"
+    result = ops_restore.restore_backup(
+        backup,
+        restored,
+        MIGRATIONS,
+        isolate=True,
+        backup_dir=tmp_path / "preserve",
+    )
     assert result["restored"] is True
     assert result["production_target"] is False
+    restored_stat = restored.stat()
+    assert restored_stat.st_mode & 0o777 == 0o600
+    assert restored.parent.stat().st_mode & 0o777 == 0o711
+    assert ops_restore._permission_ok(
+        restored, restored_stat.st_uid, restored_stat.st_gid, write=True
+    )
     connection = sqlite3.connect(restored)
     try:
         states = dict(connection.execute("SELECT id, status FROM jobs"))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -212,6 +213,23 @@ def production_db_snapshot():
 from pocket48_summarizer.config import Settings
 from pocket48_summarizer.db import Database
 from pocket48_summarizer.repository import JobRepository
+
+
+@pytest.fixture
+def isolated_traversable_tmp():
+    """Independent temp root outside pytest's 0700 tmp_path chain.
+
+    The isolated restore permission checks run as the pocket48 service
+    account; 0711 allows traversal without directory enumeration.
+    """
+    path = Path(
+        tempfile.mkdtemp(prefix="p48-isolated-restore-test-", dir="/tmp")
+    )
+    path.chmod(0o711)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 
 @pytest.fixture
