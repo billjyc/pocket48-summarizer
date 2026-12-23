@@ -1,29 +1,102 @@
 # RELEASE-03 生产运维验收报告
 
 日期：2026-12-23
-范围：RELEASE-03 生产只读检查与 isolated readiness drill 结果
+最终状态：`TECHNICAL_ACCEPTANCE_COMPLETE_WITH_OPERATIONAL_FOLLOW_UPS`
 
-> 本文严格区分“生产环境已通过检查”和“隔离演练结果”。完整演练报告见
-> `docs/management/release-03-installer-drill-fix/READINESS-DRILL-REPORT.json`。
-> 隔离演练不访问生产数据库、真实 OSS 或付费供应商，不能替代生产备份恢复验证。
+> 本文严格区分三类证据：生产验证、隔离演练与自动化测试。
+> 隔离演练与自动化测试不能替代真实生产破坏性验证。
+> 历史 readiness JSON 见
+> `docs/management/release-03-installer-drill-fix/READINESS-DRILL-REPORT.json`，
+> 该文件为历史运行结果，不得修改或将其中的非 root 结果解释为真实生产权限验证。
 
-## 1. 基线
+## 1. 版本与运行基线
 
-- Git main：`e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04`
-- 生产 API Release：`e41617bbb94b277c51d46e14433be738d9025600`
-- 生产 Ops Tools Release：`e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04`
-- 生产主监控、Deadman、备份 Timer 已运行；飞书 FIRING / RECOVERY 已验证。
+| 类别 | 值 |
+| --- | --- |
+| 最新 Git Main | `33db3a9cf329d3c864814b02db9a624b6ae07da7` |
+| 生产 API Release | `e41617bbb94b277c51d46e14433be738d9025600` |
+| 生产 Ops Tools Release | `e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04` |
 
-## 2. 已通过的生产只读检查
+说明：
 
-| 检查项 | 结果 | 证据 |
+- 生产主监控、Deadman、备份 Timer 均已运行；飞书 FIRING / RECOVERY 已验证。
+- Git Main 已更新至 `33db3a9cf329d3c864814b02db9a624b6ae07da7`，但生产 Ops Tools 仍运行
+  `e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04`。
+- 此次 Main 变更仅涉及 isolated readiness drill 和测试，`_permission_ok()` 与生产恢复逻辑未变；
+  不应据此要求升级生产 Ops Tools。
+
+## 2. 证据分类
+
+| 证据类型 | 内容 | 说明 |
+| --- | --- | --- |
+| 生产验证 | 生产健康检查、公开 TLS 证书、生产 SQLite 备份文件、生产备份独立恢复验证及关键业务数据比对 | 基于生产环境实际检查结果 |
+| 隔离演练 | `scripts/ops_readiness_drill.py` 生成的 isolated readiness report | `isolated=true`、`production_access=false`，使用临时/合成数据，不接触生产数据库 |
+| 自动化测试 | 最新 Main 定向回归与 root 权限回归 | 单元/集成测试，不修改生产配置或数据库 |
+
+## 3. 生产验证结果
+
+### 3.1 生产健康检查与公开 TLS 检查
+
+| 检查项 | 状态 | 证据 |
 | --- | --- | --- |
 | 生产健康检查 `/healthz` | PASS | `status=ok`、`release=e41617bbb94b277c51d46e14433be738d9025600`、`worker_enabled=false`、`missing_configuration=[]` |
-| 生产 TLS 证书公开信息 | PASS | Subject `CN=api.snh48stats.top`，Issuer `TrustAsia DV TLS RSA CA 2024`，SAN `api.snh48stats.top`，有效期 `2026-12-20 09:00:00 UTC` 至 `2027-03-20 08:59:59 UTC`，检查时剩余约 87.2 天 |
-| 生产 TLS 证书匹配 | PASS | 线上证书 SHA-256 指纹 `CD:B9:C9:1C:D9:B9:CC:F7:78:4F:19:9C:00:63:07:71:92:C0:DE:EC:11:2C:9A:A8:86:DD:02:1B:DD:3C:94:D1` 与本地证书副本一致 |
-| 告警链路 | PASS（基线声明） | 飞书 FIRING / RECOVERY 已验证；Deadman 独立告警已运行 |
+| 公开 TLS 证书 | PASS | Subject `CN=api.snh48stats.top`，Issuer `TrustAsia DV TLS RSA CA 2024`，SAN `api.snh48stats.top`，有效期 `2026-12-20 09:00:00 UTC` 至 `2027-03-20 08:59:59 UTC` |
+| 告警链路 | PASS | 飞书 FIRING / RECOVERY 已验证；Deadman 独立告警已运行 |
 
-## 3. 隔离演练结果
+### 3.2 生产 SQLite 备份与只读校验
+
+| 检查项 | 状态 | 证据 |
+| --- | --- | --- |
+| 最近备份文件 | PASS | `pocket48-20261223T022236Z.sqlite3` |
+| 文件大小 | PASS | `937984 bytes` |
+| 实际 SHA-256 | PASS | `b82fd3ddd0c81bc16825e406086b6485fa991f929c7c3276bf426bd2dc1bd0dd` |
+| Marker 与实际 SHA-256 一致 | PASS | 一致 |
+| SQLite `quick_check` | PASS | `ok` |
+| SQLite `integrity_check` | PASS | `ok` |
+| 表数量 | PASS | `60` |
+| 迁移数量 | PASS | `45` |
+
+### 3.3 生产备份独立恢复验证
+
+已将生产备份复制到独立隔离目录执行恢复验证（未修改或覆盖生产数据库）：
+
+| 检查项 | 状态 | 结果 |
+| --- | --- | --- |
+| 复制后 SHA-256 | PASS | 与源备份一致 |
+| 恢复数据库 `quick_check` | PASS | `ok` |
+| 恢复数据库 `integrity_check` | PASS | `ok` |
+| 表数量 | PASS | `60` |
+| 迁移数量 | PASS | `45` |
+| 关键业务表记录数量 | PASS | 与生产数据库一致 |
+
+已核对的业务表记录数量：
+
+| 业务表 | 记录数 |
+| --- | --- |
+| `users` | 3 |
+| `user_sessions` | 0 |
+| `jobs` | 0 |
+| `mobile_jobs` | 1 |
+| `mobile_uploads` | 5 |
+| `mobile_budget` | 1 |
+| `mobile_budget_calls` | 3 |
+| `mobile_results` | 2 |
+| `mobile_segments` | 28 |
+| `mobile_stages` | 4 |
+| `schema_migrations` | 45 |
+
+> 说明：上述 `60` 张表来自生产备份/恢复库；下文历史 isolated readiness drill 的
+> `tables=61` 来自合成演练数据库，二者不是同一数据集。
+
+### 3.4 权限环境确认
+
+- root 具有 `CAP_CHOWN`。
+- `/tmp` 文件系统为 `ext4`。
+- root 对 `pocket48` UID/GID 的 `chown` 测试通过。
+- 生产私钥文件权限已确认是 `root:root 600`；历史本地下载目录的 `0666` 仅属于本地副本问题，
+  不代表生产私钥仍存在 `0666` 风险。
+
+## 4. 隔离演练结果（历史 Readiness JSON）
 
 执行命令：
 
@@ -32,77 +105,113 @@
   --output docs/management/release-03-installer-drill-fix/READINESS-DRILL-REPORT.json
 ```
 
-结果：退出码 `0`，`isolated=true`，`production_access=false`，并逐项检查报告 JSON 中所有场景结果（不仅依赖退出码）。
+历史报告字段：`isolated=true`、`production_access=false`、退出码 `0`；逐项结果：
 
-### 3.1 监控告警演练（全部 PASS）
+- 监控告警场景：`api_unavailable`、`api_timeout`、`worker_lost_and_maintenance`、
+  `queue_backlog`、`backup_stale`、`budget`、`receiver_outage_retry`、
+  `monitor_interruption`、`redaction` 全部符合预期。
+- 合成数据备份恢复：`backup_script_ok=true`、`wal_committed_data_present=true`、
+  `integrity="ok"`、`tables=61`、`migrations=45`、`restored_state_matches=true`、
+  `restored_migrations=45`、`corrupt_backup_rejected=true`、
+  `migration_incompatibility_rejected=true`、`restore_failure_rejected=true`、
+  `preserve_dir_present=true`、`safety_gate=null`。
+- 回滚演练：新 Release 启动、旧 Release 健康恢复、回滚选择 `old`、
+  `pending_task_preserved=true`、`single_worker_second_instance_rejected=true`、
+  `calling_budget_after_restart={"reserved_micros":0,"unknown_micros":2000,"states":["unknown"]}`、
+  `repeat_restart_idempotent=true`、`schema_migrations=45`。
+- Mobile layout / Deadman / Ops Installer：`mobile_layout` 各项通过；
+  `deadman` 为 FIRING/RECOVERY 且外部 watchdog 为
+  `not_configured_pending_authorization`；`release_rollback` 全部为 `true`；
+  `install_diagnostics.failed_checks=[]`。
 
-- `api_unavailable`：激活 P0、首次送达 1、重复告警 0、恢复事件与 receiver 事件符合预期。
-- `api_timeout`：`reason_is_timeout=true`、`url_leaked=false`。
-- `worker_lost_and_maintenance`：worker 异常检测、维护静默、恢复事件符合预期。
-- `queue_backlog`：P1 激活与恢复、`user_content_redacted=true`。
-- `backup_stale`：P1 激活与恢复。
-- `budget`：`budget_guard` / `budget_unknown_calls` / `budget_usage_high` 激活与恢复符合预期。
-- `receiver_outage_retry`：失败 1、pending 1、重试后送达、receiver 事件符合预期。
-- `monitor_interruption`：P1 激活与恢复。
-- `redaction`：`receiver_token_in_payloads=false`、`token_in_state=false`。
+### 历史 JSON 中 `ownership_enforced=false` 的含义
 
-### 3.2 备份恢复演练（全部 PASS）
+历史 `READINESS-DRILL-REPORT.json` 在非 root 开发环境生成，`install_diagnostics` 中两次安装的
+`ownership_enforced=false` 表示安装器因非 root 且无法解析服务账户而未执行真实 UID/GID 变更，
+**不是失败结果，也不能作为真实生产所有权验证通过的证据**。该历史 JSON 保持原样，未修改。
 
-- `backup_script_ok=true`
-- `wal_committed_data_present=true`
-- `integrity="ok"`
-- `tables=61`、`migrations=45`
-- `restored_state_matches=true`、`restored_migrations=45`
-- `corrupt_backup_rejected=true`
-- `migration_incompatibility_rejected=true`
-- `restore_failure_rejected=true`
-- `preserve_dir_present=true`
-- `safety_gate=null`（隔离目标不触发生产门禁）
+真实权限验证由下节的 root 权限回归测试作为补充证据单独记录，不伪造、不回写历史演练结果。
 
-### 3.3 回滚演练（全部 PASS）
+## 5. 自动化测试结果
 
-- `new_release_startup_ok=true`
-- `new_slot_health_ok=false`（预期故障注入）
-- `old_slot_health_ok=true`
-- `rollback_choice="old"`
-- `old_release_restored_startup_ok=true`
-- `pending_task_preserved=true`
-- `single_worker_second_instance_rejected=true`
-- `calling_budget_after_restart={"reserved_micros":0,"unknown_micros":2000,"states":["unknown"]}`
-- `repeat_restart_idempotent=true`
-- `schema_migrations=45`
+### 5.1 最新 Main 定向回归
 
-### 3.4 Mobile layout / Deadman / Ops Installer（全部 PASS）
+针对以下测试文件执行：
 
-- `mobile_layout`：监控启动、数据库路径派生、独立 Worker 识别、服务状态未知、内存压力、证书检查、备份损坏检测、预检均通过。
-- `deadman`：`stale_detected=true`、`first_delivered=true`、`deduplicated=true`、`recovery_delivered=true`，事件为 FIRING / RECOVERY，外部 watchdog 仍为 `not_configured_pending_authorization`。
-- `release_rollback`：`install_installed=true`、`install_idempotent=true`、`application_rollback=true`、`database_unchanged=true`、`safety_gate_unchanged=true`。
-- `install_diagnostics.failed_checks=[]`，两次安装 returncode 均为 0。
+- `tests/test_ops_readiness_drill.py`
+- `tests/test_backup_restore.py`
+- `tests/test_review_fix_restore.py`
+- `tests/test_rollback_ops.py`
 
-### 3.5 本次演练权限修复验证
+最新 Main 结果：**47 passed, 1 warning**。
 
-- isolated drill 根目录与恢复目标父目录使用 `0711`：允许 `pocket48` 服务账户遍历，但不允许枚举目录内容。
-- 隔离恢复显式指定独立 `backup_dir`，避免恢复逻辑将目标父目录改为 `0750` 后阻断服务账户遍历。
-- `TemporaryDirectory` 退出时正常清理，无临时残留。
-- Mock receiver 已处理 `BrokenPipeError` / `ConnectionResetError`，完整演练 stderr 无 BrokenPipe traceback。
-- 说明：本地验证环境为非 root，报告 `ownership_enforced=false`；真实 `root` + `pocket48` 的 UID/GID 强制校验仍需在生产主机的隔离演练中确认。
+说明：`StarletteDeprecationWarning` 为依赖兼容性提醒，不是测试失败。
 
-## 4. 尚未执行 / 阻塞的生产检查
+### 5.2 Root 权限回归测试补充证据
 
-以下项目需要生产 SSH 只读访问或生产备份副本，当前未执行，不能标记为通过：
+两个此前失败的权限相关测试已单独以 root 执行，结果为 **2 passed**。
 
-| 类别 | 状态 | 说明 |
-| --- | --- | --- |
-| 最近生产 SQLite 备份、SHA-256、marker、迁移版本 | 未执行 | 当前本机无生产 SSH 密钥，无法读取 `/var/backups/pocket48-mobile` |
-| 生产备份副本隔离恢复演练 | 未执行 | 未取得生产备份文件；已用本地隔离演练验证恢复工具与失败保护逻辑 |
-| 生产 WAL 数据完整性检查 | 未执行 | 需在生产只读快照上执行 |
-| 生产恢复失败不覆盖生产库验证 | 未执行（隔离环境已通过） | 隔离演练 `restore_failure_rejected=true`，生产路径未触碰 |
-| Nginx 证书权限告警实际原因 | 待生产确认 | 需检查 `/etc/nginx/conf.d/pocket48-api.conf` 与证书目录/文件权限；当前公开 TLS 证书有效 |
-| 外部 Watchdog 接入 | 未启用 | 未授权、未启用任何付费服务；建议使用独立外部主机/免费调度器探测 healthz |
+说明：
 
-## 5. 结论
+- 这两个测试属于上述 47 项测试范围，**不得重复累计**。
+- 已确认 root 具有 `CAP_CHOWN`、`/tmp` 为 ext4、root 对 `pocket48` UID/GID 的 `chown` 测试通过。
+- 不需要修改 `scripts/ops_restore.py` 的安全检查或 `_permission_ok()`。
 
-- **隔离演练：PASS（全部场景逐项通过）**。
-- **生产只读网络检查：PASS（healthz 与公开 TLS 证书）**。
-- **生产备份/WAL/恢复/Nginx 权限完整验收：PENDING（等待只读访问或生产侧输出）**。
-- 生产环境未修改：未改配置、数据库、systemd 服务、真实备份或证书。
+## 6. 未关闭事项
+
+以下事项不得擅自标记为 PASS：
+
+### A. 外部 Watchdog
+
+状态：`PENDING_AUTHORIZATION`
+
+- 尚未获得授权，未接入外部独立监控服务。
+- 未擅自开通或启用任何付费服务。
+- 整机离线/断网覆盖在授权并接入外部探测前仍不完整。
+
+### B. Nginx 证书权限告警
+
+状态：`PENDING_INVESTIGATION`
+
+- 需要进一步确认监控告警与实际证书权限检查之间的关系。
+- 已确认当前生产私钥文件权限为 `root:root 600`。
+- 历史本地下载目录的 `0666` 仅为本地副本权限问题，不得描述为生产私钥仍存在该风险。
+
+### C. 生产破坏性恢复失败验证
+
+状态：`PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED`
+（报告分类：`NOT_PERFORMED`）
+
+- 隔离环境下的恢复失败保护测试通过（历史演练 `restore_failure_rejected=true`）。
+- 未在真实生产数据库上执行破坏性恢复失败验证。
+- 不得为了关闭该项而对生产数据库执行破坏性操作。
+
+## 7. 最终验收结论
+
+| 验收项 | 状态 |
+| --- | --- |
+| 生产健康检查 | PASS |
+| 生产备份 SHA256 | PASS |
+| 生产 SQLite 完整性 | PASS |
+| 生产独立恢复 | PASS |
+| 关键业务数据一致性 | PASS |
+| Isolated Readiness Drill | PASS |
+| 自动化测试 | PASS |
+| Root 权限回归测试 | PASS |
+| 外部 Watchdog | PENDING_AUTHORIZATION |
+| Nginx 告警原因 | PENDING_INVESTIGATION |
+| 生产破坏性恢复失败验证 | NOT_PERFORMED（`PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED`） |
+
+**最终状态：`TECHNICAL_ACCEPTANCE_COMPLETE_WITH_OPERATIONAL_FOLLOW_UPS`**
+
+技术验收已完成，但仍存在上述运维后续事项，不得表述为所有生产运维事项均已完成。
+
+## 8. 执行边界声明
+
+本次仅进行验收文档修订与证据整理：
+
+- 未修改 Python 生产代码或 `ops_restore.py`。
+- 未修改 systemd 配置、服务器环境变量。
+- 未操作生产数据库、未执行生产部署。
+- 未重新运行已通过的测试或完整 Readiness Drill。
+- 未接入外部 Watchdog，未启用付费服务。
