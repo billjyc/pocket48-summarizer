@@ -714,11 +714,13 @@ def preflight_issue(
     checks: dict = {"scope_valid": True}
     blocking: list[str] = []
     existing_grant_id = None
+    existing_state = None
+    existing_expires_ms = None
+    existing = None
+    replay = False
     checks["authorization_policy"] = (
         settings.mobile_authorization_policy == GRANT_POLICY
     )
-    if not checks["authorization_policy"]:
-        blocking.append("policy_mismatch")
     checks["restore_safety_gate_inactive"] = not gate_active
     if gate_active:
         blocking.append("restore_safety_gate")
@@ -767,38 +769,50 @@ def preflight_issue(
             checks["migration_applied"] = migration_ready
             if not migration_ready:
                 blocking.append("migration_incomplete")
+            existing = None
+            if migration_ready and has_table("mobile_authorization_grants"):
+                existing = connection.execute(
+                    "SELECT * FROM mobile_authorization_grants WHERE issue_key=?",
+                    (key,),
+                ).fetchone()
+            if existing is not None:
+                if existing["request_digest"] != request_digest:
+                    checks["idempotency"] = "conflict"
+                    blocking.append("issue_key_conflict")
+                else:
+                    try:
+                        _check_row(existing)
+                    except GrantRefused:
+                        checks["idempotency"] = "existing_invalid"
+                        blocking.append("authorization_gate_unavailable")
+                        existing_grant_id = existing["grant_id"]
+                    else:
+                        checks["idempotency"] = "same_request_exists"
+                        existing_grant_id = existing["grant_id"]
+                        existing_state = existing["state"]
+                        existing_expires_ms = existing["expires_ms"]
+                        replay = True
+            else:
+                checks["idempotency"] = "new" if migration_ready else "unknown"
             try:
                 blockers = _single_job_blockers(connection)
             except GrantRefused:
                 blockers = ["active_job_in_progress"]
                 checks["database_consistent"] = False
-                blocking.append("authorization_gate_unavailable")
+                if not replay:
+                    blocking.append("authorization_gate_unavailable")
             checks["no_active_jobs"] = "active_job" not in blockers
             checks["no_active_worker_lease"] = "active_worker_lease" not in blockers
             checks["no_unsettled_calls_or_reservations"] = (
                 "unsettled_budget_calls" not in blockers
             )
-            if "active_job" in blockers or "active_worker_lease" in blockers:
-                blocking.append("active_job_in_progress")
-            if "unsettled_budget_calls" in blockers:
-                blocking.append("budget_calls_unsettled")
+            if not replay:
+                if "active_job" in blockers or "active_worker_lease" in blockers:
+                    blocking.append("active_job_in_progress")
+                if "unsettled_budget_calls" in blockers:
+                    blocking.append("budget_calls_unsettled")
             checks["no_available_grant"] = True
             if has_table("mobile_authorization_grants"):
-                existing = None
-                if migration_ready:
-                    existing = connection.execute(
-                        "SELECT * FROM mobile_authorization_grants WHERE issue_key=?",
-                        (key,),
-                    ).fetchone()
-                if existing is not None:
-                    if existing["request_digest"] == request_digest:
-                        checks["idempotency"] = "same_request_exists"
-                        existing_grant_id = existing["grant_id"]
-                    else:
-                        checks["idempotency"] = "conflict"
-                        blocking.append("issue_key_conflict")
-                else:
-                    checks["idempotency"] = "new"
                 available = connection.execute(
                     "SELECT grant_id FROM mobile_authorization_grants "
                     "WHERE state='available' AND expires_ms>?",
@@ -806,9 +820,8 @@ def preflight_issue(
                 ).fetchone()
                 if available is not None:
                     checks["no_available_grant"] = False
-                    blocking.append("authorization_already_available")
-            else:
-                checks["idempotency"] = "unknown"
+                    if not replay:
+                        blocking.append("authorization_already_available")
             if has_table("mobile_budget"):
                 ledger = connection.execute(
                     "SELECT * FROM mobile_budget WHERE id=1"
@@ -818,43 +831,60 @@ def preflight_issue(
                 if failure == "budget_unknown_present":
                     checks["budget_guard_ok"] = True
                     checks["no_unknown_costs"] = False
-                    blocking.append("budget_unknown_present")
+                    if not replay:
+                        blocking.append("budget_unknown_present")
                 elif failure is not None:
                     checks["budget_guard_ok"] = False
                     checks["no_unknown_costs"] = (
                         ledger is None or ledger["unknown_micros"] == 0
                     )
-                    blocking.append(failure)
+                    if not replay:
+                        blocking.append(failure)
                 else:
                     checks["budget_guard_ok"] = True
                     checks["no_unknown_costs"] = True
                 if ledger is None:
-                    blocking.append("budget_guard_unavailable")
+                    if not replay:
+                        blocking.append("budget_guard_unavailable")
                     checks["ledger_limit_covers_grant"] = False
                 else:
                     checks["ledger_limit_covers_grant"] = (
                         max_budget_micros
                         <= min(ledger["limit_micros"], MAX_GRANT_BUDGET_MICROS)
                     )
-                    if not checks["ledger_limit_covers_grant"]:
+                    if not checks["ledger_limit_covers_grant"] and not replay:
                         blocking.append("grant_budget_exceeds_ledger")
             else:
                 checks["budget_ledger_present"] = False
                 checks["budget_guard_ok"] = False
                 checks["no_unknown_costs"] = False
                 checks["ledger_limit_covers_grant"] = False
-                blocking.append("budget_guard_unavailable")
+                if not replay:
+                    blocking.append("budget_guard_unavailable")
         except sqlite3.Error:
             checks["database_accessible"] = False
             blocking.append("database_unavailable")
         finally:
             if connection is not None:
                 connection.close()
+    if not checks["authorization_policy"] and not replay:
+        blocking.append("policy_mismatch")
     blocking = sorted(set(blocking))
+    if replay:
+        note = (
+            "same idempotency key and request parameters: existing grant would "
+            "be returned (pass --confirm to replay)"
+        )
+    elif not blocking:
+        note = "pass --confirm to create the grant"
+    else:
+        note = "resolve blocking checks before confirming"
     return {
         "dry_run": True,
         "action": "issue",
         "ok": not blocking,
+        "would_create": existing is None,
+        "replay": replay,
         "database_path": str(database.path),
         "scope": scope.as_dict(),
         "max_budget_micros": max_budget_micros,
@@ -866,9 +896,9 @@ def preflight_issue(
         "checks": checks,
         "blocking": blocking,
         "existing_grant_id": existing_grant_id,
-        "note": "pass --confirm to create the grant"
-        if not blocking
-        else "resolve blocking checks before confirming",
+        "existing_state": existing_state,
+        "existing_expires_ms": existing_expires_ms,
+        "note": note,
     }
 
 

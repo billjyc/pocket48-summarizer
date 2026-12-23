@@ -1060,6 +1060,14 @@ def test_admin_cli_dry_run_issue_idempotency_revoke_and_status(
     grant_id = created["grant_id"]
     assert created["authorization_reference"] == "CHANGE-2026-TEST"
 
+    assert cli.main(issue_args) == 0
+    replay_dry = json.loads(capsys.readouterr().out)
+    assert replay_dry["ok"] is True
+    assert replay_dry["replay"] is True
+    assert replay_dry["would_create"] is False
+    assert replay_dry["blocking"] == []
+    assert replay_dry["existing_grant_id"] == grant_id
+
     assert cli.main(issue_args + ["--confirm"]) == 0
     again = json.loads(capsys.readouterr().out)
     assert again["created"] is False and again["grant_id"] == grant_id
@@ -1668,6 +1676,126 @@ def test_cli_dry_run_is_true_read_only_preflight(tmp_path, capsys, monkeypatch):
             restore_gate=False,
         )
     assert exc.value.code == "invalid_scope"
+
+
+async def test_preflight_idempotent_replay_distinguishes_existing_grant(tmp_path):
+    async with mobile_app(tmp_path) as (client, service, settings, database, _, _):
+        now = authorization.now_ms()
+        issued = issue(
+            database,
+            settings,
+            key="replay-key",
+            at_ms=now,
+            expires_ms=now + HOUR,
+        )
+        preview = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 60_000 + HOUR,
+            issue_key="replay-key",
+            validity_ms=HOUR,
+            at_ms=now + 60_000,
+            restore_gate=False,
+        )
+        assert preview["ok"] is True
+        assert preview["replay"] is True
+        assert preview["would_create"] is False
+        assert preview["blocking"] == []
+        assert preview["existing_grant_id"] == issued["grant_id"]
+        assert preview["existing_state"] == "available"
+        assert preview["existing_expires_ms"] == issued["expires_ms"]
+        assert preview["checks"]["idempotency"] == "same_request_exists"
+        assert "authorization_already_available" not in preview["blocking"]
+        assert len(rows(database, "SELECT * FROM mobile_authorization_grants")) == 1
+        assert len(events(database, issued["grant_id"])) == 1
+
+        replayed = issue(
+            database,
+            settings,
+            key="replay-key",
+            at_ms=now + 60_000,
+            expires_ms=now + 60_000 + HOUR,
+        )
+        assert replayed["created"] is False
+        assert replayed["grant_id"] == issued["grant_id"]
+        assert replayed["expires_ms"] == issued["expires_ms"]
+
+        response, _ = await create_job(client, service)
+        assert response.status_code == 202, response.text
+        active_replay = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 120_000 + HOUR,
+            issue_key="replay-key",
+            validity_ms=HOUR,
+            at_ms=now + 120_000,
+            restore_gate=False,
+        )
+        assert active_replay["ok"] is True
+        assert active_replay["replay"] is True
+        assert active_replay["blocking"] == []
+        assert active_replay["existing_state"] == "consumed"
+        assert active_replay["checks"]["no_active_jobs"] is False
+
+        new_issuance = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-NEW",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 120_000 + HOUR,
+            issue_key="new-key",
+            validity_ms=HOUR,
+            at_ms=now + 120_000,
+            restore_gate=False,
+        )
+        assert new_issuance["ok"] is False
+        assert new_issuance["would_create"] is True
+        assert "active_job_in_progress" in new_issuance["blocking"]
+
+        conflict = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, False, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 120_000 + HOUR,
+            issue_key="replay-key",
+            validity_ms=HOUR,
+            at_ms=now + 120_000,
+            restore_gate=False,
+        )
+        assert conflict["ok"] is False
+        assert conflict["replay"] is False
+        assert "issue_key_conflict" in conflict["blocking"]
+
+        gate = Path(settings.data_dir) / GATE_FILENAME
+        gate.write_text('{"version":1}', encoding="utf-8")
+        gated_replay = authorization.preflight_issue(
+            database,
+            settings,
+            scope=GrantScope(True, True, False),
+            authorization_reference="CHANGE-TEST-001",
+            max_budget_micros=5_000_000,
+            created_by="owner",
+            expires_ms=now + 120_000 + HOUR,
+            issue_key="replay-key",
+            validity_ms=HOUR,
+            at_ms=now + 120_000,
+        )
+        assert gated_replay["ok"] is False
+        assert gated_replay["replay"] is True
+        assert "restore_safety_gate" in gated_replay["blocking"]
 
 
 async def test_preflight_and_issue_idempotency_semantics(tmp_path):

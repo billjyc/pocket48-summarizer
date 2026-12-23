@@ -59,7 +59,7 @@
 
 状态机：`available -> consumed`（与任务创建同事务、不可逆）、`available -> revoked`（管理员撤销，不可逆）、`available -> expired`（过期，不可逆；由新批次发放或有效状态判断体现）。
 
-- **发放（FIX-01/FIX-05）**：仅通过 `scripts/mobile_authorize.py issue --confirm`。校验操作人、授权依据、范围（`analysis` 必选，`highlight_reanalysis` 需先包含 `highlights`）、`max_budget_micros`（`0 < x <= ¥5` 且 `<=` 权威账本 `limit_micros`）、有效期（`>0` 且 `<=366 天`）、幂等键（同幂等键 + 相同请求参数含 `validity_ms` 返回原批次且不延长有效期；不同范围/预算/依据/有效期均明确冲突）；`restore-safety-gate` 生效、账本异常或 `unknown_micros>0` 一律拒绝；同一时刻仅允许一个可用批次；存在未完成任务、有效 Worker lease、未释放预算预占或 `calling` 调用时禁止发放新批次；过期旧批次在发放新批次时转为 `expired` 并写审计事件。签发在 `BEGIN IMMEDIATE` 写事务内重新校验全部关键条件。
+- **发放（FIX-01/FIX-05）**：仅通过 `scripts/mobile_authorize.py issue --confirm`。校验操作人、授权依据、范围（`analysis` 必选，`highlight_reanalysis` 需先包含 `highlights`）、`max_budget_micros`（`0 < x <= ¥5` 且 `<=` 权威账本 `limit_micros`）、有效期（`>0` 且 `<=366 天`）、幂等键（同幂等键 + 相同请求参数含 `validity_ms` 返回原批次且不延长有效期；不同范围/预算/依据/有效期均明确冲突）；`restore-safety-gate` 生效、账本异常或 `unknown_micros>0` 一律拒绝；同一时刻仅允许一个可用批次；存在未完成任务、有效 Worker lease、未释放预算预占或 `calling` 调用时禁止发放新批次；过期旧批次在发放新批次时转为 `expired` 并写审计事件。签发在 `BEGIN IMMEDIATE` 写事务内重新校验全部关键条件。CLI dry-run 对同幂等键同参数明确返回 `replay=true`、`would_create=false`、`existing_grant_id`，不因已有可用授权或活跃任务产生误导性阻塞；不同参数明确 `issue_key_conflict`；新授权发放的全部门禁保持不变。
 - **消费（FIX-01）**：`POST /api/mobile/v1/analysis-jobs` 在 `BEGIN IMMEDIATE` 事务内：幂等重放校验（保留已消费历史任务的幂等重放）；校验上传/音频；`consume_grant()` 校验迁移就绪、恢复门禁、预算门禁、不存在未完成任务/Worker lease/未结算付费调用、唯一可用批次、generation 为最新、未过期、请求范围（`options.highlights`）被授权范围覆盖；条件更新为 `consumed` 并写 `consumed` 事件；随后执行队列限制并插入 Job/绑定上传/幂等记录。任一步失败事务整体回滚，授权恢复可用。
 - **重放（FIX-01/FIX-06）**：相同 `Idempotency-Key` + 同 payload 返回原 Job，并校验 grant 确为同一 Job、owner 一致且 Job 存在；v1 历史任务/迁移后消费任务均可重放；不同 payload 仍为 `409 idempotency_conflict`。
 - **撤销**：仅 `available` 且未过期批次可撤销；同操作人同原因重复撤销幂等返回；已消费/已过期/其他撤销请求拒绝。
@@ -120,7 +120,7 @@
 bash -c 'mapfile -t tests < <(grep -v "^[[:space:]]*#" .github/ci/g4b-authorization-tests.txt | sed "/^[[:space:]]*$/d"); .venv/bin/python -m pytest -q "${tests[@]}"'
 ```
 
-本地全量回归（`pytest -q`）：**971 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **42 passed**，覆盖 FIX-01～FIX-06 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、CLI 只读预检与幂等冲突、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
+本地全量回归（`pytest -q`）：**972 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **43 passed**，覆盖 FIX-01～FIX-06 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、CLI 只读预检与幂等重放/冲突（合法重放返回已有授权且不产生误导性阻塞）、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
 
 GitHub Actions 实测（PR #19）：
 
@@ -181,6 +181,7 @@ GitHub Actions 实测（PR #19）：
 
 ### 回滚与故障恢复（FIX-04）
 
+- **前向恢复策略**：生产升级手册统一采用 **Migration 046 兼容的前向恢复策略**：不删除 Migration 046 迁移记录，不删除授权表或审计事件，不清空或重建历史费用账本；故障时通过关闭付费、撤销未消费批次、保持 046 兼容 Release 或部署前向修复 Release 恢复。
 - **不可回退到 pre-046 Release**：当前生产 Release `e41617bbb94b277c51d46e14433be738d9025600` 不含 Migration 046。应用迁移 046 后，`rollback_mobile_release.py` 会因数据库存在目标 Release 不认识的迁移而拒绝回滚（错误信息明确提示 Migration 046 不可回退）；这是正确保护，禁止删除 `schema_migrations` 046 记录、删除授权表/事件或关闭迁移兼容检查。
 - **安全降级/故障隔离（首选）**：保持包含 Migration 046 的当前或前向修复 Release 运行，停止付费调用：关闭 `MOBILE_ANALYSIS_ENABLED=false`、`MOBILE_HIGHLIGHTS_ENABLED=false`（`MOBILE_HIGHLIGHT_REANALYSIS_ENABLED=false`），停止或排空 Worker；通过 `scripts/mobile_authorize.py revoke --confirm` 撤销未消费批次；保留数据库、授权表、审计事件与历史账本不动。该路径已在隔离测试中验证回滚脚本拒绝后数据库哈希、门禁文件、账本与迁移记录均不变。
 - **前向恢复**：修复问题后部署新的 046-compatible Release；如外部付费状态未知或已触发 `restore-safety-gate.json`，必须保持付费关闭并按既有 Runbook 完成对账后显式移除门禁，禁止自动清除、禁止用旧备份覆盖并忽略已发生费用。
