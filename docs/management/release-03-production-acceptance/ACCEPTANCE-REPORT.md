@@ -13,23 +13,24 @@
 
 | 类别 | 值 |
 | --- | --- |
-| 最新 Git Main | `33db3a9cf329d3c864814b02db9a624b6ae07da7` |
+| 最新 Git Main | `619e301a9bd5328e3ea648bff0880b7c4d844e37` |
+| RELEASE-03 运维代码基线 | `33db3a9cf329d3c864814b02db9a624b6ae07da7` |
 | 生产 API Release | `e41617bbb94b277c51d46e14433be738d9025600` |
 | 生产 Ops Tools Release | `e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04` |
 
 说明：
 
 - 生产主监控、Deadman、备份 Timer 均已运行；飞书 FIRING / RECOVERY 已验证。
-- Git Main 已更新至 `33db3a9cf329d3c864814b02db9a624b6ae07da7`，但生产 Ops Tools 仍运行
-  `e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04`。
-- 此次 Main 变更仅涉及 isolated readiness drill 和测试，`_permission_ok()` 与生产恢复逻辑未变；
-  不应据此要求升级生产 Ops Tools。
+- 最新 Git Main 已更新至 `619e301a9bd5328e3ea648bff0880b7c4d844e37`（619e301）。
+- `33db3a9cf329d3c864814b02db9a624b6ae07da7` 保留为 RELEASE-03 运维代码基线。
+- 生产 Ops Tools 仍运行旧版 `e85d792d64c70a741fe0f2cbd1d9b402f0b9cb04`；Main 后续变更不改变
+  RELEASE-03 运维代码基线，也不应据此要求升级生产 Ops Tools。
 
 ## 2. 证据分类
 
 | 证据类型 | 内容 | 说明 |
 | --- | --- | --- |
-| 生产验证 | 生产健康检查、公开 TLS 证书、生产 SQLite 备份文件、生产备份独立恢复验证及关键业务数据比对 | 基于生产环境实际检查结果 |
+| 生产验证 | 生产健康检查、公开 TLS 证书、生产 SQLite 备份文件、生产备份独立副本恢复验证及关键业务数据比对 | 基于生产环境实际检查结果；备份副本恢复验证不等于生产恢复程序实测 |
 | 隔离演练 | `scripts/ops_readiness_drill.py` 生成的 isolated readiness report | `isolated=true`、`production_access=false`，使用临时/合成数据，不接触生产数据库 |
 | 自动化测试 | 最新 Main 定向回归与 root 权限回归 | 单元/集成测试，不修改生产配置或数据库 |
 
@@ -56,9 +57,13 @@
 | 表数量 | PASS | `60` |
 | 迁移数量 | PASS | `45` |
 
-### 3.3 生产备份独立恢复验证
+### 3.3 生产备份独立副本恢复验证（非生产恢复程序实测）
 
-已将生产备份复制到独立隔离目录执行恢复验证（未修改或覆盖生产数据库）：
+已将生产备份复制到独立隔离目录执行副本恢复校验（未修改或覆盖生产数据库）：
+
+> **边界说明**：本节仅完成生产备份副本在隔离目录中的数据库恢复验证与数据一致性比对，
+> **不等于生产恢复程序实测**。未停止生产 API/Worker/备份 Timer，未在生产路径执行
+> `ops_restore.py restore`，未替换生产数据库，也未执行生产维护锁、写入方确认或安全门禁切换流程。
 
 | 检查项 | 状态 | 结果 |
 | --- | --- | --- |
@@ -201,6 +206,9 @@
 | 外部 Watchdog | PENDING_AUTHORIZATION |
 | Nginx 告警原因 | PENDING_INVESTIGATION |
 | 生产破坏性恢复失败验证 | NOT_PERFORMED（`PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED`） |
+
+> 注：表中的“生产独立恢复”指生产备份副本在独立隔离目录完成的恢复验证，
+> 不等于生产恢复程序实测。
 
 **最终状态：`TECHNICAL_ACCEPTANCE_COMPLETE_WITH_OPERATIONAL_FOLLOW_UPS`**
 
