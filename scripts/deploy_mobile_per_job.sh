@@ -60,6 +60,31 @@ for unit in units:
         raise SystemExit("Missing executable for "+unit)
     Path(backup,unit).write_text("[Service]\nExecStart=\nExecStart="+" ".join(args)+"\n")
 PY
+verify() {
+  local pid
+  pid=$(systemctl show "$1" -p MainPID --value)
+  [[ $pid =~ ^[1-9][0-9]*$ && $(exec_path "$1") == "$R"/.venv/bin/* ]] || return 1
+  "$py" - "$pid" "$sha" "$1" <<'PY'
+import json,sys,time
+from pathlib import Path
+pid,sha,unit=sys.argv[1:]
+try:
+    env=Path("/proc",pid,"environ").read_bytes().split(b"\0")
+    required=["APP_RELEASE="+sha,"MOBILE_SINGLE_JOB_GATE_ENABLED=false",
+              "MOBILE_BUDGET_CNY=5","DATA_DIR=/var/lib/pocket48-mobile",
+              "DATABASE_NAME=mobile.sqlite3"]
+    if not all(x.encode() in env for x in required):
+        sys.exit(1)
+    if unit.endswith("-worker.service"):
+        directory=next((x.split(b"=",1)[1].decode() for x in env
+                        if x.startswith(b"MAINTENANCE_DIR=")), "/var/lib/pocket48-mobile")
+        beat=json.loads(Path(directory,"mobile-worker-heartbeat").read_text())
+        if beat["pid"] != int(pid) or abs(time.time()*1000-beat["updated_ms"])>45000:
+            sys.exit(1)
+except (OSError,ValueError,KeyError):
+    sys.exit(1)
+PY
+}
 check_idle() {
   "$py" - "$db" "$@" <<'PY'
 import sqlite3,sys
