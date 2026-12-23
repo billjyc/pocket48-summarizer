@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import grp
 import json
 import os
+import pwd
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -24,6 +27,32 @@ from pocket48_summarizer.config import Settings  # noqa: E402
 from pocket48_summarizer.db import Database  # noqa: E402
 from pocket48_summarizer.mobile.api import create_mobile_service  # noqa: E402
 from pocket48_summarizer.mobile.safety_gate import GATE_FILENAME  # noqa: E402
+
+
+def _root_pocket48_ready() -> bool:
+    if os.geteuid() != 0:
+        return False
+    try:
+        pwd.getpwnam("pocket48")
+        grp.getgrnam("pocket48")
+    except KeyError:
+        return False
+    return True
+
+
+requires_real_root_pocket48 = pytest.mark.skipif(
+    not _root_pocket48_ready(),
+    reason="needs root plus an existing pocket48 account",
+)
+
+
+def _run_as_pocket48(*args: str) -> subprocess.CompletedProcess[str]:
+    if shutil.which("runuser"):
+        command = ["runuser", "-u", "pocket48", "--", *args]
+    else:
+        script = " ".join(shlex.quote(arg) for arg in args)
+        command = ["su", "-s", "/bin/sh", "pocket48", "-c", script]
+    return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -780,8 +809,10 @@ def test_post_switch_validation_failure_reports_changed_and_keeps_journal(
 
 def test_permissions_preserved_and_inaccessible_target_refused(
     isolated_traversable_tmp,
+    local_test_identity,
 ):
     tmp_path = isolated_traversable_tmp
+    identity = pwd.getpwnam(local_test_identity)
     current, backup = _isolated_case(tmp_path)
     current.parent.chmod(0o711)
     os.chmod(current, 0o640)
@@ -795,6 +826,7 @@ def test_permissions_preserved_and_inaccessible_target_refused(
         backup_dir=tmp_path / "preserve",
         runtime_dir=tmp_path / "run",
         proc_root=tmp_path / "proc",
+        service_user=local_test_identity,
     )
     assert result["restored"] is True
     stat_after = current.stat()
@@ -818,14 +850,20 @@ def test_permissions_preserved_and_inaccessible_target_refused(
         backup_dir=tmp_path / "preserve2",
         runtime_dir=tmp_path / "run2",
         proc_root=tmp_path / "proc",
+        service_user=local_test_identity,
     )
     assert result2["restored"] is True
-    assert new_target.stat().st_mode & 0o777 == 0o600
+    new_stat = new_target.stat()
+    assert (new_stat.st_uid, new_stat.st_gid) == (
+        identity.pw_uid,
+        identity.pw_gid,
+    )
+    assert new_stat.st_mode & 0o777 == 0o600
     assert ops_restore._permission_ok(
-        new_target, os.getuid(), os.getgid(), write=True
+        new_target, identity.pw_uid, identity.pw_gid, write=True
     )
     assert not ops_restore._permission_ok(
-        new_target, os.getuid() + 1, os.getgid() + 1, write=True
+        new_target, identity.pw_uid + 1, identity.pw_gid + 1, write=True
     )
 
     missing_user = tmp_path / "missing-user.sqlite3"
@@ -842,6 +880,51 @@ def test_permissions_preserved_and_inaccessible_target_refused(
             service_user="definitely-no-such-user-p48",
         )
     assert not missing_user.exists()
+
+
+@requires_real_root_pocket48
+def test_root_pocket48_restore_ownership_permissions_and_parent_traversal(
+    isolated_traversable_tmp,
+):
+    root = isolated_traversable_tmp
+    source = seed_full_db(root / "source" / "pocket48.sqlite3")
+    backup = make_backup(source, root / "backup.sqlite3")
+    target_dir = root / "restore-target"
+    target_dir.mkdir()
+    target_dir.chmod(0o711)
+    target = target_dir / "pocket48.sqlite3"
+    result = ops_restore.restore_backup(
+        backup,
+        target,
+        MIGRATIONS,
+        isolate=True,
+        backup_dir=root / "preserve",
+    )
+    assert result["restored"] is True
+
+    service_uid = pwd.getpwnam("pocket48").pw_uid
+    service_gid = grp.getgrnam("pocket48").gr_gid
+    stat_result = target.stat()
+    assert (stat_result.st_uid, stat_result.st_gid) == (
+        service_uid,
+        service_gid,
+    )
+    assert stat_result.st_mode & 0o777 == 0o600
+    for directory in (root, target_dir):
+        dir_stat = directory.stat()
+        assert dir_stat.st_mode & 0o777 == 0o711
+        assert ops_restore._mode_allows(
+            dir_stat, service_uid, service_gid, execute=True
+        )
+        assert not ops_restore._mode_allows(
+            dir_stat, service_uid, service_gid
+        )
+    assert ops_restore._permission_ok(
+        target, service_uid, service_gid, write=True
+    )
+    assert _run_as_pocket48("test", "-r", str(target)).returncode == 0
+    assert _run_as_pocket48("test", "-x", str(root)).returncode == 0
+    assert _run_as_pocket48("test", "-x", str(target_dir)).returncode == 0
 
 
 def test_process_killed_during_staging_is_detected_fail_closed(tmp_path):
