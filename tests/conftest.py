@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -212,6 +214,33 @@ def production_db_snapshot():
 from pocket48_summarizer.config import Settings
 from pocket48_summarizer.db import Database
 from pocket48_summarizer.repository import JobRepository
+
+
+@pytest.fixture
+def isolated_traversable_tmp():
+    """Independent temp root outside pytest's 0700 tmp_path chain.
+
+    0711 allows traversal without directory enumeration. Cleanup runs even
+    when a test fails.
+    """
+    path = Path(
+        tempfile.mkdtemp(prefix="p48-isolated-restore-test-", dir="/tmp")
+    )
+    path.chmod(0o711)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
+@pytest.fixture
+def local_test_identity():
+    """Explicit test identity for ordinary (non-root) permission tests.
+
+    Prevents host ``pocket48`` account resolution from leaking into tests run
+    by an ordinary user; real pocket48 DAC is covered by the root-only test.
+    """
+    return pwd.getpwuid(os.getuid()).pw_name
 
 
 @pytest.fixture
