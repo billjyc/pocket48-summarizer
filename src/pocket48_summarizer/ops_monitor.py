@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import logsafe, ops_profile
+from . import alert_notify, logsafe, ops_profile
 from .mobile.safety_gate import GATE_FILENAME
 
 log = logging.getLogger("pocket48_summarizer.ops_monitor")
@@ -575,52 +575,14 @@ class OpsMonitor:
     def _send_webhook(self, payload: dict[str, Any]) -> tuple[bool, str]:
         config = self.config
         self._stat_add("network_requests")
-        body = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "pocket48-ops-monitor/1",
-        }
-        if config.webhook_token:
-            header = config.webhook_header or "Authorization"
-            token = config.webhook_token
-            if header.lower() == "authorization" and not token.lower().startswith(
-                "bearer "
-            ):
-                token = f"Bearer {token}"
-            headers[header] = token
-        request = urllib.request.Request(
+        return alert_notify.send_feishu_alert(
             config.webhook_url,
-            data=body,
-            headers=headers,
-            method="POST",
+            payload,
+            config.alert_timeout_seconds,
+            header=config.webhook_header,
+            token=config.webhook_token,
+            user_agent="pocket48-ops-monitor/1",
         )
-        try:
-            with urllib.request.urlopen(
-                request, timeout=config.alert_timeout_seconds
-            ) as response:
-                with contextlib.suppress(Exception):
-                    response.read(512)
-                if 200 <= int(response.status) < 300:
-                    return True, ""
-                return False, f"http_status_{int(response.status)}"
-        except urllib.error.HTTPError as exc:
-            code = int(exc.code)
-            with contextlib.suppress(Exception):
-                exc.close()
-            return False, f"http_status_{code}"
-        except urllib.error.URLError as exc:
-            lowered = str(exc.reason).lower()
-            if isinstance(exc.reason, ssl.SSLError) or "certificate" in lowered:
-                return False, "tls_error"
-            if isinstance(exc.reason, TimeoutError) or "timed out" in lowered:
-                return False, "timeout"
-            return False, "connection_error"
-        except TimeoutError:
-            return False, "timeout"
-        except OSError:
-            return False, "connection_error"
 
     # ------------------------------------------------------------------
     # Signal collection
@@ -2141,7 +2103,8 @@ class OpsMonitor:
             payload = item["payload"]
             if not config.webhook_url:
                 log.warning(
-                    "ALERT not_configured key=%s event=%s severity=%s",
+                    "ALERT not_configured key=%s event=%s severity=%s "
+                    "reason=OPS_ALERT_WEBHOOK_URL_missing",
                     item.get("key"),
                     item.get("event"),
                     payload.get("severity"),

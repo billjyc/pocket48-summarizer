@@ -41,6 +41,31 @@ MIGRATIONS = ROOT / "src" / "pocket48_summarizer" / "migrations"
 RELEASE = "a" * 40
 
 
+def _parse_feishu_alert(body: bytes) -> dict:
+    envelope = json.loads(body)
+    if envelope.get("msg_type") != "text":
+        raise ValueError("unexpected message type")
+    fields: dict[str, str] = {}
+    for line in envelope["content"]["text"].splitlines():
+        if "：" in line:
+            key, value = line.split("：", 1)
+            fields[key.strip()] = value
+    event = {"FIRING": "firing", "RECOVERY": "recovery"}.get(
+        fields.get("事件", ""), fields.get("事件", "").lower()
+    )
+    return {
+        "event": event,
+        "key": fields.get("告警键", ""),
+        "severity": fields.get("级别", ""),
+        "title": fields.get("标题", ""),
+        "message": fields.get("详情", ""),
+        "owner": fields.get("负责人", ""),
+        "runbook": fields.get("Runbook", ""),
+        "environment": fields.get("环境", ""),
+        "text": envelope["content"]["text"],
+    }
+
+
 class MockServer:
     def __init__(self) -> None:
         self.health_status = 200
@@ -89,10 +114,10 @@ class MockServer:
                 with outer.lock:
                     if outer.alert_status == 200:
                         try:
-                            outer.alerts.append(json.loads(body))
-                        except ValueError:
+                            outer.alerts.append(_parse_feishu_alert(body))
+                        except (ValueError, KeyError, TypeError):
                             pass
-                self._send(outer.alert_status, {"ok": True})
+                self._send(outer.alert_status, {"code": 0, "msg": "success"})
 
             def log_message(self, *_args):
                 return

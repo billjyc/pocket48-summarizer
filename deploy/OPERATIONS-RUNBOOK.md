@@ -93,6 +93,7 @@ sudo -u pocket48 "$R/.venv/bin/python" "$R/scripts/check_mobile_deploy.py" \
 - 接收端发送失败进入 pending 队列，60s 起指数退避（上限 900s，默认最多 5 次）；耗尽后写脱敏 `dead_letters`；未配置 webhook 仅写 journald 并标 `not_configured`，**不视为生产送达**。
 - payload 仅固定字段（key/severity/title/message/runbook/value/threshold/timestamp/owner）；消息/状态/日志经 `logsafe.scrub` 脱敏。
 - 接收端配置（`/etc/pocket48-mobile/ops-monitor.env` 0640 root:pocket48）：`OPS_ALERT_WEBHOOK_URL`（HTTPS，隔离回环 HTTP 仅演练）、`OPS_ALERT_WEBHOOK_HEADER`、`OPS_ALERT_WEBHOOK_TOKEN`、`OPS_ALERT_OWNER`（默认占位 `unassigned (待所有者确认)`）。
+- 飞书自定义机器人传输：主监控与独立 dead-man 共用适配模块，把内部告警转换为带 `Pocket48` 标识的 `msg_type=text` 消息（含环境/级别/FIRING 或 RECOVERY/标题/详情/时间/负责人）；仅 HTTP 2xx 且响应 JSON `code=0` 视为送达，否则进入既有重试/Dead Letter。Webhook URL 仅通过 URL 鉴权，`OPS_ALERT_WEBHOOK_TOKEN` 留空时不附加 Authorization Header；错误日志与消息不输出完整 Webhook 或凭据。
 - 维护静默：发布/恢复前创建 `/run/pocket48-mobile/ops-maintenance`（deploy/恢复脚本也会创建 `worker-maintenance`）；仅抑制非 P0，P0 永不静默。
 - **待所有者确认（仍阻塞发布）**：真实负责人/值班升级、真实接收渠道、生产送达验证、阈值标定、`OPS_METRICS_ENABLED` 生产启用、外部 watchdog 渠道。
 
