@@ -187,3 +187,8 @@ ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py   # 
 
 - 未验证：真实 root UID/GID、真实服务账户 DAC 拒绝、`systemd-analyze verify`、生产安装与 Timer 启用。
 - systemd 模板核对结果：`User/Group=pocket48`、`POCKET48_BACKUP_DIR=/var/backups/pocket48-mobile`、`ReadWritePaths` 含该目录，无需修改，未改为 root 运行。
+
+### FIX-07 CI 结果
+
+- Commit `a7de0c4`：https://github.com/billjyc/pocket48-summarizer/actions/runs/51207056071 — success
+- Smoke：28 个选择 → `29 passed, 1 warning in 13.51s`（含新增 `test_fix07_daily_backup_dir_is_service_writable_and_separate`、`test_fix07_dry_run_plan_separates_backup_directories`）
