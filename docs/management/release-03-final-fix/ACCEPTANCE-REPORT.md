@@ -221,3 +221,8 @@ ruff format --check <同上>                                                    
 **模拟与真实权限的区分**：`test_fix08_missing_ancestors_use_their_own_policy` 在映射根中运行，mode/owner 断言真实有效，但“服务账户能否进入/写入”由当前进程代替，属于模拟验证；真实 Linux DAC（`runuser -u pocket48` 进入/写入/读取拒绝）只在 `test_fix08_real_root_backup_permission_matrix` 中执行，本机未执行，不得视为已通过。
 
 未验证：真实 root UID/GID 与 DAC 行为、`systemd-analyze verify`、生产目录实际权限、生产安装与 Timer 启用。
+
+### FIX-08 CI 结果
+
+- Commit `bfecd30`：https://github.com/billjyc/pocket48-summarizer/actions/runs/51210476842 — success
+- Smoke：29 个选择 → `30 passed, 1 warning in 11.61s`（含 `test_fix08_missing_ancestors_use_their_own_policy`）
