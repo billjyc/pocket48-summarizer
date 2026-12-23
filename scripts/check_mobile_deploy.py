@@ -11,13 +11,14 @@ for path in (ROOT / "src", ROOT / "scripts"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from mobile_prod_preflight import main as preflight_main  # noqa: E402
+from mobile_prod_preflight import main as preflight_main
 
 
 def main(argv=None) -> int:
-    args = ["--mode", "post-deploy", "--strict"]
-    if argv:
-        args.extend(argv)
+    # ``argv is None`` means "invoked from the command line": forward the real
+    # process arguments instead of silently dropping them (FIX-04).
+    forwarded = list(sys.argv[1:] if argv is None else argv)
+    args = ["--mode", "post-deploy", "--strict", *forwarded]
     return preflight_main(args)
 
 

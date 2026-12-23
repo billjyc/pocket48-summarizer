@@ -50,7 +50,7 @@ def _cert_days_left(cert_path: str, now_ms: int) -> tuple[float | None, str]:
             cert = x509.load_der_x509_certificate(raw)
         not_after = cert.not_valid_after_utc.timestamp()
         return round((not_after * 1000 - now_ms) / 86_400_000, 1), "ok"
-    except Exception:
+    except Exception:  # noqa: BLE001 - unreadable certificate is reported, not raised
         return None, "unreadable"
 
 
@@ -69,9 +69,7 @@ def _nginx_cert_path(conf_path: str) -> str:
     return ""
 
 
-def probe_health(
-    url: str, timeout: float = 5.0, ca_file: str = ""
-) -> dict[str, Any]:
+def probe_health(url: str, timeout: float = 5.0, ca_file: str = "") -> dict[str, Any]:
     started = time.perf_counter()
     result: dict[str, Any] = {
         "url": url,
@@ -108,9 +106,7 @@ def probe_health(
                         "status": payload.get("status"),
                         "release": payload.get("release"),
                         "worker_enabled": payload.get("worker_enabled"),
-                        "missing_configuration": payload.get(
-                            "missing_configuration"
-                        ),
+                        "missing_configuration": payload.get("missing_configuration"),
                     }
             except (UnicodeDecodeError, ValueError):
                 result["error"] = "invalid_json"
@@ -186,7 +182,7 @@ def run_checks(
     health_ca_file: str = "",
     domain: str = "api.snh48stats.top",
     migrations_dir: str | None = None,
-    venv_dir: str = "/opt/pocket48-mobile/.venv",
+    venv_dir: str | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
     now = int(time.time_ns() // 1_000_000) if now_ms is None else now_ms
@@ -251,7 +247,7 @@ def run_checks(
                     )
             finally:
                 connection.close()
-        except Exception:
+        except Exception:  # noqa: BLE001 - any SQLite failure fails the gate closed
             result["database"]["quick_check"] = "error"
             errors.append("database_unreadable")
 
@@ -272,12 +268,8 @@ def run_checks(
 
     api_unit = profile.api_units[0] if profile.api_units else ""
     worker_unit = profile.worker_units[0] if profile.worker_units else ""
-    api_info = ops_profile.systemd_show(
-        api_unit, systemctl_bin=systemctl_bin
-    )
-    worker_info = ops_profile.systemd_show(
-        worker_unit, systemctl_bin=systemctl_bin
-    )
+    api_info = ops_profile.systemd_show(api_unit, systemctl_bin=systemctl_bin)
+    worker_info = ops_profile.systemd_show(worker_unit, systemctl_bin=systemctl_bin)
     api_state = ops_profile.classify_unit(api_info)
     worker_state = ops_profile.classify_unit(worker_info)
     result["services"] = {
@@ -297,7 +289,35 @@ def run_checks(
         systemd_info=api_info,
     )
     release_dir = Path(resolved["release_dir"]) if resolved["release_dir"] else None
-    venv_path = Path(venv_dir)
+    # The production virtualenv lives inside the release directory; only fall
+    # back to the shared path when no release-scoped venv exists. An explicit
+    # --venv-dir is always honoured verbatim (never silently replaced).
+    venv_source = "explicit"
+    if venv_dir:
+        venv_path = Path(venv_dir)
+    else:
+        candidates: list[tuple[str, Path]] = []
+        exec_path = str(api_info.get("exec_path") or "")
+        if exec_path:
+            exec_candidate = Path(exec_path)
+            if exec_candidate.parent.name == "bin":
+                candidates.append(("systemd", exec_candidate.parent.parent))
+        if release_dir:
+            candidates.append(("release", release_dir / ".venv"))
+        candidates.append(("default", Path("/opt/pocket48-mobile/.venv")))
+        resolved_candidates = [
+            (source, path)
+            for source, path in candidates
+            if (path / "bin" / "pocket48-summarizer").exists()
+        ]
+        if resolved_candidates:
+            venv_source, venv_path = resolved_candidates[0]
+        else:
+            existing = [(source, path) for source, path in candidates if path.is_dir()]
+            if existing:
+                venv_source, venv_path = existing[0]
+            else:
+                venv_source, venv_path = candidates[-1]
     executable = venv_path / "bin" / "pocket48-summarizer"
     result["release"] = {
         "directory": str(release_dir) if release_dir else "",
@@ -305,6 +325,7 @@ def run_checks(
         "source": resolved.get("source", "unknown"),
         "exists": bool(release_dir and release_dir.is_dir()),
         "venv_dir": str(venv_path),
+        "venv_source": venv_source,
         "venv_present": venv_path.is_dir(),
         "executable_present": executable.exists(),
     }
@@ -335,8 +356,7 @@ def run_checks(
         "status": health_result["status_code"] == 200
         and payload.get("status") == "ok"
         and health_result.get("error") is None,
-        "missing_configuration_empty": isinstance(missing, list)
-        and len(missing) == 0,
+        "missing_configuration_empty": isinstance(missing, list) and len(missing) == 0,
         "worker_enabled_false": payload.get("worker_enabled") is False,
         "release_matches": (
             True
@@ -428,9 +448,7 @@ def run_checks(
     result["backup"] = backup_result
 
     gate_path = Path(db_path).parent / "restore-safety-gate.json" if db_path else None
-    result["restore_safety_gate"] = {
-        "active": bool(gate_path and gate_path.exists())
-    }
+    result["restore_safety_gate"] = {"active": bool(gate_path and gate_path.exists())}
     if result["restore_safety_gate"]["active"]:
         warnings.append("restore_safety_gate_active")
     result["external_watchdog"] = (
