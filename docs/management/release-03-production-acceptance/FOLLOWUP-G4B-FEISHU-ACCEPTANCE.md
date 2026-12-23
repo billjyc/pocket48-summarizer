@@ -13,14 +13,15 @@
 | 飞书 `feishu_code_11232` 含义 | 飞书自定义机器人频率限制（frequency limited），官方说明单租户单机器人 100 次/分钟、5 次/秒，整点/半点系统压力时也可能触发 | 已确认 |
 | 当前飞书响应识别与重试 | HTTP 2xx + 合法 JSON + `code != 0` 被识别为失败并进入重试；观察到的错误码来自此分支，不会误判为成功，不输出 Webhook/Token | PASS（带运维风险） |
 | worker_unhealthy 触发/恢复 | 服务 inactive/failed、状态未知、切换中、缺少心跳/就绪标记、心跳超时可触发；维护期抑制；恢复由条件消失触发 | PASS（带低/中风险） |
-| 告警重复/丢失/错误恢复 | 正常路径有 pending 去重与 recovery_enqueued；发现 1 项高危运维风险与 2 项中风险（见 2.4） | 需跟进 |
+| 告警重复/丢失/错误恢复 | 正常路径有 pending 去重与 recovery_enqueued；发现高风险 1 项（R-02）、中风险 3 项（R-01、R-03、R-04）、低/中风险 1 项（R-05），详见 2.4 | 需跟进 |
 | Migration 046 数据备份与恢复 | 备份保留 grants/events；当前 Main 的 `ops_restore` 校验、快照恢复、审计与安全门禁覆盖 046；隔离回环验证通过 | PASS |
-| 新旧版本兼容 | 旧 Release 回滚脚本会拒绝 046 schema 且不修改数据库/门禁；旧版本 `ops_restore` 对 046 备份的审计覆盖不足，需版本匹配 | 有条件通过 |
+| 新旧版本兼容 | 旧 Release 回滚脚本会拒绝 046 schema 且不修改数据库/门禁；当前 Main 的 `ops_restore` 覆盖 046 校验、恢复差异审计与安全门禁；旧版本脚本仅在版本不匹配且混用 migrations 时存在审计缺口 | 代码兼容通过；生产版本待核验 |
+| 生产 Ops Tools 046 兼容性（R-06） | 仓库与已有部署记录不足以确认生产实际运行版本；不得将 Git Main 或部署基线 `bb274f4` 直接当作生产实际版本 | PENDING_PRODUCTION_VERIFICATION |
 | 授权记录与审计事件完整性 | append-only 触发器、幂等键/摘要、状态校验、事件完整性校验、恢复差异审计通过 | PASS |
 | 恢复失败保护 | 损坏备份、校验失败、审批/门禁、写入方检查、故障注入和切换失败保护测试通过 | PASS |
-| 5 元单次预算门禁 | 单任务/单批次 5 元上限、预算账本一致性、fail-closed 路径通过；多批次累计可超过 5 元，需业务确认 | PASS（需业务确认） |
+| 5 元单次预算门禁 | 单任务/单批次 5 元上限、预算账本一致性、fail-closed 路径通过；多批次累计超过 5 元为业务确认的预期行为（不设跨批次累计上限） | PASS（策略 CONFIRMED_BY_BUSINESS） |
 | Worker 独立运行和单作业保护 | 独立 worker 识别、单实例锁、lease 恢复、单活跃任务/未结算调用门禁通过 | PASS |
-| G4B 正式授权启用条件 | **有条件具备进入准备/启用阶段（Conditional GO）**；须先完成 2.4/3.5 的运维前置项 | 有条件通过 |
+| G4B 正式授权启用条件 | **有条件具备进入准备/启用阶段（Conditional GO）**；须先完成第 6 节“仍需处理”事项，不因本次文档修订提升为 GO | 有条件通过 |
 
 ## 2. 飞书告警异常调查
 
@@ -92,7 +93,7 @@
 | 授权额度与剩余额度 | `src/pocket48_summarizer/mobile/budget.py:163-248, 310-340, 393-417` | 授权任务按 `max_budget_micros` 单任务上限预留/结算；缺授权或异常授权不静默回退；预算账本一致性由 `_check_integrity` 校验（`budget.py:129-151`）。 |
 | 5 元单次门禁 | `src/pocket48_summarizer/config.py:24-26, 171`；`budget.py:44-45, 201-248` | 配置上限 `MAX_MOBILE_BUDGET_CNY = 5.0`；单任务/单批次授权额度不得超过 5,000,000 micros；`test_budget_cannot_exceed_five_cny_or_use_unbounded_llm` 等通过。 |
 
-**额度语义提示（需业务确认）**：G4B v2 是“多批次”授权，每个批次单作业 5 元上限，但累计多个合法批次的 `spent_micros` 可以超过 5 元；测试 `tests/test_mobile_authorization_grants.py::test_multiple_batches_cumulative_spend_exceeds_twenty_cny` 明确验证 5 个批次累计花费 25 元且 `guard_state=ok`。这是多批次策略的既有设计语义，不是 5 元单次门禁回归；若业务目标是“单账户总计 5 元”，需要额外累计上限，正式授权启用前应由业务确认该策略。
+**预算策略（已确认：`CONFIRMED_BY_BUSINESS`）**：业务已确认不设置跨批次累计预算上限；每个授权批次单次作业最高 5 元；多批次累计消费超过 5 元是允许的预期行为，不是待解决缺陷，不需要新增全局累计预算限制。测试 `tests/test_mobile_authorization_grants.py::test_multiple_batches_cumulative_spend_exceeds_twenty_cny` 验证 5 个批次累计花费 25 元且 `guard_state=ok`，与已确认策略一致；现有单次 5 元预算门禁及 fail-closed 保护保持不变并已验证。
 
 ### 3.2 SQLite 备份与 ops_restore
 
@@ -112,12 +113,59 @@
 - 拒绝发生在 systemd drop-in 改写、服务重启和数据库变更之前；现有测试 `tests/test_review_fix_mobile_ops.py::test_rollback_mobile_release_refuses_pre_046_and_preserves_forward_recovery_state` 验证回滚失败时数据库 SHA-256、restore gate SHA-256、046 migration、legacy 授权和预算账本全部保持不变。
 - 因此**应用回滚到 pre-046 旧 Release 不会破坏或静默删除 046 授权数据**。
 
-### 3.4 旧版本恢复程序风险
+### 3.4 生产 Ops Tools 046 兼容性与 R-06 核验状态
 
-- 按此前生产基线，生产 Ops Tools Release 为 `e85d792`；在 `e85d792:scripts/ops_restore.py` 中不存在 `mobile_authorization_grants` / `_authorization_snapshot` 逻辑（0 处匹配）。
-- 如果旧 `ops_restore.py` 使用旧 Release 的 migrations 目录恢复含 046 的备份：仍会因 `046_mobile_authorization_grants.sql` 不在目标迁移集合而拒绝，不会静默接受。
-- **但风险场景**：若生产仍运行旧 Ops Tools，却把新 Release 的 migrations 目录传给旧 `ops_restore.py`，旧脚本不会检查 046 授权表、审计事件和 grant 差异，可能在没有授权审计告警的情况下恢复旧快照，造成授权记录/审计信息回退。这是版本配套运维风险，不是当前 Main 代码缺陷。
-- **要求**：G4B 正式启用 046 前，必须确认生产 `/opt/pocket48-mobile` 运维工具（`ops_restore.py`、备份/回滚脚本）升级到包含 046 恢复审计的 Main 对应版本；禁止旧 Ops Tools 与新 migrations 目录混用。
+**R-06 状态：`PENDING_PRODUCTION_VERIFICATION`（未确认前不得标记 CLOSED）。**
+
+- **仓库/部署记录检查结果**：
+  - 当前评审基线 Main `bb274f4` 的 `scripts/ops_restore.py` 已包含：`_authorization_snapshot` 与 `mobile_authorization_grants` / `mobile_authorization_events` 校验（`scripts/ops_restore.py:162-352, 494-504`）、恢复差异审计（`705-762, 932-961`）及 restore safety gate（`1686-1711, 1739-1772`）。
+  - 仓库历史验收记录曾记录生产 Ops Tools 基线为 `e85d792`（`docs/management/release-03-production-acceptance/ACCEPTANCE-REPORT.md`），后续部署记录/基线提及 `bb274f4`；但本次检查未取得生产主机实时只读输出、安装日志或 `/usr/local/lib/pocket48-mobile` / 实际 Release 文件的哈希证据。**Git Main 或部署基线 `bb274f4` 不等于生产实际运行版本**，因此不能直接标记 R-06 CLOSED。
+  - 备份工具 `backup_sqlite.py` 使用 SQLite 在线整库备份，无 046 专用结构变更；恢复工具、回滚工具与运行中 Release 必须使用兼容版本。
+- **旧版本风险（条件性）**：历史 `e85d792:scripts/ops_restore.py` 中不存在 `mobile_authorization_grants` / `_authorization_snapshot` 审计逻辑（0 处匹配）。若生产实际仍运行旧 Ops Tools，却将新 Release 的 migrations 目录传给旧 `ops_restore.py`，可能绕过 046 授权记录/审计事件差异告警；若使用旧 Release 自身不含 046 的 migrations 目录，则会因 046 迁移缺失拒绝 046 备份，不会静默接受。
+- **生产只读核验命令**（需所有者在生产机执行并保存脱敏输出；本任务未执行）：
+
+```sh
+# 1) 确认 systemd 实际使用的 Release/WorkingDirectory 与 ExecStart（不凭 Git SHA 猜测）
+sudo systemctl cat pocket48-ops-monitor-mobile.service \
+  pocket48-ops-deadman-mobile.service pocket48-mobile-backup.service
+sudo systemctl show -p WorkingDirectory -p ExecStart \
+  pocket48-ops-monitor-mobile.service \
+  pocket48-ops-deadman-mobile.service \
+  pocket48-mobile-api.service
+MON_DIR=$(systemctl show -p WorkingDirectory --value pocket48-ops-monitor-mobile.service)
+DEADMAN_DIR=$(systemctl show -p WorkingDirectory --value pocket48-ops-deadman-mobile.service)
+API_DIR=$(systemctl show -p WorkingDirectory --value pocket48-mobile-api.service)
+printf 'monitor=%s\ndeadman=%s\napi=%s\n' "$MON_DIR" "$DEADMAN_DIR" "$API_DIR"
+
+# 2) 检查实际 Release 的 ops_restore.py 是否包含 046 快照检查、差异审计与 restore safety gate
+for R in "$MON_DIR" "$DEADMAN_DIR" "$API_DIR"; do
+  echo "== $R =="
+  sudo grep -nE "def _authorization_snapshot|mobile_authorization_grants|mobile_authorization_events|def audit_restore_diff|restore_gate_payload|GATE_FILENAME" \
+    "$R/scripts/ops_restore.py"
+  sudo grep -nE "046_mobile_authorization_grants|Migration 046 cannot be reverted|_schema_versions|incompatible" \
+    "$R/scripts/rollback_mobile_release.py"
+  sudo sha256sum "$R/scripts/ops_restore.py" "$R/scripts/rollback_mobile_release.py" \
+    "$R/scripts/backup_sqlite.py" "$R/scripts/ops_deadman.py"
+done
+
+# 3) 检查安装到 /usr/local/lib/pocket48-mobile 的备份脚本与模板来源是否一致
+sudo grep -nE "source.backup|integrity_check|foreign_key_check" \
+  /usr/local/lib/pocket48-mobile/backup_sqlite.py
+sudo grep -nE "ExecStart|WorkingDirectory" \
+  /etc/systemd/system/pocket48-mobile-backup.service \
+  /etc/systemd/system/pocket48-ops-monitor-mobile.service \
+  /etc/systemd/system/pocket48-ops-deadman-mobile.service
+
+# 4) 只读校验最新备份（不修改数据库；确认实际 ops_restore 可用且 migrations 目录包含 046）
+BACKUP=$(sudo python3 -c 'import json; print(json.load(open("/var/backups/pocket48-mobile/last-success.json"))["filename"])')
+MIGRATIONS_DIR="${API_DIR}/src/pocket48_summarizer/migrations"
+ls "$MIGRATIONS_DIR" | grep '^046_'
+sudo "$API_DIR/.venv/bin/python" "$API_DIR/scripts/ops_restore.py" verify \
+  --backup "/var/backups/pocket48-mobile/$BACKUP" \
+  --migrations-dir "$MIGRATIONS_DIR" --json
+```
+
+**核验通过标准**：实际 Release 路径、`ops_restore.py` 中 046 快照/审计/门禁符号、`rollback_mobile_release.py` 的 046 不兼容拒绝逻辑、备份脚本哈希/内容、以及最新备份 `verify` 输出（含 046 迁移时 `integrity=ok` 且无授权完整性错误）均记录留档，之后才可将 R-06 标记为 CLOSED。
 
 ### 3.5 恢复失败保护与测试结论
 
@@ -172,6 +220,14 @@
 - 缺少 046 表的旧备份：`verify_backup` 作为目标迁移子集可读，但 `audit_restore_diff` 返回 `blocking=True`、authorization changed=True（grants/events 均检出 current 新增差异）；生产恢复需灾难恢复授权并落门禁。
 - 旧 migrations 目录（不含 046）校验 046 备份：被 `VerifyError` 以 `046_mobile_authorization_grants.sql` 不兼容拒绝。
 
+### 4.5 本地自动化测试、GitHub CI 与生产验收的边界
+
+| 证据层次 | 本次结果 | 说明 |
+| --- | --- | --- |
+| 本地自动化测试 | 47 passed / 45 passed / 61 passed, 1 skipped；另有临时隔离验证脚本通过 | 上述命令均为本地针对性 pytest/隔离脚本；未修改生产代码，未执行完整 Readiness Drill |
+| GitHub CI | PR #20 原提交 `c9a0e12` 的 CI 为成功（文档变更检查，约 10s）；本次修订为 docs-only 提交，CI 仅验证工作流/文档阶段 | **docs-only CI 成功不代表完整代码测试套件通过**；完整代码测试结果以第 4.1-4.3 节本地实际执行命令为准 |
+| 生产环境验收 | 本任务未执行生产主机只读核验、生产备份恢复、生产部署或数据库操作 | R-06 生产 Ops Tools 版本待生产核验；生产破坏性恢复失败验证仍为 `PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED` |
+
 ## 5. 风险汇总与生产环境影响
 
 | 编号 | 问题/风险 | 等级 | 生产影响 | 建议 |
@@ -181,27 +237,31 @@
 | R-03 | FIRING/RECOVERY 退避期间顺序倒置 | 中 | 可能先收到 RECOVERY 后收到旧 FIRING，增加困惑与消息量 | 恢复时取消同 key 未发 FIRING 或将 RECOVERY 排在其后；补测试。 |
 | R-04 | 主监控 recovery 死信无自动重试 | 中 | 恢复通知可能只存在 Dead Letter，不自动补发 | 增加 recovery 重试/人工重放状态。 |
 | R-05 | worker `activating` 阶段短暂恢复 | 低/中 | 重启抖动可能产生 RECOVERY→FIRING 反复 | 连续确认或启动宽限期。 |
-| R-06 | 旧生产 Ops Tools `e85d792` 与 046 版本不匹配 | 高（若未升级即启用 046） | 旧恢复脚本缺少新授权表审计，混用新 migrations 时可能绕过授权差异告警 | 正式启用 046 前升级 Ops Tools 到包含 046 审计的 Main 版本，并验证备份恢复；禁止混用版本。 |
+| R-06 | 生产 Ops Tools 046 兼容性（实际运行版本未确认） | `PENDING_PRODUCTION_VERIFICATION`（条件性高风险） | 仓库 Main `bb274f4` 含 046 快照/审计/安全门禁实现，但尚无生产实际运行版本、安装文件哈希和实时只读输出证据；若实际仍为旧 `e85d792` 且混用新 migrations，可能绕过 046 授权差异审计 | 执行 3.4 节只读核验命令并留档；确认实际运行版本包含 046 检查、备份恢复兼容后再关闭。 |
 | R-07 | 旧 pre-046 备份恢复到 046 生产库 | 中 | 审计阻断、需灾难恢复授权、持久门禁、应用 fail-closed，且有 pre-restore 快照；但经显式灾难恢复仍可能回退 schema/授权数据 | 禁止把 pre-046 备份作为常规回滚；如灾难恢复须在审批计划中先保留 046 数据并明确修复步骤。 |
-| R-08 | 多批次授权累计花费可超过 5 元 | 中（业务/资金控制） | 单作业 5 元门禁有效，但 5 个批次可累计 25 元；若业务误解为总量 5 元存在超预算预期风险 | 正式启用前书面确认“单次/单批次 5 元”与累计策略；如需总上限，新增累计预算控制。 |
+| R-08 | 多批次授权累计消费超过 5 元 | `CONFIRMED_BY_BUSINESS`（预期行为，非待解决缺陷） | 业务已确认不设跨批次累计上限；每个授权批次单次作业最高 5 元，5 个批次累计 25 元且 `guard_state=ok` 为预期行为；保留现有单次 5 元预算门禁及 fail-closed 保护 | 无需修改预算实现或新增全局累计限制。 |
 | R-09 | SQLite 触发器可被具备 DDL 权限的主体移除 | 低（本地完整性） | 应用正常路径不可改终态/删审计；但拥有数据库写权限的主体可移除触发器；`ops_restore` 和测试能检测一致性破坏 | 保持数据库文件与 root/service 权限隔离；恢复前使用新版 `ops_restore.verify_backup` 与审计。 |
 
 ## 6. 是否具备进入 G4B 正式授权启用阶段的条件
 
-**结论：有条件具备（Conditional GO），不建议在下列前置条件关闭前直接开放真实付费授权。**
+**结论：有条件具备（Conditional GO），不因本次文档修订提升为 GO；在下列“仍需处理”事项关闭前，不建议直接开放真实付费授权。**
 
-已满足的技术条件：
+### 已经满足
 
-1. Migration 046 升级、备份、快照恢复、授权记录/事件完整性、幂等键与历史记录保护通过。
-2. 旧应用回滚被明确拒绝且不修改数据库/门禁；旧备份/新 schema 差异被审计阻断，不存在静默丢失路径。
-3. 5 元单次预算门禁、恢复失败保护、Worker 独立运行与单作业保护通过针对性测试。
+- Migration 046 授权及审计：授权批次、append-only 审计事件、幂等键/历史记录、旧 legacy 保留与回填、恢复完整性校验均通过。
+- 备份恢复兼容性：046 数据在线备份/快照恢复闭环、旧备份审计阻断、旧 migration 目录拒绝、旧应用回滚拒绝且不破坏数据库/门禁均通过。
+- 单次 5 元预算门禁：单任务/单批次 5 元上限、预算账本一致性及 fail-closed 保护通过。
+- Worker 单实例和单作业保护：独立 worker 识别、单实例锁、lease 恢复、单活跃任务/未结算调用门禁通过。
+- 业务预算策略已确认：不设置跨批次累计预算上限，多批次累计超过 5 元为预期行为（`CONFIRMED_BY_BUSINESS`）；不要求新增全局累计预算限制。
 
-正式启用前必须完成/确认：
+### 仍需处理
 
-1. **升级生产 Ops Tools**：确认生产 Ops Tools 升级到包含 Migration 046 `_authorization_snapshot`、恢复差异审计和安全门禁逻辑的 Main 版本；禁止旧 `e85d792` 版本与新 migrations 目录混用（R-06）。
-2. **飞书告警可靠性加固**：修复或书面接受 R-02（Deadman Dead Letter 后不再重发）、R-03（FIRING/RECOVERY 倒序）；建议同时处理 R-04/R-05。G4B 付费任务高度依赖 P1 告警，不建议在 Deadman 可能丢失告警的状态下扩大授权。
-3. **确认预算策略**：业务确认“5 元单次/单批次”与多批次累计超 5 元为预期；如要求总计上限，补充累计控制（R-08）。
-4. **生产启用前备份与验证**：按既有流程先完成最新生产备份及（经批准的）恢复/校验演练；继续保留生产破坏性恢复验证为未执行边界，不通过破坏性操作关闭该事项。
+- R-02：Deadman 进入 Dead Letter 后，主监控持续失联期间不再重发 FIRING（高风险，运维可观测性）。
+- R-03：告警恢复发生在 FIRING 重试退避期间时，FIRING 与 RECOVERY 可能出现发送顺序倒置（中风险）。
+- R-04：主监控 RECOVERY 进入 Dead Letter 后无自动重试（中风险）。
+- R-05：Worker `activating` 阶段可能短暂产生错误恢复（低/中风险）。
+- 生产备份与恢复校验：需按批准流程完成生产最新备份及恢复/校验；生产破坏性恢复失败验证继续保留为未执行边界（`PRODUCTION_DESTRUCTIVE_VALIDATION_NOT_PERFORMED`），不得通过破坏性操作关闭。
+- 生产 Ops Tools 046 兼容性（R-06）：执行 3.4 节生产只读核验命令，确认实际运行 Release/运维脚本包含 046 授权快照检查、恢复差异审计与 restore safety gate；未取得生产实际运行证据前保持 `PENDING_PRODUCTION_VERIFICATION`，不得将 Git Main `bb274f4` 直接视为生产实际版本。
 
 ## 7. 参考链接
 
