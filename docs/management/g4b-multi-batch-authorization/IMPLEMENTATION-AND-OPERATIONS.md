@@ -120,9 +120,18 @@
 bash -c 'mapfile -t tests < <(grep -v "^[[:space:]]*#" .github/ci/g4b-authorization-tests.txt | sed "/^[[:space:]]*$/d"); .venv/bin/python -m pytest -q "${tests[@]}"'
 ```
 
-本地结果：**971 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **42 passed**，覆盖 FIX-01～FIX-06 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、CLI 只读预检与幂等冲突、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
+本地全量回归（`pytest -q`）：**971 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **42 passed**，覆盖 FIX-01～FIX-06 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、CLI 只读预检与幂等冲突、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
 
-GitHub Actions 实际运行结果、commit SHA、Run ID、测试数量、warnings 与耗时以 PR #19 的 CI 运行记录及最终验收报告为准。
+GitHub Actions 实测（PR #19）：
+
+- PR 代码提交 SHA：`545bba898ea7f24f30f7fb4aaef3a49e75508399`
+- GitHub Actions checkout 合并 SHA（日志 `g4b_commit_sha`）：`12b6ec16a2af1ba0c59b9d2095e26c4e0216f4ec`
+- Run ID：`51271779448`，链接：https://github.com/billjyc/pocket48-summarizer/actions/runs/51271779448
+- CI job：Test and validate，结论 success，耗时 3m30s
+- 实际命令：`python -m pytest -q -ra tests/test_mobile_authorization_grants.py ... tests/test_ops_monitor.py`（18 个文件，见 `.github/ci/g4b-authorization-tests.txt`）
+- G4-B 回归步骤：**347 passed, 1 skipped, 2 warnings in 115.96s**
+- Smoke 步骤：**45 passed, 1 warning in 17.12s**
+- 未覆盖范围：PR 默认不跑全仓测试（全仓测试仅在 tag 或 workflow_dispatch full 时运行）；本地全量 971 passed/10 skipped；真实付费/生产凭据与 root 隔离演练未执行（按边界禁止）。
 
 覆盖矩阵：
 
