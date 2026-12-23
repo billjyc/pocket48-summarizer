@@ -127,6 +127,9 @@ def format_feishu_text(
     key = _sanitize_text(payload.get("key") or "", secrets)
     if key:
         lines.append(f"告警键：{_truncate(key, 120)}")
+    event_id = _sanitize_text(payload.get("event_id") or "", secrets)
+    if event_id:
+        lines.append(f"事件ID：{_truncate(event_id, 160)}")
     runbook = _sanitize_text(payload.get("runbook") or "", secrets)
     if runbook:
         lines.append(f"Runbook：{_truncate(runbook, 200)}")
