@@ -64,8 +64,10 @@ sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" \
 | systemd service / timer | `root:root` | `0644` |
 | `/usr/local/lib/pocket48-mobile/*` | `root:root` | `0755` |
 | `/etc/pocket48-mobile/ops-monitor.env` | `root:pocket48` | `0640` |
+| `/var/backups/pocket48-ops-installer`（安装事务） | `root:root` | `0700` |
+| `/var/backups/pocket48-mobile`（日常 SQLite 备份） | `pocket48:pocket48` | `0750` |
 
-并核对 `plan.directories`：`/var/lib/pocket48-mobile/ops-monitor` 需 `pocket48:pocket48 0750`、`writable_by_service=true`；`plan.timers` 为三个 Timer 的 `enabled/active/action`。Dry-run 不写文件、不 chmod、不 daemon-reload、不改 Timer；如出现 `unsafe directory` 或符号链接报错，先人工修复所属目录后再继续。
+并核对 `plan.directories`：`/var/lib/pocket48-mobile/ops-monitor` 与 `/var/backups/pocket48-mobile` 需 `pocket48:pocket48 0750`、`writable_by_service=true`；`/var/backups/pocket48-ops-installer` 需 `root:root 0700`、`writable_by_service=false`；`plan.timers` 为三个 Timer 的 `enabled/active/action`。Dry-run 不写文件、不 chmod、不 daemon-reload、不改 Timer；如出现 `unsafe directory` 或符号链接报错，先人工修复所属目录后再继续。
 
 ## 6. 正式安装（暂不启用 Timer）
 
@@ -73,7 +75,7 @@ sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" \
 sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" --release-dir "$R" --json
 ```
 
-期望 `status=installed`（无变化时 `unchanged`）、`verified.problems=[]`、`backup_dir` 指向 `/var/backups/pocket48-mobile/ops-install-<ts>-<id>`。脚本会：
+期望 `status=installed`（无变化时 `unchanged`）、`verified.problems=[]`、`backup_dir` 指向 `/var/backups/pocket48-ops-installer/ops-install-<ts>-<id>`。脚本会：
 
 - 不覆盖 `/etc/pocket48-mobile/app.env` 与已存在的 `ops-monitor.env` 内容；
 - 把旧版安装器遗留的 `pocket48` 所有单元/脚本标为 `repaired` 并纠正所有权；
@@ -127,7 +129,7 @@ sudo "$R/.venv/bin/python" "$R/scripts/ops_restore.py" verify \
   --migrations-dir "$R/src/pocket48_summarizer/migrations" --json
 ```
 
-要求：`integrity=ok`、`sha256` 与实际文件一致、`size_bytes` 一致、文件权限 0600、服务退出码 0。
+要求：`integrity=ok`、`sha256` 与实际文件一致、`size_bytes` 一致、文件权限 0600、服务退出码 0。日常备份目录应为 `pocket48:pocket48 0750`（安装器负责创建/校验）；安装事务备份位于独立的 `/var/backups/pocket48-ops-installer`（`root:root 0700`），两者不得合并。
 
 ## 11. 首次执行 Ops Monitor service
 
@@ -219,7 +221,7 @@ sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" --release-dir "$R"
 ```sh
 # 回退某次安装（内容 + 所有权 + 权限 + 新建文件/空目录 + Timer 状态）
 sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" \
-  --rollback /var/backups/pocket48-mobile/ops-install-<ts>-<id>
+  --rollback /var/backups/pocket48-ops-installer/ops-install-<ts>-<id>
 
 # 仅移除运维单元与备份脚本副本（保留 ops-monitor.env 与监控状态供审计）
 sudo systemctl disable --now pocket48-ops-monitor-mobile.timer \

@@ -69,16 +69,16 @@ sudo systemctl enable --now pocket48-ops-monitor-mobile.timer \
 sudo systemctl list-timers 'pocket48-*'
 ```
 
-权限模型（安装器强制）：systemd service/timer 与 `/usr/local/lib/pocket48-mobile/*` 为 `root:root`（0644/0755）；`/etc/pocket48-mobile/ops-monitor.env` 为 `root:pocket48 0640`；`/var/lib/pocket48-mobile/ops-monitor` 为 `pocket48:pocket48 0750`。`pocket48` 账户不得拥有修改 systemd 单元、受信任脚本及其父目录的权限；安装器不会递归修改 `/etc`、`/opt`、`/var/lib` 权限。
+权限模型（安装器强制）：systemd service/timer 与 `/usr/local/lib/pocket48-mobile/*` 为 `root:root`（0644/0755）；`/etc/pocket48-mobile/ops-monitor.env` 为 `root:pocket48 0640`；`/var/lib/pocket48-mobile/ops-monitor` 与日常 SQLite 备份目录 `/var/backups/pocket48-mobile` 为 `pocket48:pocket48 0750`；安装事务备份根 `/var/backups/pocket48-ops-installer` 为 `root:root 0700`（`pocket48` 不可写入事务备份与 manifest）。`pocket48` 账户不得拥有修改 systemd 单元、受信任脚本及其父目录的权限；安装器不会递归修改 `/etc`、`/opt`、`/var/lib` 权限。
 
-幂等：重复执行且目标 Release/模板未变化时报告 `status=unchanged` 且不重写文件、不新建备份目录；仅当使用 `--enable` 时才按实际 Timer 状态执行启用。Release 变化时重新渲染 unit（旧文件备份到 `/var/backups/pocket48-mobile/ops-install-<ts>/`，目录 0700、文件 0600）。失败时脚本自动回滚本次文件内容、所有权、权限、本次新建目录及 Timer 状态，并退出非零；回滚不完整时输出 `rollback_failed` 与人工恢复信息。
+幂等：重复执行且目标 Release/模板未变化时报告 `status=unchanged` 且不重写文件、不新建备份目录；仅当使用 `--enable` 时才按实际 Timer 状态执行启用。Release 变化时重新渲染 unit（旧文件备份到 `/var/backups/pocket48-ops-installer/ops-install-<ts>/`，目录 0700、文件 0600）。失败时脚本自动回滚本次文件内容、所有权、权限、本次新建目录及 Timer 状态，并退出非零；回滚不完整时输出 `rollback_failed` 与人工恢复信息。
 
 撤销/回退运维配置：
 
 ```bash
 sudo /opt/pocket48-mobile/releases/<sha>/.venv/bin/python \
   /opt/pocket48-mobile/releases/<sha>/scripts/install_mobile_ops.py \
-  --rollback /var/backups/pocket48-mobile/ops-install-<ts>
+  --rollback /var/backups/pocket48-ops-installer/ops-install-<ts>
 # 或仅移除运维单元与备份脚本副本（保留 ops-monitor.env 与监控状态供审计）：
 sudo /opt/pocket48-mobile/releases/<sha>/.venv/bin/python \
   /opt/pocket48-mobile/releases/<sha>/scripts/install_mobile_ops.py --uninstall

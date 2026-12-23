@@ -566,6 +566,9 @@ def test_t08_reinstall_is_idempotent(tmp_path):
     assert payload["status"] == "unchanged"
     assert payload["backup_dir"] is None
     assert install_tree(root) == tree
+    daily = _sqlite_backup_dir(root)
+    assert daily.is_dir()
+    assert daily.stat().st_mode & 0o777 == 0o750
     assert sorted(path.name for path in backup_root.iterdir()) == backups
 
 
@@ -618,6 +621,7 @@ def test_t10_t11_failure_restores_files_modes_and_created_paths(tmp_path):
     assert not (root / "usr" / "local" / "lib" / "pocket48-mobile").exists()
     assert not (root / "var" / "lib" / "pocket48-mobile" / "ops-monitor").exists()
     assert not (root / "etc" / "pocket48-mobile" / "ops-monitor.env").exists()
+    assert not _sqlite_backup_dir(root).exists()
     payload = json.loads(result.stdout)
     assert payload["status"] == "failed_rolled_back"
     backup_dir = Path(payload["backup_dir"])
@@ -1077,6 +1081,12 @@ def test_t20_no_secret_leakage_and_no_network_side_effects(tmp_path):
 
 
 def _backup_root(root: Path) -> Path:
+    """Installer transaction backup root (root-managed, 0700)."""
+    return root / "var" / "backups" / "pocket48-ops-installer"
+
+
+def _sqlite_backup_dir(root: Path) -> Path:
+    """Daily SQLite backup directory owned by the service account."""
     return root / "var" / "backups" / "pocket48-mobile"
 
 
@@ -1098,6 +1108,7 @@ def _assert_fix06_rejected(root: Path, result, log: Path, state: Path) -> None:
     assert not (root / "etc" / "pocket48-mobile" / "ops-monitor.env").exists()
     assert not (root / "usr" / "local" / "lib" / "pocket48-mobile").exists()
     assert not (root / "var" / "lib" / "pocket48-mobile").exists()
+    assert not (root / "var" / "backups" / "pocket48-mobile").exists()
     assert not list(root.rglob("ops-install-*"))
 
 
@@ -1154,7 +1165,7 @@ def test_fix06_backup_root_symlink_is_refused(tmp_path):
     outside.mkdir()
     root, release, _app_env = make_layout(tmp_path)
     (root / "var" / "backups").mkdir(parents=True)
-    (root / "var" / "backups" / "pocket48-mobile").symlink_to(outside)
+    _backup_root(root).symlink_to(outside)
     systemctl, log, state = make_systemctl(tmp_path, release)
     result = run_installer(root, systemctl)
     _assert_fix06_rejected(root, result, log, state)
@@ -1199,12 +1210,12 @@ def test_fix06_existing_safe_backup_root_installs(tmp_path):
     assert backup_root.stat().st_mode & 0o777 == 0o700
     payload = json.loads(result.stdout)
     assert Path(payload["backup_dir"]).parent == backup_root
-    plan = payload["plan"]["directories"]
-    assert any(
-        entry["logical"] == "/var/backups/pocket48-mobile"
-        and entry.get("planned_mode", entry.get("mode")) == "0700"
-        for entry in plan
+    plan = {entry["logical"]: entry for entry in payload["plan"]["directories"]}
+    assert (
+        plan["/var/backups/pocket48-ops-installer"].get("planned_mode", "0700")
+        == "0700"
     )
+    assert plan["/var/backups/pocket48-mobile"]["mode"] == "0750"
 
 
 def test_fix06_dry_run_does_not_create_backup_paths(tmp_path):
@@ -1220,6 +1231,7 @@ def test_fix06_dry_run_does_not_create_backup_paths(tmp_path):
     )
     assert not (root / "var").exists()
     assert not _backup_root(root).exists()
+    assert not _sqlite_backup_dir(root).exists()
     assert not list(root.rglob("ops-install-*"))
 
 
@@ -1235,3 +1247,83 @@ def test_fix06_real_root_backup_root_owned_by_root(tmp_path):
     assert st.st_mode & 0o777 == 0o700
     payload = json.loads(result.stdout)
     assert Path(payload["backup_dir"]).stat().st_mode & 0o777 == 0o700
+
+
+# ---------------------------------------------------------------------------
+# FIX-07: split installer transaction backups from daily SQLite backups
+# ---------------------------------------------------------------------------
+
+
+def test_fix07_daily_backup_dir_is_service_writable_and_separate(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    daily = _sqlite_backup_dir(root)
+    transaction = _backup_root(root)
+    assert daily.is_dir() and transaction.is_dir()
+    assert daily.stat().st_mode & 0o777 == 0o750
+    assert daily.stat().st_mode & 0o007 == 0
+    assert transaction.stat().st_mode & 0o777 == 0o700
+    assert transaction.stat().st_mode & 0o077 == 0
+    payload = json.loads(result.stdout)
+    transaction_dir = Path(payload["backup_dir"])
+    assert transaction_dir.parent == transaction
+    assert (transaction_dir / "manifest.json").is_file()
+
+    # Mapped-root simulation: the test process stands in for the service
+    # account. Real UID/GID denial is covered by the root-only test below.
+    created = daily / "pocket48-20260101T000000Z.sqlite3"
+    created.write_bytes(b"backup")
+    renamed = daily / "pocket48-20260101T000000Z.sqlite3.renamed"
+    created.rename(renamed)
+    assert renamed.read_bytes() == b"backup"
+
+
+def test_fix07_dry_run_plan_separates_backup_directories(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    plan = {
+        entry["logical"]: entry
+        for entry in json.loads(result.stdout)["plan"]["directories"]
+    }
+    daily = plan["/var/backups/pocket48-mobile"]
+    transaction = plan["/var/backups/pocket48-ops-installer"]
+    assert daily["action"] == "create"
+    assert daily["owner"] == "pocket48:pocket48"
+    assert daily["planned_mode"] == "0750"
+    assert daily["writable_by_service"] is True
+    assert transaction["owner"] == "root:root"
+    assert transaction["planned_mode"] == "0700"
+    assert transaction["writable_by_service"] is False
+    assert not (root / "var").exists()
+
+
+def _run_as_service(script: str) -> subprocess.CompletedProcess[str]:
+    import shutil as shutil_module
+
+    if shutil_module.which("runuser"):
+        command = ["runuser", "-u", "pocket48", "--", "sh", "-c", script]
+    else:
+        command = ["su", "-s", "/bin/sh", "pocket48", "-c", script]
+    return subprocess.run(command, capture_output=True, text=True, check=False)
+
+
+@requires_real_root
+def test_fix07_real_root_service_writes_backups_but_not_transactions(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    daily = _sqlite_backup_dir(root)
+    transaction_dir = Path(json.loads(result.stdout)["backup_dir"])
+    written = _run_as_service(
+        f'touch "{daily}/probe" && mv "{daily}/probe" "{daily}/probe.renamed"'
+    )
+    assert written.returncode == 0, written.stderr
+    tamper_file = _run_as_service(f'touch "{transaction_dir}/tamper"')
+    assert tamper_file.returncode != 0
+    tamper_manifest = _run_as_service(f'printf x >> "{transaction_dir}/manifest.json"')
+    assert tamper_manifest.returncode != 0

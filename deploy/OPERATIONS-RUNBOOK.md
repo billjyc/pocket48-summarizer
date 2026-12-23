@@ -254,12 +254,12 @@ sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --release-dir "$R"
 sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --release-dir "$R" --enable --json
 # 回退某次安装（恢复被修改文件的内容/UID/GID/mode、删除新建文件与空目录、恢复 Timer 原始状态）
 sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" \
-  --rollback /var/backups/pocket48-mobile/ops-install-<ts>
+  --rollback /var/backups/pocket48-ops-installer/ops-install-<ts>
 # 卸载运维单元与备份脚本副本（保留 ops-monitor.env 与监控状态供审计）
 sudo "$R/.venv/bin/python" "$R/scripts/install_mobile_ops.py" --uninstall
 ```
 
-安装脚本默认从 API unit `ExecStart` → `<release>/.venv` → `/opt/pocket48-mobile/.venv` 解析生产虚拟环境（需存在 `bin/pocket48-ops-monitor`、`bin/python`），也可用 `--venv-dir` 指定；校验目标 Release SHA 与 `scripts/ops_deadman.py`。所有权/权限按用途固定：systemd 单元与 `/usr/local/lib/pocket48-mobile/*` 为 `root:root`，`ops-monitor.env` 为 `root:pocket48 0640`，状态目录为 `pocket48:pocket48 0750`。幂等重复执行返回 `unchanged` 且不新建备份目录；失败/启用 timer 失败自动回滚本次文件内容、所有权、权限、新建目录与 Timer 状态；回滚不完整时输出 `rollback_failed` 与人工恢复信息。不修改 Nginx、不修改其他 systemd 服务、不打印密钥、不回滚业务数据库。默认不启用 timer，需所有者确认 webhook/owner/metrics token 后启用。
+安装脚本默认从 API unit `ExecStart` → `<release>/.venv` → `/opt/pocket48-mobile/.venv` 解析生产虚拟环境（需存在 `bin/pocket48-ops-monitor`、`bin/python`），也可用 `--venv-dir` 指定；校验目标 Release SHA 与 `scripts/ops_deadman.py`。所有权/权限按用途固定：systemd 单元与 `/usr/local/lib/pocket48-mobile/*` 为 `root:root`，`ops-monitor.env` 为 `root:pocket48 0640`，状态目录与日常 SQLite 备份目录 `/var/backups/pocket48-mobile` 为 `pocket48:pocket48 0750`，安装事务备份根 `/var/backups/pocket48-ops-installer` 为 `root:root 0700`。幂等重复执行返回 `unchanged` 且不新建备份目录；失败/启用 timer 失败自动回滚本次文件内容、所有权、权限、新建目录与 Timer 状态；回滚不完整时输出 `rollback_failed` 与人工恢复信息。不修改 Nginx、不修改其他 systemd 服务、不打印密钥、不回滚业务数据库。默认不启用 timer，需所有者确认 webhook/owner/metrics token 后启用。
 
 ## 7. 可重复验证与隔离演练
 

@@ -55,7 +55,8 @@ LIB_DIR = "/usr/local/lib/pocket48-mobile"
 ENV_DIR = "/etc/pocket48-mobile"
 DATA_DIR = "/var/lib/pocket48-mobile"
 STATE_DIR = DATA_DIR + "/ops-monitor"
-BACKUP_ROOT = "/var/backups/pocket48-mobile"
+BACKUP_ROOT = "/var/backups/pocket48-ops-installer"
+SQLITE_BACKUP_DIR = "/var/backups/pocket48-mobile"
 LOGICAL_ENV = ENV_DIR + "/ops-monitor.env"
 
 LOGICAL_UNITS = (
@@ -74,7 +75,9 @@ TIMERS = (
     "pocket48-mobile-backup.timer",
 )
 ALLOWED_LOGICAL = frozenset(LOGICAL_UNITS) | {LOGICAL_ENV}
-ALLOWED_DIRS = frozenset({SYSTEMD_DIR, LIB_DIR, ENV_DIR, STATE_DIR, BACKUP_ROOT})
+ALLOWED_DIRS = frozenset(
+    {SYSTEMD_DIR, LIB_DIR, ENV_DIR, STATE_DIR, SQLITE_BACKUP_DIR, BACKUP_ROOT}
+)
 
 ROLE_ROOT_ROOT = "root:root"
 ROLE_ROOT_SERVICE = "root:service"
@@ -88,10 +91,14 @@ MANAGED_DIRECTORIES = (
     (SYSTEMD_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
     (LIB_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
     (STATE_DIR, 0o750, ROLE_SERVICE_SERVICE, True, frozenset({DATA_DIR})),
+    # Daily SQLite backups are written by the backup service: the directory
+    # must stay service-owned and writable, never root-only.
+    (SQLITE_BACKUP_DIR, 0o750, ROLE_SERVICE_SERVICE, True, frozenset()),
 )
 
-# Transaction backups are written by root and must not be replaceable by the
-# service account; /var, /var/backups and the backup root are all checked.
+# Installer transaction backups are written by root and must not be replaceable
+# by the service account; /var, /var/backups and the transaction root are all
+# checked, and the path is independent from the daily SQLite backup directory.
 TRANSACTION_DIRECTORY = (BACKUP_ROOT, 0o700, ROLE_ROOT_ROOT, False, frozenset())
 ALL_MANAGED_DIRECTORIES = MANAGED_DIRECTORIES + (TRANSACTION_DIRECTORY,)
 
@@ -265,14 +272,14 @@ def _dir_owner_unsafe(st: os.stat_result, identities: Identities) -> str | None:
 
 def _state_dir_unsafe(st: os.stat_result, identities: Identities) -> str | None:
     if st.st_mode & 0o002:
-        return "world-writable state directory"
+        return "world-writable service-writable directory"
     if identities.service_uid is None or identities.service_gid is None:
         return None
     if st.st_uid == identities.service_uid and st.st_mode & 0o200:
         return None
     if st.st_gid == identities.service_gid and st.st_mode & 0o020:
         return None
-    return "state directory is not writable by the service account"
+    return "directory is not writable by the service account"
 
 
 def _component_logical(current: Path, base: Path, root: str) -> str:

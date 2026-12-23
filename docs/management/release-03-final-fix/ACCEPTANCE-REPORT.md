@@ -161,3 +161,29 @@ ruff format --check <同上>                                                    
 - 安全测试文件累计 26 passed / 4 skipped；此前全量基线 875 passed / 3 skipped 未因本轮改动重跑全量（按任务要求只做定向回归）。
 - 拒绝场景使用的是**模拟服务身份**（root + 当前组，或真实 `pocket48` 组），不等同于真实 Linux root 权限验收；真实 root 断言仍为未执行项。
 - 未验证：真实 root UID/GID、生产备份根目录实际属主、`systemd-analyze verify`、生产安装与 Timer 启用。
+
+## 8. FIX-07：事务备份与日常 SQLite 备份目录拆分
+
+| 场景 | 测试 | 结果 |
+| --- | --- | --- |
+| 日常备份目录可写 + 创建/rename 备份文件 | `test_fix07_daily_backup_dir_is_service_writable_and_separate` | 通过（映射根、当前进程代替服务账户） |
+| 事务备份与日常备份目录分离且在 dry-run 计划中区分 | `test_fix07_dry_run_plan_separates_backup_directories` | 通过（事务 `root:root 0700`、日常 `pocket48:pocket48 0750`，未创建目录） |
+| 服务账户写日常备份 / 不可篡改事务备份与 manifest | `test_fix07_real_root_service_writes_backups_but_not_transactions` | 跳过（需 Linux + root + `pocket48` + `runuser`/`su`） |
+| 重复安装保留日常备份目录 | `test_t08_reinstall_is_idempotent`（扩展） | 通过（`unchanged`，日常目录保持 0750） |
+| 安装失败回滚清理本次创建的日常目录 | `test_t10_t11_failure_restores_files_modes_and_created_paths`（扩展） | 通过 |
+| 事务目录符号链接拒绝 | `test_fix06_backup_root_symlink_is_refused`（路径已改为事务根） | 通过 |
+
+本轮定向回归：
+
+```sh
+.venv/bin/python -m pytest -q tests/test_review_fix_mobile_ops.py tests/test_ops_install_security.py
+# 33 passed, 5 skipped
+ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py   # All checks passed!
+.venv/bin/python -m compileall -q src scripts                                 # 通过
+.venv/bin/python scripts/ops_readiness_drill.py --output /tmp/drill-fix07.json # 退出码 0
+```
+
+**模拟与真实权限的区分**：上述“服务账户可写/不可篡改”在普通开发机上属于**映射根 + 模拟身份**验证（当前进程代替 `pocket48`，仅校验 mode/owner 与文件操作可行性）；真实 Linux DAC 拒绝（`pocket48` 写入 `root:root 0700` 事务目录失败）只在 root-only 测试中执行，本机未执行，不得视为已通过。
+
+- 未验证：真实 root UID/GID、真实服务账户 DAC 拒绝、`systemd-analyze verify`、生产安装与 Timer 启用。
+- systemd 模板核对结果：`User/Group=pocket48`、`POCKET48_BACKUP_DIR=/var/backups/pocket48-mobile`、`ReadWritePaths` 含该目录，无需修改，未改为 root 运行。
