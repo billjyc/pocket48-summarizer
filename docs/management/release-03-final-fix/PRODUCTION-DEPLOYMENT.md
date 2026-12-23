@@ -63,12 +63,13 @@ sudo "$T/.venv/bin/python" "$T/scripts/install_mobile_ops.py" \
 | --- | --- | --- |
 | systemd service / timer | `root:root` | `0644` |
 | `/usr/local/lib/pocket48-mobile/*` | `root:root` | `0755` |
+| `/etc/pocket48-mobile`（配置目录） | `root:pocket48` | `0750` |
 | `/etc/pocket48-mobile/ops-monitor.env` | `root:pocket48` | `0640` |
 | `/var/backups`（共享父目录） | `root:root` | `0755` |
 | `/var/backups/pocket48-ops-installer`（安装事务） | `root:root` | `0700` |
 | `/var/backups/pocket48-mobile`（日常 SQLite 备份） | `pocket48:pocket48` | `0750` |
 
-并核对 `plan.directories`：`/var/backups` 需 `root:root 0755`（仅 traverse，服务不可写）；`/var/backups/pocket48-mobile` 与 `/var/lib/pocket48-mobile/ops-monitor` 需 `pocket48:pocket48 0750`、`writable_by_service=true`；`/var/backups/pocket48-ops-installer` 需 `root:root 0700`、`writable_by_service=false`；任一目录的所有者/权限与策略不符时安装会 fail closed，错误信息包含实际 `uid:gid mode` 与预期策略。
+并核对 `plan.directories`：`/var/backups` 需 `root:root 0755`（仅 traverse，服务不可写）；`/var/backups/pocket48-mobile` 与 `/var/lib/pocket48-mobile/ops-monitor` 需 `pocket48:pocket48 0750`、`writable_by_service=true`；`/var/backups/pocket48-ops-installer` 需 `root:root 0700`、`writable_by_service=false`；`/etc/pocket48-mobile` 需 `root:pocket48 0750`、`writable_by_service=false`（服务可 traverse/读，不可写）；任一目录的所有者/权限与策略不符时安装会 fail closed，错误信息包含实际 `uid:gid mode` 与预期策略。
 
 ## 6. 正式安装（暂不启用 Timer）
 
