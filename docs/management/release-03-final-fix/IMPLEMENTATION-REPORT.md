@@ -83,3 +83,33 @@
 - 未修改调度策略（备份 03:30 Asia/Shanghai + 随机延迟 ≤20 分钟、Monitor 每分钟、Deadman 每 2 分钟、备份保留 14 天）。
 - 未修改监控阈值、告警分级、付费门禁、Systemd 沙箱强度。
 - 未在生产执行安装、未启用 Timer、未配置真实告警渠道或外部 Watchdog。
+
+## 10. FIX-06：事务备份目录安全检查（最终定向复审）
+
+### 根因
+
+`/var/backups/pocket48-mobile`（`BACKUP_ROOT`）与 `/var`、`/var/backups` 未纳入 `_verify_directory_chain()` 的受信任路径检查，事务备份目录通过 `mkdir(parents=True)` 直接创建。若任一层级对 `pocket48` 用户或组可写，服务账户可替换/篡改 root 管理的事务备份与回滚文件。
+
+### 修复
+
+- `ALLOWED_DIRS` 增加 `BACKUP_ROOT`，回滚清理仍受白名单与「仅空目录」限制。
+- 新增 `TRANSACTION_DIRECTORY = (BACKUP_ROOT, 0o700, root:root, service_writable=False)` 与 `ALL_MANAGED_DIRECTORIES`；安装前置的只读链路校验和 dry-run 计划都覆盖 `/var`、`/var/backups`、`/var/backups/pocket48-mobile`。
+- 每个层级按既有 `_component_unsafe()` 检查：符号链接、world-writable、服务账户拥有且可写、服务组可写；命中即 fail closed，不递归 chmod/chown，报错保留人工修复提示。
+- 备份根目录缺失时由 `_ensure_directory()` 以 0700、root:root 创建；事务子目录仍为 0700，备份文件与 manifest 保持 0600。
+- 事务备份目录的创建移入 `try` 事务块，失败时按 manifest 回滚；`_abort()` 汇总目录记录，避免残留本次创建的目录。
+- manifest 版本与字段未改变（仅目录条目新增 `/var/backups/pocket48-mobile` 记录）。
+
+### 生产含义（需所有者确认）
+
+按复审要求，备份根目录不得被服务账户修改。生产若当前由 `pocket48` 写入该目录（SQLite 备份直接落在该目录），安装会 fail closed。人工修复方式（需所有者批准，本轮未执行）：
+
+```sh
+sudo chown root:root /var/backups/pocket48-mobile
+sudo chmod 0750 /var/backups/pocket48-mobile
+```
+
+若仍需备份服务写入，应将 SQLite 备份目标下沉到服务拥有的子目录（例如 `/var/backups/pocket48-mobile/sqlite`，`pocket48:pocket48 0700`）并调整 `POCKET48_BACKUP_DIR`；该配置变更不在本轮范围，需单独授权。
+
+### 测试
+
+`tests/test_ops_install_security.py` 新增：`test_fix06_var_backups_group_writable_is_refused`、`test_fix06_backup_root_group_writable_is_refused`、`test_fix06_backup_root_symlink_is_refused`、`test_fix06_backup_ancestor_symlink_is_refused`、`test_fix06_backup_root_created_when_missing`、`test_fix06_existing_safe_backup_root_installs`、`test_fix06_dry_run_does_not_create_backup_paths`、`test_fix06_real_root_backup_root_owned_by_root`（root-only，本机跳过）。拒绝场景均断言无 systemctl 调用、无状态副作用、无 `ops-install-*` 目录、既有目标文件未修改。

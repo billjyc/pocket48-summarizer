@@ -74,7 +74,7 @@ TIMERS = (
     "pocket48-mobile-backup.timer",
 )
 ALLOWED_LOGICAL = frozenset(LOGICAL_UNITS) | {LOGICAL_ENV}
-ALLOWED_DIRS = frozenset({SYSTEMD_DIR, LIB_DIR, ENV_DIR, STATE_DIR})
+ALLOWED_DIRS = frozenset({SYSTEMD_DIR, LIB_DIR, ENV_DIR, STATE_DIR, BACKUP_ROOT})
 
 ROLE_ROOT_ROOT = "root:root"
 ROLE_ROOT_SERVICE = "root:service"
@@ -89,6 +89,11 @@ MANAGED_DIRECTORIES = (
     (LIB_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
     (STATE_DIR, 0o750, ROLE_SERVICE_SERVICE, True, frozenset({DATA_DIR})),
 )
+
+# Transaction backups are written by root and must not be replaceable by the
+# service account; /var, /var/backups and the backup root are all checked.
+TRANSACTION_DIRECTORY = (BACKUP_ROOT, 0o700, ROLE_ROOT_ROOT, False, frozenset())
+ALL_MANAGED_DIRECTORIES = MANAGED_DIRECTORIES + (TRANSACTION_DIRECTORY,)
 
 MANIFEST_VERSION = 2
 
@@ -798,7 +803,7 @@ def _install(args) -> dict[str, Any]:
         _role,
         service_writable,
         trusted_ancestors,
-    ) in MANAGED_DIRECTORIES:
+    ) in ALL_MANAGED_DIRECTORIES:
         _verify_directory_chain(
             root,
             logical,
@@ -909,7 +914,7 @@ def _install(args) -> dict[str, Any]:
             role,
             service_writable,
             _trusted_ancestors,
-        ) in MANAGED_DIRECTORIES:
+        ) in ALL_MANAGED_DIRECTORIES:
             target = _target(root, logical)
             directory_plan.append(
                 {
@@ -965,37 +970,11 @@ def _install(args) -> dict[str, Any]:
             for item in timer_plan
         ],
     }
-    if needs_backup:
-        backup_dir.mkdir(parents=True, exist_ok=False)
-        os.chmod(backup_dir, 0o700)
-        owner = identities.owner_for(ROLE_ROOT_ROOT)
-        if owner is not None:
-            os.chown(backup_dir, owner[0], owner[1])
-        for logical in changes:
-            target = _target(root, logical)
-            st = target.stat() if target.exists() else None
-            action = "created" if st is None else "modified"
-            if st is not None and _read(target) == assets[logical].data:
-                action = "repaired"
-            entry: dict[str, Any] = {"logical": logical, "action": action}
-            if st is not None:
-                entry["mode"] = _mode_str(st.st_mode)
-                entry["uid"] = st.st_uid
-                entry["gid"] = st.st_gid
-            if action == "modified":
-                relative = "files/" + logical.lstrip("/")
-                backup_file = backup_dir / relative
-                backup_file.parent.mkdir(parents=True, exist_ok=True)
-                os.chmod(backup_file.parent, 0o700)
-                shutil.copy2(target, backup_file)
-                os.chmod(backup_file, 0o600)
-                entry["backup"] = relative
-            manifest["entries"].append(entry)
-
     directory_changes: list[dict[str, Any]] = []
     directory_existing: list[dict[str, Any]] = []
 
     def _abort(exc: Exception) -> None:
+        manifest["directories"] = directory_changes + directory_existing
         if backup_dir.exists() and manifest.get("entries"):
             _write_manifest(backup_dir, manifest)
         report = _restore_manifest(
@@ -1022,6 +1001,45 @@ def _install(args) -> dict[str, Any]:
         ) from exc
 
     try:
+        if needs_backup:
+            # Root-managed backup root: /var, /var/backups and the backup root
+            # were already verified read-only before any systemd interaction.
+            _ensure_directory(
+                root,
+                TRANSACTION_DIRECTORY[0],
+                mode=TRANSACTION_DIRECTORY[1],
+                role=TRANSACTION_DIRECTORY[2],
+                identities=identities,
+                service_writable=TRANSACTION_DIRECTORY[3],
+                created=directory_changes,
+                existing=directory_existing,
+                trusted_ancestors=TRANSACTION_DIRECTORY[4],
+            )
+            backup_dir.mkdir(parents=True, exist_ok=False)
+            os.chmod(backup_dir, 0o700)
+            owner = identities.owner_for(ROLE_ROOT_ROOT)
+            if owner is not None:
+                os.chown(backup_dir, owner[0], owner[1])
+            for logical in changes:
+                target = _target(root, logical)
+                st = target.stat() if target.exists() else None
+                action = "created" if st is None else "modified"
+                if st is not None and _read(target) == assets[logical].data:
+                    action = "repaired"
+                entry: dict[str, Any] = {"logical": logical, "action": action}
+                if st is not None:
+                    entry["mode"] = _mode_str(st.st_mode)
+                    entry["uid"] = st.st_uid
+                    entry["gid"] = st.st_gid
+                if action == "modified":
+                    relative = "files/" + logical.lstrip("/")
+                    backup_file = backup_dir / relative
+                    backup_file.parent.mkdir(parents=True, exist_ok=True)
+                    os.chmod(backup_file.parent, 0o700)
+                    shutil.copy2(target, backup_file)
+                    os.chmod(backup_file, 0o600)
+                    entry["backup"] = relative
+                manifest["entries"].append(entry)
         for (
             logical,
             mode,

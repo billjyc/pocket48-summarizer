@@ -132,3 +132,32 @@ scripts/ops_readiness_drill.py                                     # 退出码 0
 - Ruff 0.17.8；仓库此前无 Ruff 配置，本轮仅对改动文件执行 check/format，格式化为纯排版调整，无逻辑变更。
 - CI（PR smoke）：https://github.com/billjyc/pocket48-summarizer/actions/runs/51105578905 — success，24 个 smoke 选择 → `25 passed`。
 - 真实 root 权限测试仍为未执行（本机非 root、Docker daemon 不可用）；新增 root 变体同样跳过，未以普通用户结果冒充。
+
+## 7. FIX-06：事务备份目录安全检查（最终定向复审）
+
+| 场景 | 测试 | 结果 |
+| --- | --- | --- |
+| `/var/backups` 为服务组可写 | `test_fix06_var_backups_group_writable_is_refused` | 通过（拒绝；systemctl 日志为空、目标单元未变、无 `ops-install-*`、无状态目录） |
+| `/var/backups/pocket48-mobile` 为服务组可写 | `test_fix06_backup_root_group_writable_is_refused` | 通过（同上） |
+| 备份根目录为符号链接 | `test_fix06_backup_root_symlink_is_refused` | 通过（拒绝；外部目录未被写入） |
+| 备份祖先 `/var/backups` 为符号链接 | `test_fix06_backup_ancestor_symlink_is_refused` | 通过（同上） |
+| 备份目录不存在 | `test_fix06_backup_root_created_when_missing` | 通过（创建 0700，事务子目录 0700，manifest 0600） |
+| 备份目录权限正常 | `test_fix06_existing_safe_backup_root_installs` | 通过（正常安装，根目录保持 0700） |
+| Dry-run | `test_fix06_dry_run_does_not_create_backup_paths` | 通过（计划含 `/var/backups/pocket48-mobile` 的 create/0700，未创建任何目录） |
+| 真实 root 下的备份根目录属主 | `test_fix06_real_root_backup_root_owned_by_root` | 跳过（需 Linux + root + `pocket48`） |
+
+本轮回归（定向）：
+
+```sh
+.venv/bin/python -m pytest -q tests/test_review_fix_mobile_ops.py tests/test_ops_install_security.py
+# 31 passed, 4 skipped
+.venv/bin/python scripts/ops_readiness_drill.py --output /tmp/drill-fix06.json
+# 退出码 0
+ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py    # All checks passed!
+ruff format --check <同上>                                                     # 2 files already formatted
+.venv/bin/python -m compileall -q src scripts                                  # 通过
+```
+
+- 安全测试文件累计 26 passed / 4 skipped；此前全量基线 875 passed / 3 skipped 未因本轮改动重跑全量（按任务要求只做定向回归）。
+- 拒绝场景使用的是**模拟服务身份**（root + 当前组，或真实 `pocket48` 组），不等同于真实 Linux root 权限验收；真实 root 断言仍为未执行项。
+- 未验证：真实 root UID/GID、生产备份根目录实际属主、`systemd-analyze verify`、生产安装与 Timer 启用。

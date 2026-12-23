@@ -1069,3 +1069,169 @@ def test_t20_no_secret_leakage_and_no_network_side_effects(tmp_path):
         }
         for forbidden in ("socket", "urllib", "http", "requests", "httpx"):
             assert forbidden not in imported, (script.name, forbidden)
+
+
+# ---------------------------------------------------------------------------
+# FIX-06: transaction backup path safety
+# ---------------------------------------------------------------------------
+
+
+def _backup_root(root: Path) -> Path:
+    return root / "var" / "backups" / "pocket48-mobile"
+
+
+def _group_writable_identity() -> tuple[str, str]:
+    """Simulate a root-owned service account whose group owns the directory."""
+    import grp as grp_module
+
+    if os.geteuid() == 0 and root_identity_ready():
+        return "pocket48", "pocket48"
+    return "root", grp_module.getgrgid(os.getgid()).gr_name
+
+
+def _assert_fix06_rejected(root: Path, result, log: Path, state: Path) -> None:
+    assert result.returncode != 0
+    assert "unsafe directory" in result.stderr or "symbolic link" in result.stderr
+    # No systemd interaction and no filesystem side effects.
+    assert log.read_text(encoding="utf-8") == ""
+    assert json.loads(state.read_text(encoding="utf-8")) == {}
+    assert not (root / "etc" / "pocket48-mobile" / "ops-monitor.env").exists()
+    assert not (root / "usr" / "local" / "lib" / "pocket48-mobile").exists()
+    assert not (root / "var" / "lib" / "pocket48-mobile").exists()
+    assert not list(root.rglob("ops-install-*"))
+
+
+def _prepare_backup_tree(root: Path, *, root_mode: int, backups_mode: int) -> Path:
+    (root / "var" / "backups").mkdir(parents=True)
+    (root / "var").chmod(0o755)
+    (root / "var" / "backups").chmod(backups_mode)
+    backup_root = _backup_root(root)
+    backup_root.mkdir()
+    backup_root.chmod(root_mode)
+    return backup_root
+
+
+def test_fix06_var_backups_group_writable_is_refused(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    user, group = _group_writable_identity()
+    gid = os.getgid()
+    (root / "var" / "backups").mkdir(parents=True)
+    (root / "var").chmod(0o755)
+    (root / "var" / "backups").chmod(0o775)
+    os.chown(root / "var" / "backups", os.getuid(), gid)
+    sentinel = unit_path(root, "pocket48-ops-monitor-mobile.service")
+    sentinel.write_text("# sentinel untouched\n", encoding="utf-8")
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(
+        root, systemctl, "--service-user", user, "--service-group", group
+    )
+    _assert_fix06_rejected(root, result, log, state)
+    assert "group-writable" in result.stderr
+    assert sentinel.read_text(encoding="utf-8") == "# sentinel untouched\n"
+    assert not _backup_root(root).exists()
+
+
+def test_fix06_backup_root_group_writable_is_refused(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    user, group = _group_writable_identity()
+    gid = os.getgid()
+    backup_root = _prepare_backup_tree(root, root_mode=0o775, backups_mode=0o755)
+    os.chown(backup_root, os.getuid(), gid)
+    sentinel = unit_path(root, "pocket48-mobile-backup.timer")
+    sentinel.write_text("# sentinel untouched\n", encoding="utf-8")
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(
+        root, systemctl, "--service-user", user, "--service-group", group
+    )
+    _assert_fix06_rejected(root, result, log, state)
+    assert "group-writable" in result.stderr
+    assert sentinel.read_text(encoding="utf-8") == "# sentinel untouched\n"
+    assert list(backup_root.iterdir()) == []
+
+
+def test_fix06_backup_root_symlink_is_refused(tmp_path):
+    outside = tmp_path / "outside-backup"
+    outside.mkdir()
+    root, release, _app_env = make_layout(tmp_path)
+    (root / "var" / "backups").mkdir(parents=True)
+    (root / "var" / "backups" / "pocket48-mobile").symlink_to(outside)
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    _assert_fix06_rejected(root, result, log, state)
+    assert "symbolic link" in result.stderr
+    assert list(outside.iterdir()) == []
+
+
+def test_fix06_backup_ancestor_symlink_is_refused(tmp_path):
+    outside = tmp_path / "outside-backups"
+    outside.mkdir()
+    root, release, _app_env = make_layout(tmp_path)
+    (root / "var").mkdir()
+    (root / "var" / "backups").symlink_to(outside)
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    _assert_fix06_rejected(root, result, log, state)
+    assert "symbolic link" in result.stderr
+    assert list(outside.iterdir()) == []
+
+
+def test_fix06_backup_root_created_when_missing(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    backup_root = _backup_root(root)
+    assert backup_root.is_dir()
+    assert backup_root.stat().st_mode & 0o777 == 0o700
+    payload = json.loads(result.stdout)
+    backup_dir = Path(payload["backup_dir"])
+    assert backup_dir.parent == backup_root
+    assert backup_dir.stat().st_mode & 0o777 == 0o700
+    assert (backup_dir / "manifest.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_fix06_existing_safe_backup_root_installs(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    backup_root = _prepare_backup_tree(root, root_mode=0o700, backups_mode=0o755)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    assert backup_root.stat().st_mode & 0o777 == 0o700
+    payload = json.loads(result.stdout)
+    assert Path(payload["backup_dir"]).parent == backup_root
+    plan = payload["plan"]["directories"]
+    assert any(
+        entry["logical"] == "/var/backups/pocket48-mobile"
+        and entry.get("planned_mode", entry.get("mode")) == "0700"
+        for entry in plan
+    )
+
+
+def test_fix06_dry_run_does_not_create_backup_paths(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert any(
+        entry["logical"] == "/var/backups/pocket48-mobile"
+        and entry["action"] == "create"
+        for entry in payload["plan"]["directories"]
+    )
+    assert not (root / "var").exists()
+    assert not _backup_root(root).exists()
+    assert not list(root.rglob("ops-install-*"))
+
+
+@requires_real_root
+def test_fix06_real_root_backup_root_owned_by_root(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    backup_root = _backup_root(root)
+    st = backup_root.stat()
+    assert (st.st_uid, st.st_gid) == (0, 0)
+    assert st.st_mode & 0o777 == 0o700
+    payload = json.loads(result.stdout)
+    assert Path(payload["backup_dir"]).stat().st_mode & 0o777 == 0o700
