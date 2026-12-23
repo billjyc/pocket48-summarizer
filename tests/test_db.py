@@ -70,6 +70,7 @@ def test_concurrent_database_initialization_is_serialized(tmp_path):
         "043_mobile_budget.sql",
         "044_mobile_g4b_one_job_gate.sql",
         "045_mobile_upload_cleanup_recheck.sql",
+        "046_mobile_authorization_grants.sql",
     ]
 
 

@@ -63,6 +63,8 @@ def restore_gate_payload(
             "mobile_budget",
             "mobile_budget_calls",
             "mobile_g4b_authorization",
+            "mobile_authorization_grants",
+            "mobile_authorization_events",
             "mobile_jobs",
             "mobile_uploads",
             "oss_objects",

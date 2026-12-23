@@ -661,6 +661,28 @@ def test_budget_unknown_guard_usage_and_spend_alerts(ops_server, tmp_path):
     }
 
 
+def test_budget_usage_alert_is_not_cumulative_under_multi_grant_policy(
+    ops_server, tmp_path
+):
+    env = EnvBuilder(tmp_path, ops_server)
+    policy_file = tmp_path / "app.env"
+    policy_file.write_text(
+        "MOBILE_AUTHORIZATION_POLICY=g4b-multi-grant-v2\n", encoding="utf-8"
+    )
+    seed_budget(
+        env,
+        spent=6_000_000,
+        reserved=0,
+        unknown=0,
+        guard="ok",
+        calls=[("settled", 6_000_000, 6_000_000)],
+        updated_ms=T0,
+    )
+    summary = env.monitor(OPS_APP_ENV_FILE=str(policy_file)).run_once()
+    assert "budget_usage_high" not in summary["active"]
+    assert summary["active"] == {"budget_spend_anomaly": "P1"}
+
+
 def test_monitor_gap_and_corrupt_state(ops_server, tmp_path):
     env = EnvBuilder(tmp_path, ops_server)
     env.monitor().run_once()

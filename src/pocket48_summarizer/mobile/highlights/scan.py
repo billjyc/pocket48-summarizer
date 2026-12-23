@@ -270,7 +270,7 @@ async def scan(adapter, run, record, blocks):
         if actual is None:
             budget.freeze_key(c, call_key, run.repo.clock())
         else:
-            budget.settle_key(c, call_key, actual, run.repo.clock())
+            budget.settle_key(c, call_key, actual, run.repo.clock(), settings)
 
     async with httpx.AsyncClient(
         transport=adapter.transport, trust_env=False, event_hooks={"response": [usage]}

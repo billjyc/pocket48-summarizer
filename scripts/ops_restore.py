@@ -45,9 +45,9 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from pocket48_summarizer import ops_profile  # noqa: E402
+from pocket48_summarizer.config import MAX_MOBILE_BUDGET_CNY  # noqa: E402
 from pocket48_summarizer.mobile.safety_gate import (  # noqa: E402
     GATE_FILENAME,
-    gate_path_for_data_dir,
     restore_gate_payload,
 )
 
@@ -133,6 +133,225 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
         str(row[1])
         for row in connection.execute(f"PRAGMA table_info({table})")
     }
+
+
+AUTHORIZATION_GRANT_FIELDS = (
+    "policy",
+    "generation",
+    "state",
+    "authorization_reference",
+    "authorized_scope_json",
+    "max_budget_micros",
+    "job_id",
+    "owner_id",
+    "created_ms",
+    "claimed_ms",
+    "consumed_ms",
+    "expires_ms",
+    "created_by",
+    "revoked_ms",
+    "revoked_by",
+    "revoke_reason",
+    "issue_key",
+    "request_digest",
+)
+AUTHORIZATION_EVENT_FIELDS = ("grant_id", "event", "actor", "detail", "created_ms")
+AUTHORIZATION_MAX_BUDGET_MICROS = int(MAX_MOBILE_BUDGET_CNY * 1_000_000)
+
+
+def _authorization_snapshot(connection: sqlite3.Connection) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {"grants": {}, "events": {}, "errors": []}
+    if not _has_table(connection, "mobile_authorization_grants"):
+        return snapshot
+    errors: list[str] = snapshot["errors"]
+    max_budget = AUTHORIZATION_MAX_BUDGET_MICROS
+    grants: dict[str, dict[str, Any]] = {}
+    generations: list[int] = []
+    rows = connection.execute(
+        "SELECT grant_id, "
+        + ", ".join(AUTHORIZATION_GRANT_FIELDS)
+        + " FROM mobile_authorization_grants"
+    ).fetchall()
+    for row in rows:
+        grant_id = row["grant_id"]
+        if not isinstance(grant_id, str) or not 1 <= len(grant_id) <= 128:
+            errors.append("invalid authorization grant id")
+            continue
+        grant = {"grant_id": grant_id}
+        for field in AUTHORIZATION_GRANT_FIELDS:
+            grant[field] = row[field]
+        grants[grant_id] = grant
+        generation = grant["generation"]
+        if type(generation) is not int or generation <= 0:
+            errors.append("invalid authorization grant generation")
+        else:
+            generations.append(generation)
+        if grant["policy"] not in ("g4b-one-job-v1", "g4b-multi-grant-v2"):
+            errors.append("invalid authorization grant policy")
+        if grant["state"] not in ("available", "consumed", "revoked", "expired"):
+            errors.append("invalid authorization grant state")
+        if (
+            not isinstance(grant["authorization_reference"], str)
+            or not 1 <= len(grant["authorization_reference"]) <= 200
+        ):
+            errors.append("invalid authorization grant reference")
+        if (
+            not isinstance(grant["created_by"], str)
+            or not 1 <= len(grant["created_by"]) <= 64
+        ):
+            errors.append("invalid authorization grant creator")
+        budget = grant["max_budget_micros"]
+        if type(budget) is not int or not 0 < budget <= max_budget:
+            errors.append("invalid authorization grant budget")
+        created = grant["created_ms"]
+        expires = grant["expires_ms"]
+        if (
+            type(created) is not int
+            or type(expires) is not int
+            or expires <= created
+        ):
+            errors.append("invalid authorization grant bounds")
+        try:
+            scope = json.loads(grant["authorized_scope_json"])
+        except (TypeError, ValueError):
+            scope = None
+        if (
+            not isinstance(scope, dict)
+            or set(scope) != {"analysis", "highlight_reanalysis", "highlights"}
+            or any(type(value) is not bool for value in scope.values())
+            or scope.get("analysis") is not True
+            or (scope.get("highlight_reanalysis") and not scope.get("highlights"))
+        ):
+            errors.append("invalid authorization grant scope")
+        state = grant["state"]
+        populated = (
+            grant["job_id"] is not None
+            and grant["owner_id"] is not None
+            and grant["claimed_ms"] is not None
+            and grant["consumed_ms"] is not None
+        )
+        revoked = (
+            grant["revoked_ms"] is not None
+            and grant["revoked_by"] is not None
+            and grant["revoke_reason"] is not None
+        )
+        if state == "available":
+            if populated or revoked or grant["policy"] != "g4b-multi-grant-v2":
+                errors.append("inconsistent authorization grant state")
+        elif state == "consumed":
+            if not populated or revoked:
+                errors.append("inconsistent authorization grant state")
+            else:
+                if (
+                    not isinstance(grant["job_id"], str)
+                    or not grant["job_id"]
+                    or not isinstance(grant["owner_id"], str)
+                    or not grant["owner_id"]
+                    or type(grant["claimed_ms"]) is not int
+                    or type(grant["consumed_ms"]) is not int
+                ):
+                    errors.append("invalid consumed authorization grant")
+                elif _has_table(connection, "mobile_jobs"):
+                    job = connection.execute(
+                        "SELECT owner_id FROM mobile_jobs WHERE id=?",
+                        (grant["job_id"],),
+                    ).fetchone()
+                    if job is None or job["owner_id"] != grant["owner_id"]:
+                        errors.append(
+                            "authorization grant job or owner mismatch"
+                        )
+                    elif _has_table(connection, "users"):
+                        owner = connection.execute(
+                            "SELECT 1 FROM users WHERE id=?",
+                            (grant["owner_id"],),
+                        ).fetchone()
+                        if owner is None:
+                            errors.append("authorization grant owner missing")
+                else:
+                    errors.append("authorization grant job table missing")
+        elif state == "revoked":
+            if populated or not revoked:
+                errors.append("inconsistent authorization grant state")
+            elif not (
+                isinstance(grant["revoked_by"], str)
+                and 1 <= len(grant["revoked_by"]) <= 64
+                and isinstance(grant["revoke_reason"], str)
+                and 1 <= len(grant["revoke_reason"]) <= 500
+            ):
+                errors.append("invalid revoked authorization grant")
+        elif state == "expired" and (populated or revoked):
+            # terminal expired rows keep all job/owner/revocation columns NULL
+            errors.append("inconsistent authorization grant state")
+        issue_key = grant["issue_key"]
+        digest = grant["request_digest"]
+        if (issue_key is None) != (digest is None):
+            errors.append("inconsistent authorization grant idempotency metadata")
+        if issue_key is not None and (
+            not isinstance(issue_key, str)
+            or not 1 <= len(issue_key) <= 128
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+        ):
+            errors.append("invalid authorization grant idempotency metadata")
+    if sorted(generations) != list(range(1, len(generations) + 1)):
+        errors.append("authorization grant generations are not contiguous")
+    events: dict[int, dict[str, Any]] = {}
+    if not _has_table(connection, "mobile_authorization_events"):
+        errors.append("authorization events table missing")
+    else:
+        for row in connection.execute(
+            "SELECT id, "
+            + ", ".join(AUTHORIZATION_EVENT_FIELDS)
+            + " FROM mobile_authorization_events ORDER BY id"
+        ).fetchall():
+            event_id = row["id"]
+            if type(event_id) is not int:
+                errors.append("invalid authorization event id")
+                continue
+            event = {"id": event_id}
+            for field in AUTHORIZATION_EVENT_FIELDS:
+                event[field] = row[field]
+            events[event_id] = event
+            if event["grant_id"] not in grants:
+                errors.append("authorization event references unknown grant")
+            if event["event"] not in (
+                "issued",
+                "consumed",
+                "revoked",
+                "expired",
+            ):
+                errors.append("invalid authorization event kind")
+            if (
+                not isinstance(event["grant_id"], str)
+                or not event["grant_id"]
+                or not isinstance(event["actor"], str)
+                or not 1 <= len(event["actor"]) <= 64
+                or not isinstance(event["detail"], str)
+                or not 1 <= len(event["detail"]) <= 1000
+                or type(event["created_ms"]) is not int
+            ):
+                errors.append("invalid authorization event row")
+    events_by_grant: dict[str, set[str]] = {}
+    for event in events.values():
+        events_by_grant.setdefault(str(event["grant_id"]), set()).add(
+            str(event["event"])
+        )
+    for grant_id, grant in grants.items():
+        kinds = events_by_grant.get(grant_id, set())
+        required = {
+            "available": "issued",
+            "consumed": "consumed",
+            "revoked": "revoked",
+            "expired": "expired",
+        }[grant["state"]]
+        if not kinds:
+            errors.append("authorization grant missing audit events")
+        elif required not in kinds:
+            errors.append("authorization grant missing state audit event")
+    snapshot["grants"] = grants
+    snapshot["events"] = events
+    return snapshot
 
 
 def verify_backup(backup: Path, migrations_dir: Path) -> dict[str, Any]:
@@ -272,6 +491,17 @@ def verify_backup(backup: Path, migrations_dir: Path) -> dict[str, Any]:
                     raise VerifyError(
                         "inconsistent one-shot authorization state"
                     )
+        if _has_table(connection, "mobile_authorization_grants"):
+            snapshot = _authorization_snapshot(connection)
+            if snapshot["errors"]:
+                raise VerifyError(snapshot["errors"][0])
+            available = sum(
+                1
+                for grant in snapshot["grants"].values()
+                if grant["state"] == "available"
+            )
+            if available > 1:
+                raise VerifyError("multiple available authorization grants")
         return {
             "backup": str(backup),
             "integrity": "ok",
@@ -472,9 +702,63 @@ def audit_restore_diff(current_db: Path, backup_db: Path) -> dict[str, Any]:
                 bak_state = str(bak[0]) if bak else "absent"
                 label = f"{cur_state}->{bak_state}"
                 auth_transitions[label] = auth_transitions.get(label, 0) + 1
+        grants_snapshot_current = _authorization_snapshot(current)
+        grants_snapshot_backup = _authorization_snapshot(backup)
+        grants_current = grants_snapshot_current["grants"]
+        grants_backup = grants_snapshot_backup["grants"]
+        grant_diff = _diff_counts(grants_current, grants_backup)
+        grant_transitions: dict[str, int] = {}
+        grant_field_changes = 0
+        for key in set(grants_current) | set(grants_backup):
+            cur = grants_current.get(key)
+            bak = grants_backup.get(key)
+            if cur == bak:
+                continue
+            cur_state = str(cur["state"]) if cur else "absent"
+            bak_state = str(bak["state"]) if bak else "absent"
+            label = f"{cur_state}->{bak_state}"
+            grant_transitions[label] = grant_transitions.get(label, 0) + 1
+            if cur is not None and bak is not None:
+                grant_field_changes += sum(
+                    1
+                    for field in AUTHORIZATION_GRANT_FIELDS
+                    if cur.get(field) != bak.get(field)
+                )
+        events_current = grants_snapshot_current["events"]
+        events_backup = grants_snapshot_backup["events"]
+        event_diff = _diff_counts(events_current, events_backup)
+        grant_errors = len(grants_snapshot_current["errors"])
+        grants_changed = any(
+            int(grant_diff[field] or 0) > 0
+            for field in ("added_in_current", "removed_in_current", "changed")
+        )
+        events_changed = any(
+            int(event_diff[field] or 0) > 0
+            for field in ("added_in_current", "removed_in_current", "changed")
+        )
         categories["authorization"] = {
-            "changed": bool(auth_transitions),
+            "changed": (
+                bool(auth_transitions)
+                or grants_changed
+                or events_changed
+                or grant_errors > 0
+            ),
             "restore_transitions": auth_transitions,
+            "grants_changed": grants_changed,
+            "grant_restore_transitions": grant_transitions,
+            "grants": {
+                **grant_diff,
+                "field_changes": grant_field_changes,
+                "current_integrity_errors": grant_errors,
+            },
+            "events": {
+                **event_diff,
+                "changed_any": events_changed,
+                "current_integrity_errors": len(
+                    grants_snapshot_current["errors"]
+                ),
+            },
+            "events_changed": events_changed,
         }
 
         # Jobs / stages / supplier identifiers / results.

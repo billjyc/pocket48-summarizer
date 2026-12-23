@@ -696,3 +696,94 @@ def test_rollback_mobile_release_isolated_preserves_db_and_restores_on_failure(
         assert "incompatible" in incompatible_payload["error"]
     finally:
         server.close()
+
+
+def test_rollback_mobile_release_refuses_pre_046_and_preserves_forward_recovery_state(
+    tmp_path,
+):
+    root = tmp_path / "root"
+    target_release = make_release(
+        root / "opt" / "pocket48-mobile" / "releases" / SHA,
+        binaries=("pocket48-summarizer", "pocket48-worker"),
+    )
+    current_release = make_release(
+        root / "opt" / "pocket48-mobile" / "releases" / SHA2,
+        binaries=("pocket48-summarizer", "pocket48-worker"),
+    )
+    # Emulate the previous production release that predates Migration 046.
+    (
+        target_release
+        / "src"
+        / "pocket48_summarizer"
+        / "migrations"
+        / "046_mobile_authorization_grants.sql"
+    ).unlink()
+    app_env = root / "etc" / "pocket48-mobile" / "app.env"
+    app_env.parent.mkdir(parents=True)
+    app_env.write_text(
+        "DATA_DIR=/var/lib/pocket48-mobile\nDATABASE_NAME=pocket48.sqlite3\n",
+        encoding="utf-8",
+    )
+    data_dir = root / "var" / "lib" / "pocket48-mobile"
+    data_dir.mkdir(parents=True)
+    db = data_dir / "pocket48.sqlite3"
+    Database(db).initialize()
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "UPDATE mobile_g4b_authorization SET state='consumed',job_id='job_old',"
+            "owner_id='alice',claimed_ms=10,updated_ms=10 WHERE id=1"
+        )
+        connection.execute(
+            "INSERT INTO mobile_budget(id,currency,limit_micros,spent_micros,"
+            "reserved_micros,unknown_micros,guard_state,pricing_version,updated_ms)"
+            " VALUES(1,'CNY',5000000,69455,0,0,'ok','cn-2026-12',10)"
+        )
+        connection.commit()
+    gate = data_dir / "restore-safety-gate.json"
+    gate.write_text('{"reason":"existing"}', encoding="utf-8")
+    db_hash = hashlib.sha256(db.read_bytes()).hexdigest()
+    gate_hash = hashlib.sha256(gate.read_bytes()).hexdigest()
+    systemctl = make_systemctl(
+        root / "systemctl",
+        api=active_props(current_release, "pocket48-summarizer", 111),
+        worker=active_props(current_release, "pocket48-worker", 222),
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "rollback_mobile_release.py"),
+            "--root",
+            str(root),
+            "--target-release",
+            str(target_release),
+            "--health-url",
+            "http://127.0.0.1:1/healthz",
+            "--systemctl-bin",
+            str(systemctl),
+            "--confirm",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "failed"
+    assert "incompatible" in payload["error"]
+    assert "Migration 046 cannot be reverted" in payload["error"]
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == db_hash
+    assert hashlib.sha256(gate.read_bytes()).hexdigest() == gate_hash
+    with sqlite3.connect(db) as connection:
+        versions = {
+            row[0]
+            for row in connection.execute("SELECT version FROM schema_migrations")
+        }
+        assert "046_mobile_authorization_grants.sql" in versions
+        legacy = connection.execute(
+            "SELECT state,job_id FROM mobile_g4b_authorization WHERE id=1"
+        ).fetchone()
+        ledger = connection.execute(
+            "SELECT limit_micros,spent_micros,guard_state FROM mobile_budget WHERE id=1"
+        ).fetchone()
+    assert legacy == ("consumed", "job_old")
+    assert ledger == (5_000_000, 69_455, "ok")

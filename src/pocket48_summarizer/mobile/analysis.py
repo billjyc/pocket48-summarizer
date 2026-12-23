@@ -234,6 +234,7 @@ class MobileAnalysis:
                 call_key,
                 actual_micros,
                 run.repo.clock(),
+                settings,
             )
             ledger_closed = True
 
@@ -321,7 +322,7 @@ class MobileAnalysis:
                             AND submit_state='submitting'""",
                             (audit, run.jid, run.stage, run.attempt),
                         )
-                        budget.settle_key(c, call_key, 0, run.repo.clock())
+                        budget.settle_key(c, call_key, 0, run.repo.clock(), settings)
 
                     await run.db(rejected)
                     raise StageFailure(False, code="asr_submit_rejected") from exc

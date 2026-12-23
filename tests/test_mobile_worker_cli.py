@@ -300,7 +300,7 @@ def test_mobile_worker_process_ready_signals_restart_and_lock(tmp_path):
 
         with sqlite3.connect(data_dir / "mobile.sqlite3") as c:
             assert (
-                c.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 45
+                c.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0] == 46
             )
             assert c.execute("SELECT COUNT(*) FROM mobile_budget").fetchone()[0] == 1
 

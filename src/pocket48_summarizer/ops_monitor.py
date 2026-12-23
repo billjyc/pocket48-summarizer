@@ -1367,7 +1367,14 @@ class OpsMonitor:
                 )
         used = spent + reserved + unknown
         ratio = used / limit_micros if limit_micros > 0 else 1.0
-        if ratio >= config.budget_usage_threshold_ratio:
+        app_env = ops_profile.read_env_file_if_present(self.config.app_env_file)
+        single_task_policy = (
+            (app_env.get("MOBILE_AUTHORIZATION_POLICY") or "").strip()
+            == "g4b-multi-grant-v2"
+        )
+        # In multi-grant mode limit_micros is a single-task cap, not a
+        # cumulative ceiling; cumulative spend is for statistics/audit only.
+        if not single_task_policy and ratio >= config.budget_usage_threshold_ratio:
             alerts.append(
                 Alert(
                     key="budget_usage_high",

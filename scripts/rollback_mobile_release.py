@@ -176,9 +176,17 @@ def main(argv=None) -> int:
             name for name in migration_versions if name not in target_migration_names
         )
         if incompatible:
+            hint = ""
+            if any(name.startswith("046_") for name in incompatible):
+                hint = (
+                    "; Migration 046 cannot be reverted: keep the current "
+                    "release with paid capabilities disabled or deploy a "
+                    "046-compatible forward fix"
+                )
             raise RuntimeError(
                 "current DB schema migrations are newer/incompatible with target "
                 f"release ({incompatible[0]}); use separate DB disaster recovery"
+                + hint
             )
         db_hash_before = _sha256(Path(db_path))
         gate_file = Path(db_path).parent / GATE_FILENAME
