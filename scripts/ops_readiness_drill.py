@@ -11,6 +11,7 @@ Runs three suites in a temporary directory and prints a sanitized JSON report:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import grp
 import hashlib
 import json
@@ -42,6 +43,27 @@ import ops_restore  # noqa: E402
 MIGRATIONS = ROOT / "src" / "pocket48_summarizer" / "migrations"
 RELEASE = "a" * 40
 ISOLATED_ROOT_PLACEHOLDER = "<isolated-root>"
+ISOLATED_TRAVERSABLE_DIR_MODE = 0o711
+
+
+def _prepare_traversable_directory(path: Path) -> Path:
+    """Create a directory the service account can traverse but not enumerate.
+
+    ``0o711`` allows execute/traverse for other users while withholding read
+    (listing) access, matching the isolated restore permission contract.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(ISOLATED_TRAVERSABLE_DIR_MODE)
+    return path
+
+
+@contextlib.contextmanager
+def _isolated_drill_root():
+    """Yield the drill root with traversal-only permissions and clean up."""
+    with tempfile.TemporaryDirectory(prefix="p48-release03-drill-") as raw:
+        root = Path(raw)
+        _prepare_traversable_directory(root)
+        yield root
 
 
 def _service_identity() -> tuple[int | None, int | None]:
@@ -197,26 +219,35 @@ class MockServer:
                     if payload is not None
                     else b""
                 )
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if body:
-                    self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def do_GET(self):  # noqa: N802
-                if self.path == "/healthz":
-                    if outer.health_delay:
-                        time.sleep(outer.health_delay)
-                    self._send(outer.health_status, outer.health_payload)
-                elif self.path == "/metrics":
-                    self._send(200, outer.metrics_payload)
-                else:
-                    self._send(404, {"error": "missing"})
+                try:
+                    if self.path == "/healthz":
+                        if outer.health_delay:
+                            time.sleep(outer.health_delay)
+                        self._send(outer.health_status, outer.health_payload)
+                    elif self.path == "/metrics":
+                        self._send(200, outer.metrics_payload)
+                    else:
+                        self._send(404, {"error": "missing"})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def do_POST(self):  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length)
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(length)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 with outer.lock:
                     if outer.alert_status == 200:
                         try:
@@ -568,7 +599,7 @@ def _run_monitor_scenario(env: DrillEnv, server: MockServer) -> dict:
 
 def _run_backup_restore_drill(tmp_path: Path) -> dict:
     started = time.monotonic()
-    tmp_path.mkdir(parents=True, exist_ok=True)
+    _prepare_traversable_directory(tmp_path)
     data_dir = tmp_path / "backup-drill-data"
     data_dir.mkdir()
     database = data_dir / "pocket48.sqlite3"
@@ -628,12 +659,17 @@ def _run_backup_restore_drill(tmp_path: Path) -> dict:
     verify_started = time.monotonic()
     verification = ops_restore.verify_backup(backup_file, MIGRATIONS)
     verify_duration = round((time.monotonic() - verify_started) * 1000.0, 1)
-    restored_dir = tmp_path / "backup-drill-restore"
-    restored_dir.mkdir()
+    restored_dir = _prepare_traversable_directory(
+        tmp_path / "backup-drill-restore"
+    )
     target = restored_dir / "pocket48.sqlite3"
     restore_started = time.monotonic()
     restore_result = ops_restore.restore_backup(
-        backup_file, target, MIGRATIONS, isolate=True
+        backup_file,
+        target,
+        MIGRATIONS,
+        isolate=True,
+        backup_dir=tmp_path / "backup-drill-preserve",
     )
     restore_duration = round((time.monotonic() - restore_started) * 1000.0, 1)
 
@@ -705,7 +741,7 @@ def _run_rollback_drill(tmp_path: Path) -> dict:
 
     started = time.monotonic()
     # Build restored data with a pending job and a stale calling budget call.
-    tmp_path.mkdir(parents=True, exist_ok=True)
+    _prepare_traversable_directory(tmp_path)
     data_dir = tmp_path / "rollback-data"
     data_dir.mkdir()
     settings = Settings(
@@ -741,10 +777,17 @@ def _run_rollback_drill(tmp_path: Path) -> dict:
     with sqlite3.connect(settings.database_path) as connection:
         with sqlite3.connect(backup) as target:
             connection.backup(target)
-    restored_dir = tmp_path / "rollback-restored"
-    restored_dir.mkdir()
+    restored_dir = _prepare_traversable_directory(
+        tmp_path / "rollback-restored"
+    )
     restored_db = restored_dir / "pocket48.sqlite3"
-    ops_restore.restore_backup(backup, restored_db, MIGRATIONS, isolate=True)
+    ops_restore.restore_backup(
+        backup,
+        restored_db,
+        MIGRATIONS,
+        isolate=True,
+        backup_dir=tmp_path / "rollback-preserve",
+    )
     restored_database = Database(restored_db)
     budget.recover_after_restart(restored_database, 10)
     first_recovery = budget.snapshot(restored_database)
@@ -1310,8 +1353,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
-    with tempfile.TemporaryDirectory(prefix="p48-release03-drill-") as raw:
-        root = Path(raw)
+    with _isolated_drill_root() as root:
         server = MockServer()
         try:
             monitor_env = DrillEnv(root / "monitor", server)

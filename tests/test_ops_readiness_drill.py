@@ -2,14 +2,239 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import ops_readiness_drill as drill  # noqa: E402
+import ops_restore  # noqa: E402
+
+
+def _other_identity(stat_result: os.stat_result) -> tuple[int, int]:
+    uid = 1 if stat_result.st_uid != 1 else 2
+    gid = 1 if stat_result.st_gid != 1 else 2
+    return uid, gid
+
+
+def _assert_all_drill_scenarios(report: dict) -> None:
+    assert report["isolated"] is True
+    assert report["production_access"] is False
+    monitoring = report["monitoring"]["scenarios"]
+    assert monitoring["api_unavailable"]["first_active"] == {
+        "api_unavailable": "P0"
+    }
+    assert monitoring["api_unavailable"]["first_delivered"] == 1
+    assert monitoring["api_unavailable"]["duplicate_delivered"] == 0
+    assert monitoring["api_unavailable"]["recovery_events"] == [
+        "api_unavailable"
+    ]
+    assert monitoring["api_unavailable"]["receiver_events"] == [
+        ["firing", "api_unavailable", "P0"],
+        ["recovery", "api_unavailable", "P0"],
+    ]
+    assert monitoring["api_timeout"] == {
+        "reason_is_timeout": True,
+        "url_leaked": False,
+    }
+    worker = monitoring["worker_lost_and_maintenance"]
+    assert "worker_unhealthy" in worker["lost_active"]
+    assert "queue_backlog" in worker["suppressed_keys"]
+    assert "worker_unhealthy" in worker["suppressed_keys"]
+    assert "worker_unhealthy" in worker["recovered"]
+    assert monitoring["queue_backlog"]["active"] == {"queue_backlog": "P1"}
+    assert monitoring["queue_backlog"]["recovered"] == ["queue_backlog"]
+    assert monitoring["queue_backlog"]["user_content_redacted"] is True
+    assert monitoring["backup_stale"] == {
+        "active": {"backup_stale": "P1"},
+        "recovered": ["backup_stale"],
+    }
+    budget = monitoring["budget"]
+    assert budget["active"] == {
+        "budget_guard": "P1",
+        "budget_unknown_calls": "P1",
+        "budget_usage_high": "P1",
+    }
+    assert budget["unknown_alert"] is True
+    assert budget["guard_alert"] is True
+    assert budget["usage_alert"] is True
+    assert "budget_guard" in budget["recovered"]
+    retry = monitoring["receiver_outage_retry"]
+    assert retry["failed_attempts"] == 1
+    assert retry["pending_after_failure"] == 1
+    assert retry["delivered_after_retry"] == 1
+    assert retry["receiver_events"] == [["firing", "api_unavailable", "P0"]]
+    interruption = monitoring["monitor_interruption"]
+    assert interruption["active"] == {"monitor_interrupted": "P1"}
+    assert interruption["recovered"] == ["monitor_interrupted"]
+    assert monitoring["redaction"] == {
+        "receiver_token_in_payloads": False,
+        "token_in_state": False,
+    }
+
+    backup_restore = report["backup_restore"]
+    assert backup_restore["backup_script_ok"] is True
+    assert backup_restore["wal_committed_data_present"] is True
+    assert backup_restore["integrity"] == "ok"
+    assert backup_restore["tables"] > 0
+    assert backup_restore["migrations"] > 0
+    assert backup_restore["restored_state_matches"] is True
+    assert backup_restore["restored_migrations"] == backup_restore["migrations"]
+    assert backup_restore["corrupt_backup_rejected"] is True
+    assert backup_restore["migration_incompatibility_rejected"] is True
+    assert backup_restore["restore_failure_rejected"] is True
+    assert backup_restore["preserve_dir_present"] is True
+    assert backup_restore["safety_gate"] is None
+
+    rollback = report["rollback"]
+    assert rollback["new_release_startup_ok"] is True
+    assert rollback["new_slot_health_ok"] is False
+    assert rollback["old_slot_health_ok"] is True
+    assert rollback["rollback_choice"] == "old"
+    assert rollback["old_release_restored_startup_ok"] is True
+    assert rollback["pending_task_preserved"] is True
+    assert rollback["single_worker_second_instance_rejected"] is True
+    assert rollback["calling_budget_after_restart"] == {
+        "reserved_micros": 0,
+        "unknown_micros": 2000,
+        "states": ["unknown"],
+    }
+    assert rollback["repeat_restart_idempotent"] is True
+    assert rollback["schema_migrations"] > 0
+
+    review = report["review_fix_01"]
+    mobile = review["mobile_layout"]
+    assert mobile["monitor_startup_ok"] is True
+    assert mobile["database_path_derived"] is True
+    assert mobile["independent_worker_identification"] is True
+    assert mobile["service_status_unknown"] is True
+    assert mobile["memory_pressure"] is True
+    assert mobile["certificate_expiry"] == "checked"
+    assert mobile["certificate_expiry_ok"] is True
+    assert mobile["backup_corruption_detected"] is True
+    assert mobile["preflight_status"] == "ok"
+    assert mobile["preflight_errors"] == []
+    deadman = review["deadman"]
+    assert deadman["stale_detected"] is True
+    assert deadman["first_delivered"] is True
+    assert deadman["deduplicated"] is True
+    assert deadman["recovery_delivered"] is True
+    assert deadman["events"] == [
+        ["firing", "monitor_stopped", "P1"],
+        ["recovery", "monitor_stopped", "P1"],
+    ]
+    assert deadman["external_watchdog"] == "not_configured_pending_authorization"
+    assert all(review["release_rollback"].values()), review["release_rollback"]
+    diagnostics = review["install_diagnostics"]
+    assert diagnostics["failed_checks"] == []
+    assert diagnostics["first_install"]["actual_status"] == "installed"
+    assert diagnostics["second_install"]["actual_status"] == "unchanged"
+
+
+def test_isolated_drill_root_is_traversable_but_not_listable():
+    with drill._isolated_drill_root() as root:
+        stat_result = root.stat()
+        assert stat_result.st_mode & 0o777 == drill.ISOLATED_TRAVERSABLE_DIR_MODE
+        other_uid, other_gid = _other_identity(stat_result)
+        assert ops_restore._mode_allows(
+            stat_result, other_uid, other_gid, execute=True
+        )
+        assert not ops_restore._mode_allows(stat_result, other_uid, other_gid)
+        assert not ops_restore._mode_allows(
+            stat_result, other_uid, other_gid, write=True
+        )
+        root_path = root
+    assert not root_path.exists()
+
+
+def test_mock_server_handles_client_disconnects_and_keeps_serving():
+    server = drill.MockServer()
+    errors: list[tuple] = []
+    server.server.handle_error = lambda *args: errors.append(args)
+    try:
+        server.health_delay = 0.25
+        with pytest.raises((urllib.error.URLError, TimeoutError)):
+            urllib.request.urlopen(
+                f"{server.base_url}/healthz", timeout=0.05
+            ).read()
+        time.sleep(0.35)
+        server.health_delay = 0.0
+        with urllib.request.urlopen(
+            f"{server.base_url}/healthz", timeout=2
+        ) as response:
+            assert response.status == 200
+
+        port = int(server.base_url.rsplit(":", 1)[1])
+        connection = socket.create_connection(("127.0.0.1", port), timeout=2)
+        connection.sendall(
+            b"POST /alert HTTP/1.0\r\nContent-Length: 50\r\n\r\n{"
+        )
+        connection.setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+        )
+        connection.close()
+        time.sleep(0.2)
+        assert errors == []
+    finally:
+        server.close()
+
+
+def test_backup_restore_drill_target_and_parents_are_accessible(
+    tmp_path,
+):
+    old_umask = os.umask(0o077)
+    try:
+        with drill._isolated_drill_root() as root:
+            backup_root = root / "backup"
+            report = drill._run_backup_restore_drill(backup_root)
+            assert report["backup_script_ok"] is True
+            assert report["integrity"] == "ok"
+            assert report["restored_state_matches"] is True
+            assert report["restore_failure_rejected"] is True
+
+            target = (
+                backup_root / "backup-drill-restore" / "pocket48.sqlite3"
+            )
+            assert target.is_file()
+            fake_uid = 1 if os.getuid() != 1 else 2
+            fake_gid = 1 if os.getgid() != 1 else 2
+            for directory in (root, backup_root, target.parent):
+                stat_result = directory.stat()
+                assert stat_result.st_mode & 0o777 == (
+                    drill.ISOLATED_TRAVERSABLE_DIR_MODE
+                )
+                assert ops_restore._mode_allows(
+                    stat_result, fake_uid, fake_gid, execute=True
+                )
+                assert not ops_restore._mode_allows(
+                    stat_result, fake_uid, fake_gid
+                )
+
+            service_uid, service_gid = drill._service_identity()
+            if (
+                os.geteuid() == 0
+                and service_uid is not None
+                and service_gid is not None
+            ):
+                expected_uid, expected_gid = service_uid, service_gid
+            else:
+                expected_uid, expected_gid = os.getuid(), os.getgid()
+            assert ops_restore._permission_ok(
+                target, expected_uid, expected_gid, write=True
+            )
+            root_path = root
+        assert not root_path.exists()
+    finally:
+        os.umask(old_umask)
 
 
 def test_prepare_isolated_env_dir_uses_root_service_policy(
@@ -146,7 +371,11 @@ def test_review_fix_drill_reports_install_diagnostics_and_passes(tmp_path):
 
 def test_full_readiness_report_contains_no_known_secrets(tmp_path):
     output = tmp_path / "readiness.json"
-    assert drill.main(["--output", str(output)]) == 0
+    old_umask = os.umask(0o077)
+    try:
+        assert drill.main(["--output", str(output)]) == 0
+    finally:
+        os.umask(old_umask)
     text = output.read_text(encoding="utf-8")
     report = json.loads(text)
     for marker in (
@@ -157,9 +386,4 @@ def test_full_readiness_report_contains_no_known_secrets(tmp_path):
         "OPS_EXTERNAL_WATCHDOG_TOKEN=",
     ):
         assert marker not in text
-    rollback = report["review_fix_01"]["release_rollback"]
-    assert all(rollback.values()), rollback
-    diagnostics = report["review_fix_01"]["install_diagnostics"]
-    assert diagnostics["failed_checks"] == []
-    assert diagnostics["first_install"]["actual_status"] == "installed"
-    assert diagnostics["second_install"]["actual_status"] == "unchanged"
+    _assert_all_drill_scenarios(report)
