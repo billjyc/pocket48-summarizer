@@ -661,13 +661,17 @@ def test_budget_unknown_guard_usage_and_spend_alerts(ops_server, tmp_path):
     }
 
 
-def test_budget_usage_alert_is_not_cumulative_under_multi_grant_policy(
-    ops_server, tmp_path
+@pytest.mark.parametrize("policy", [
+    "MOBILE_AUTHORIZATION_POLICY=g4b-multi-grant-v2",
+    "MOBILE_SINGLE_JOB_GATE_ENABLED=false",
+])
+def test_budget_usage_alert_is_not_cumulative_under_per_job_policy(
+    ops_server, tmp_path, policy
 ):
     env = EnvBuilder(tmp_path, ops_server)
     policy_file = tmp_path / "app.env"
     policy_file.write_text(
-        "MOBILE_AUTHORIZATION_POLICY=g4b-multi-grant-v2\n", encoding="utf-8"
+        policy + "\n", encoding="utf-8"
     )
     seed_budget(
         env,

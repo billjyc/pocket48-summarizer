@@ -1377,8 +1377,10 @@ class OpsMonitor:
         single_task_policy = (
             (app_env.get("MOBILE_AUTHORIZATION_POLICY") or "").strip()
             == "g4b-multi-grant-v2"
+            or app_env.get("MOBILE_SINGLE_JOB_GATE_ENABLED", "").strip().lower()
+            in {"false", "0", "off", "no"}
         )
-        # In multi-grant mode limit_micros is a single-task cap, not a
+        # In per-job mode limit_micros is a single-task cap, not a
         # cumulative ceiling; cumulative spend is for statistics/audit only.
         if not single_task_policy and ratio >= config.budget_usage_threshold_ratio:
             alerts.append(

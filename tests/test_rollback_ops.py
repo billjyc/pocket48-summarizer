@@ -126,7 +126,7 @@ def test_pending_calling_budget_freezes_once_after_restore_without_double_charge
     assert [call["state"] for call in snapshot["calls"]] == ["unknown"]
     # Repeated restarts are idempotent and never release or double-add.
     budget.recover_after_restart(restored, 20)
-    again = budget.snapshot(restored)
+    again = budget.snapshot(restored, job_id="job1")
     assert again["ledger"]["unknown_micros"] == 2_000
     assert again["ledger"]["reserved_micros"] == 0
     assert again["available_micros"] == 5_000_000 - 2_000

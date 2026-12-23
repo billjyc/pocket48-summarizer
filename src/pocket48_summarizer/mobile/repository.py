@@ -357,7 +357,6 @@ class MobileRepository:
         with self.transaction() as c:
             now = self.clock()
             old = action(c, owner, "grant", key, data.model_dump(), uid, now)
-            limit(c, "grant:" + owner, now, HOUR, 6)
             if old:
                 row = self.upload(c, owner, old)
                 if row["state"] in ("verified", "bound"):
@@ -370,16 +369,6 @@ class MobileRepository:
                     (now + GRANT, old),
                 )
                 return self.upload(c, owner, old)
-            # UTC+8 midnight, using the same clock as reservations.
-            start = ((now + 8 * HOUR) // DAY) * DAY - 8 * HOUR
-            used, pending = c.execute(
-                """SELECT sum(CASE WHEN created_ms>=? THEN size_bytes ELSE 0 END),
-                sum(state IN ('issued','verified') AND cleanup_after_ms>?)
-                FROM mobile_uploads WHERE owner_id=?""",
-                (start, now, owner),
-            ).fetchone()
-            if (used or 0) + data.size_bytes > 1024**3 or (pending or 0) >= 2:
-                raise Problem(429, "upload_quota", "上传额度不足", True)
             date = datetime.fromtimestamp(now / 1000, UTC).strftime("%Y%m%d")
             object_key = f"{PREFIX}{date}/{secrets.token_hex(16)}"
             c.execute(
@@ -508,7 +497,7 @@ class MobileRepository:
                     self._consume_grant(c, owner, jid, data, now)
                 else:
                     _claim_one_job_gate(c, owner, jid, now)
-            check_queue(c, owner)
+                check_queue(c, owner)
             modules = {
                 "transcript": "pending",
                 "summary": "pending",
@@ -616,7 +605,6 @@ class MobileRepository:
                         "UPDATE mobile_uploads SET cleanup_after_ms=NULL WHERE id=?",
                         (upload["id"],),
                     )
-                check_queue(c, owner)
                 modules = json.loads(row["modules_json"])
                 c.execute(
                     """UPDATE mobile_jobs SET state='queued',error_json=NULL,revision=revision+1,

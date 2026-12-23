@@ -78,7 +78,7 @@ def _settle(database, key, actual, now=2):
 
 
 def _snapshot(database):
-    return budget.snapshot(database)
+    return budget.snapshot(database, job_id="job_a")
 
 
 def test_single_call_quotes_are_conservative_and_bounded(tmp_path):
@@ -130,7 +130,7 @@ def test_asr_and_llm_share_one_ledger_and_settle_actual(tmp_path):
     snap = _snapshot(database)
     assert snap["ledger"]["reserved_micros"] == 6_000
     assert snap["available_micros"] == 4_000
-    # Shared budget: another job/stage cannot reserve past the remaining limit.
+    # Shared budget: another stage of this job cannot reserve past the remaining limit.
     with pytest.raises(StageFailure) as exc:
         _reserve(database, settings, "summary:j2:v1:l0:n0:c1", 4_001)
     assert exc.value.code == "budget_exceeded"
@@ -162,7 +162,7 @@ def test_duplicate_call_key_is_rejected_without_double_reservation(tmp_path):
     assert len(snap["calls"]) == 1
 
 
-def test_multi_task_concurrent_reservations_are_atomic(tmp_path):
+def test_same_task_concurrent_reservations_are_atomic(tmp_path):
     settings, database = _database(tmp_path, mobile_budget_cny=0.001)
     # limit = 1000 micros, each reservation asks for 300: exactly three may succeed.
     barrier = threading.Barrier(8)
@@ -177,7 +177,7 @@ def test_multi_task_concurrent_reservations_are_atomic(tmp_path):
                 settings,
                 f"summary:job{i}:v1:l0:n0:c1",
                 300,
-                job=f"job{i}",
+                job="same-job",
             )
             outcome = "ok"
         except StageFailure as exc:
@@ -205,13 +205,15 @@ def test_worker_restart_freezes_calling_calls_and_persists_counts(tmp_path):
     assert snap["ledger"]["reserved_micros"] == 0
     assert snap["ledger"]["unknown_micros"] == 5_000
     assert snap["ledger"]["spent_micros"] == 0
-    assert snap["available_micros"] == 5_000
+    assert budget.snapshot(database, job_id="j1")["available_micros"] == 8_000
+    assert budget.snapshot(database, job_id="j2")["available_micros"] == 7_000
     assert {c["state"] for c in snap["calls"]} == {"unknown"}
     # Idempotent restart and persisted across new connections.
     budget.recover_after_restart(database, 60)
     assert _snapshot(database)["ledger"]["unknown_micros"] == 5_000
+    _reserve(database, settings, "summary:j3:v1:l0:n0:c1", 10_000, job="j3")
     with pytest.raises(StageFailure) as exc:
-        _reserve(database, settings, "summary:j3:v1:l0:n0:c1", 5_001, job="j3")
+        _reserve(database, settings, "summary:j1:retry", 8_001, job="j1")
     assert exc.value.code == "budget_exceeded"
 
 
@@ -385,9 +387,9 @@ async def mobile_budget(tmp_path):
         yield client, service, settings
 
 
-async def _create_job(client, service, *, highlights=False):
+async def _create_job(client, service, *, highlights=False, headers=KEY):
     grant = (
-        await client.post("uploads/audio", headers=KEY, json=SAMPLE["Declare"])
+        await client.post("uploads/audio", headers=headers, json=SAMPLE["Declare"])
     ).json()
     service.store.put(grant["object_key"])
     assert (
@@ -398,7 +400,7 @@ async def _create_job(client, service, *, highlights=False):
         "upload_id": grant["upload_id"],
         "options": {"language": "zh", "highlights": highlights},
     }
-    created = await client.post("analysis-jobs", headers=KEY, json=payload)
+    created = await client.post("analysis-jobs", headers=headers, json=payload)
     assert created.status_code == 202, created.text
     return "analysis-jobs/" + created.json()["job_id"]
 
@@ -563,6 +565,7 @@ async def test_mock_http_budget_exceeded_blocks_asr_before_send(mobile_budget):
     adapter = MobileAnalysis(settings, service.store)
     adapter.transport = httpx.MockTransport(remote)
     service.adapter = service.worker.adapter = adapter
+    path = await _create_job(client, service)
     # Leave less than one conservative ASR reservation (1,440,000 micros).
     _reserve(
         service.repo.db,
@@ -570,9 +573,8 @@ async def test_mock_http_budget_exceeded_blocks_asr_before_send(mobile_budget):
         "highlight:dummy",
         3_600_000,
         stage="highlight",
-        job="dummy",
+        job=path.split("/")[-1],
     )
-    path = await _create_job(client, service)
     assert await service.worker.run_one()
     status = (await client.get(path)).json()
     assert status["error"]["code"] == "budget_exceeded"
@@ -590,7 +592,7 @@ async def test_mock_http_budget_exceeded_blocks_llm_before_send(mobile_budget):
     # Run ASR + normalizing (two stages), then consume nearly all remaining budget.
     assert await service.worker.run_one()
     assert await service.worker.run_one()
-    snap = _snapshot(service.repo.db)
+    snap = budget.snapshot(service.repo.db, job_id=path.split("/")[-1])
     remaining = snap["available_micros"]
     summary_settings = settings.model_copy(
         update={"llm_max_output_tokens": 8192, "llm_token_limit_field": "max_completion_tokens"}
@@ -598,7 +600,7 @@ async def test_mock_http_budget_exceeded_blocks_llm_before_send(mobile_budget):
     quote = budget.llm_quote_micros(summary_settings, "x", "y")
     # Reserve a dummy call leaving less than one LLM quote but keeping guard healthy.
     dummy_cost = remaining - quote + 1
-    _reserve(service.repo.db, settings, "highlight:dummy", dummy_cost, stage="highlight", job="dummy")
+    _reserve(service.repo.db, settings, "highlight:dummy", dummy_cost, stage="highlight", job=path.split("/")[-1])
     assert await service.worker.run_one()
     status = (await client.get(path)).json()
     assert status["error"]["code"] == "budget_exceeded"
@@ -660,3 +662,22 @@ async def test_mock_http_timeout_freezes_llm_reservation(mobile_budget):
     assert snap["ledger"]["unknown_micros"] == summary[0]["reserved_micros"]
     assert snap["ledger"]["reserved_micros"] == 0
     assert sum(p.endswith("/chat/completions") for p in calls) == 1
+
+
+async def test_jobs_without_grants_have_independent_five_yuan_caps(mobile_budget):
+    client, service, settings = mobile_budget
+    db = service.repo.db
+    for i in range(11):
+        headers = {"Idempotency-Key": f"independent-{i}"}
+        path = await _create_job(client, service, headers=headers)
+        job = path.split("/")[-1]
+        _reserve(db, settings, f"asr-{i}", 3_000_000, job=job, stage="asr")
+        _settle(db, f"asr-{i}", 3_000_000)
+        _reserve(db, settings, f"summary-{i}", 2_000_000, job=job)
+        with pytest.raises(StageFailure) as exc:
+            _reserve(db, settings, f"extra-{i}", 1, job=job)
+        assert exc.value.code == "budget_exceeded"
+        _settle(db, f"summary-{i}", 2_000_000)
+    ledger = _snapshot(db)["ledger"]
+    assert ledger["spent_micros"] == 55_000_000
+    assert ledger["guard_state"] == "ok"

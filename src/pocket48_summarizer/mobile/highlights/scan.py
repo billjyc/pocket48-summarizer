@@ -23,8 +23,6 @@ _request_id = ContextVar("highlight_request_id", default=None)
 _usage = ContextVar("highlight_usage", default=None)
 # Reasoning tokens count toward max_completion_tokens; 1536 truncated both R2 blocks.
 HIGHLIGHT_MAX_OUTPUT_TOKENS = 8192
-# Keep the 64-block job cap reachable with the raised per-block output reservation.
-HIGHLIGHT_MAX_RESERVED_TOKENS = 1_200_000
 
 
 async def usage(response):
@@ -75,7 +73,7 @@ def parse(response, aliases, main):
     return events
 
 
-def prepare(c, key, blocks, costs):
+def prepare(c, key, blocks):
     cached = {}
     missing = []
     for i, (payload, _, _) in enumerate(blocks):
@@ -104,17 +102,8 @@ def prepare(c, key, blocks, costs):
         raise StageFailure(False, code="highlight_outcome_unknown")
     if pending.exhausted:
         raise StageFailure(False, code="highlight_invalid")
-    missing = pending.fresh
-    count, total = c.execute(
-        "SELECT count(*),coalesce(sum(reserved),0) FROM mobile_highlight_calls WHERE job_id=?",
-        (key[0],),
-    ).fetchone()
-    if (
-        count + len(missing) > 64
-        or total + sum(costs[i] for i in missing) > HIGHLIGHT_MAX_RESERVED_TOKENS
-    ):
-        raise StageFailure(False, code="highlight_budget_exceeded")
-    return cached, missing
+    # Each fresh block reserves its CNY quote transactionally before dispatch.
+    return cached, pending.fresh
 
 
 async def dispatch(indices, one):
@@ -354,13 +343,13 @@ async def scan(adapter, run, record, blocks):
             else overhead + len(SYSTEM.encode()) + len(blocks[i][0].encode())
             for i, req in enumerate(requests)
         ]
-        cached, missing = await run.db(prepare, key, blocks, costs)
+        cached, missing = await run.db(prepare, key, blocks)
         if not missing:
             return [event for i in range(len(blocks)) for event in cached[i]]
         if not record["paid"]:
             raise StageFailure(False, code="plan_unavailable")
         await dispatch(missing, one)
-        cached, missing = await run.db(prepare, key, blocks, costs)
+        cached, missing = await run.db(prepare, key, blocks)
         if missing:
             raise StageFailure(False, code="highlight_invalid")
         return [event for i in range(len(blocks)) for event in cached[i]]
