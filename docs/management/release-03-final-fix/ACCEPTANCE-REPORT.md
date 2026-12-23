@@ -276,3 +276,31 @@ ruff format --check <同上>                                                    
 - Commit `2e789fc`：https://github.com/billjyc/pocket48-summarizer/actions/runs/51214218119 — success
 - Smoke：32 个选择 → `33 passed, 1 warning in 15.09s`
 - 完整 pytest（本地）：`888 passed, 7 skipped, 2 warnings in 271.84s`
+
+## 11. ENV_DIR 权限策略修正（生产 Dry-run 阻塞）
+
+| 场景 | 测试 | 结果 |
+| --- | --- | --- |
+| `root:pocket48 0750` 配置目录通过检查 | `test_env_dir_root_service_policy_accepts_and_restricts_service` | 跳过（需 Linux + root + `pocket48`） |
+| pocket48 可 traverse 配置目录 | 同上（`test -x`） | 跳过（同上） |
+| pocket48 可读 `root:pocket48 0640` 配置 | 同上（`test -r` / `cat app.env`） | 跳过（同上） |
+| pocket48 不可修改配置文件/目录 | 同上（`touch`、`printf >>` 均失败） | 跳过（同上） |
+| `/etc/pocket48-mobile` 为 root:root 0750 被拒绝 | `test_env_dir_root_root_mode_is_rejected` | 跳过（同上） |
+| 错误权限不自动 chmod/chown | `test_env_dir_requires_service_traverse` | 通过（拒绝后 mode 保持 0600） |
+| Dry-run 零副作用 + 计划策略 | `test_env_dir_plan_uses_root_service_policy` | 通过（owner=root:pocket48、0750、`writable_by_service=false`；env 文件 0640） |
+| 事务回滚 | 既有 T10–T13 | 通过（未改动事务逻辑） |
+
+定向回归（本轮）：
+
+```sh
+.venv/bin/python -m pytest -q tests/test_ops_install_security.py tests/test_review_fix_mobile_ops.py
+# 39 passed, 9 skipped
+.venv/bin/python scripts/ops_readiness_drill.py --output /tmp/drill-env.json   # 退出码 0
+ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py     # All checks passed!
+ruff format --check <同上>                                                      # 2 files already formatted
+.venv/bin/python -m compileall -q src scripts                                   # 通过
+```
+
+- 未验证：真实 `runuser -u pocket48` DAC 行为（root-only 用例本机 skipped）、`systemd-analyze verify`、生产实际安装。
+- 生产权限对照：`/etc/pocket48-mobile` = `root:pocket48 0750`、`/etc/pocket48-mobile/app.env` = `root:pocket48 0640`、`/etc/pocket48-mobile/ops-monitor.env` = `root:pocket48 0640`，与修正后的策略一致；无需修改生产目录权限。
+- 本轮 CI 结果见 PR（提交后回填）。

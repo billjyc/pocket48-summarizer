@@ -1463,3 +1463,86 @@ def test_permission_model_real_root_rejects_more_permissive_backup_parent(tmp_pa
     assert "unsafe directory" in result.stderr
     assert "expected root:root mode 0755" in result.stderr
     assert log.read_text(encoding="utf-8") == ""
+
+
+# ---------------------------------------------------------------------------
+# ENV_DIR policy: root:pocket48 0750 (traverse + read, never write)
+# ---------------------------------------------------------------------------
+
+
+def test_env_dir_requires_service_traverse(tmp_path):
+    root, release, app_env = make_layout(tmp_path)
+    env_dir = app_env.parent
+    env_dir.chmod(0o600)
+    user, group = _group_writable_identity()
+    systemctl, log, state = make_systemctl(tmp_path, release)
+    result = run_installer(
+        root, systemctl, "--service-user", user, "--service-group", group
+    )
+    _assert_fix06_rejected(root, result, log, state)
+    assert "cannot traverse" in result.stderr
+    assert "expected root:" in result.stderr
+    assert "mode 0750" in result.stderr
+    assert env_dir.stat().st_mode & 0o777 == 0o600
+
+
+def test_env_dir_plan_uses_root_service_policy(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    plan = {entry["logical"]: entry for entry in payload["plan"]["directories"]}
+    env_entry = plan["/etc/pocket48-mobile"]
+    assert env_entry["owner"] == "root:pocket48"
+    assert env_entry["planned_mode"] == "0750"
+    assert env_entry["writable_by_service"] is False
+    files = {entry["logical"]: entry for entry in payload["plan"]["files"]}
+    assert files["/etc/pocket48-mobile/ops-monitor.env"]["owner"] == "root:pocket48"
+    assert files["/etc/pocket48-mobile/ops-monitor.env"]["mode"] == "0640"
+
+
+@requires_real_root
+def test_env_dir_root_service_policy_accepts_and_restricts_service(tmp_path):
+    import grp as _grp
+
+    root, release, app_env = make_layout(tmp_path)
+    env_dir = app_env.parent
+    service_gid = _grp.getgrnam("pocket48").gr_gid
+    os.chown(env_dir, 0, service_gid)
+    env_dir.chmod(0o750)
+    os.chown(app_env, 0, service_gid)
+    app_env.chmod(0o640)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    st = env_dir.stat()
+    assert (st.st_uid, st.st_gid, st.st_mode & 0o777) == (0, service_gid, 0o750)
+    ops_env = env_dir / "ops-monitor.env"
+    ops_st = ops_env.stat()
+    assert (ops_st.st_uid, ops_st.st_gid, ops_st.st_mode & 0o777) == (
+        0,
+        _grp.getgrnam("pocket48").gr_gid,
+        0o640,
+    )
+    assert _run_as_service(f'test -x "{env_dir}"').returncode == 0
+    assert _run_as_service(f'test -r "{app_env}"').returncode == 0
+    assert _run_as_service(f'cat "{app_env}"').returncode == 0
+    assert _run_as_service(f'touch "{env_dir}/probe"').returncode != 0
+    assert _run_as_service(f'printf x >> "{ops_env}"').returncode != 0
+    assert env_dir.stat().st_mode & 0o777 == 0o750
+    assert ops_env.stat().st_mode & 0o777 == 0o640
+
+
+@requires_real_root
+def test_env_dir_root_root_mode_is_rejected(tmp_path):
+    root, release, app_env = make_layout(tmp_path)
+    env_dir = app_env.parent
+    os.chown(env_dir, 0, 0)
+    env_dir.chmod(0o750)
+    os.chown(app_env, 0, 0)
+    systemctl, log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode != 0
+    assert "cannot traverse" in result.stderr
+    assert log.read_text(encoding="utf-8") == ""

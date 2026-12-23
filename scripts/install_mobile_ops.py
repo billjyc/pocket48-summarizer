@@ -87,7 +87,7 @@ ROLE_SERVICE_SERVICE = "service:service"
 # service-owned). Only the profile data directory above the ops state
 # directory may be writable by the service account.
 MANAGED_DIRECTORIES = (
-    (ENV_DIR, 0o750, ROLE_ROOT_ROOT, False, frozenset()),
+    (ENV_DIR, 0o750, ROLE_ROOT_SERVICE, False, frozenset()),
     (SYSTEMD_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
     (LIB_DIR, 0o755, ROLE_ROOT_ROOT, False, frozenset()),
     (STATE_DIR, 0o750, ROLE_SERVICE_SERVICE, True, frozenset({DATA_DIR})),
@@ -290,6 +290,7 @@ def _service_group_ids(user: str, uid: int | None, gid: int | None) -> tuple[int
 SERVICE_WRITABLE_DIRS = frozenset({DATA_DIR, STATE_DIR, SQLITE_BACKUP_DIR})
 SERVICE_TRAVERSE_DIRS = frozenset(
     {
+        ENV_DIR,
         "/var",
         "/var/lib",
         "/var/backups",
@@ -371,8 +372,9 @@ def _component_unsafe(
     if service_write_required and not _service_can_write(st, identities):
         return "directory is not writable by the service account"
     if identities.enforced:
-        expected_uid = 0 if role == ROLE_ROOT_ROOT else identities.service_uid
-        expected_gid = 0 if role == ROLE_ROOT_ROOT else identities.service_gid
+        expected_owner = identities.owner_for(role)
+        assert expected_owner is not None  # enforced implies resolvable identities
+        expected_uid, expected_gid = expected_owner
         if st.st_uid != expected_uid:
             return f"owned by uid {st.st_uid}, policy requires uid {expected_uid}"
         if expected_gid is not None and st.st_gid != expected_gid:

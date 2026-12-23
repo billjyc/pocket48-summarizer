@@ -187,7 +187,7 @@ FIX-06 将 `/var/backups/pocket48-mobile` 设为 `root:root 0700`，而 `pocket4
 | --- | --- | --- | --- | --- | --- |
 | `/etc` | root:root | 0755 | 否 | 否 | 校验，违规拒绝 |
 | `/etc/systemd`、`/etc/systemd/system` | root:root | 0755 | 否 | 否 | 校验，违规拒绝 |
-| `/etc/pocket48-mobile` | root:root | 0750 | 否（systemd 以 root 读取） | 否 | 校验，违规拒绝 |
+| `/etc/pocket48-mobile` | root:pocket48 | 0750 | 是（读取配置） | 否 | 校验，违规拒绝 |
 | `/usr`、`/usr/local`、`/usr/local/lib` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
 | `/usr/local/lib/pocket48-mobile` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
 | `/var`、`/var/lib` | root:root | 0755 | 是 | 否 | 校验，违规拒绝 |
@@ -228,3 +228,22 @@ FIX-06 将 `/var/backups/pocket48-mobile` 设为 `root:root 0700`，而 `pocket4
 | ops-deadman | pocket48:pocket48 | 同上 | `/var/lib/pocket48-mobile/ops-monitor` | 同上 |
 
 结论：`EnvironmentFile` 由 systemd（root）读取，`0640 root:pocket48` 可用；事务目录不在任何 `ReadWritePaths` 中且为 `0700 root:root`，`ProtectSystem=strict` 下服务无法写入；日常备份与状态目录均在 `ReadWritePaths` 且由服务拥有。未把任何服务改为 root。
+
+
+## 14. ENV_DIR 权限策略修正（生产 Dry-run 阻塞）
+
+### 根因
+
+`MANAGED_DIRECTORIES` 把 `/etc/pocket48-mobile` 定义为 `ROLE_ROOT_ROOT`，而 `_build_assets()` 对 `ops-monitor.env` 使用 `ROLE_ROOT_SERVICE`。生产实际为 `root:pocket48 0750` 目录 + `root:pocket48 0640` 文件，安装器 Dry-run 因此报 `owned by gid 985, policy requires gid 0` 阻塞部署（生产权限本身符合安全需求，不改生产）。
+
+### 修复
+
+- `ENV_DIR` owner role 改为 `ROLE_ROOT_SERVICE`（`root:pocket48`），mode 仍为 0750。
+- `ENV_DIR` 纳入 `SERVICE_TRAVERSE_DIRS`：服务账户必须可 traverse、可读配置，但不可写。
+- `_component_unsafe()` 的预期属主改用 `identities.owner_for(role)`，修正 `ROLE_ROOT_SERVICE` 被错误映射为 `service_uid` 的问题（现在正确为 `0:service_gid`）。
+- `ops-monitor.env` 与既有 `app.env` 保持 `root:pocket48 0640`；不放宽目录权限，不允许服务写配置目录。
+- 其他受管路径策略未变。
+
+### 测试
+
+新增 `test_env_dir_requires_service_traverse`（配置目录无 traverse 权限 → 拒绝，错误含预期 `root:* 0750`）、`test_env_dir_plan_uses_root_service_policy`（Dry-run 计划 owner=root:pocket48、0750、writable_by_service=false；env 文件 0640）；root-only：`test_env_dir_root_service_policy_accepts_and_restricts_service`（真实 `root:pocket48 0750` 通过；pocket48 可 traverse/读、不可写目录与 env 文件）、`test_env_dir_root_root_mode_is_rejected`。本机未执行 root-only 用例。
