@@ -131,3 +131,28 @@ FIX-06 将 `/var/backups/pocket48-mobile` 设为 `root:root 0700`，而 `pocket4
 ### 生产含义
 
 首次安装会在缺失时创建 `pocket48:pocket48 0750` 的日常备份目录；如已存在且被设为 root-only（旧版本产物），安装 fail closed，需人工 `chown pocket48:pocket48` + `chmod 0750`（需所有者批准，本轮未在生产执行）。
+## 12. FIX-08：备份父目录权限模型
+
+### 根因
+
+`_ensure_directory()` 在创建缺失路径时，把 leaf 的 mode/owner 应用到所有缺失祖先。当 `/var/backups` 不存在时，创建事务根 `/var/backups/pocket48-ops-installer` 会把 `/var/backups` 一并变成 `root:root 0700`，服务账户无法穿过父目录，日常 SQLite 备份仍然失败。
+
+### 修复
+
+- 引入 `ANCESTOR_DIRECTORY_POLICIES` 与 `COMPONENT_POLICIES`：每一级目录（含 `/etc`、`/etc/systemd`、`/usr`、`/usr/local`、`/usr/local/lib`、`/var`、`/var/lib`、`/var/lib/pocket48-mobile`、`/var/backups`）都有显式 mode/owner，创建时按组件查表，不再继承 leaf 策略。
+- `_ensure_directory()` 移除 `mode`/`role` 参数：缺失组件若无显式策略则 fail closed（报错并拒绝创建），避免再次出现“拍脑袋继承”。
+- 目录权限矩阵：
+
+| 路径 | Owner | Mode | 服务账户权限 |
+| --- | --- | --- | --- |
+| `/var/backups` | `root:root` | 0755 | 可 traverse，不可写 |
+| `/var/backups/pocket48-ops-installer` | `root:root` | 0700 | 不可进入 |
+| `/var/backups/pocket48-mobile` | `pocket48:pocket48` | 0750 | 可进入、可写 |
+| `/var/lib/pocket48-mobile` | `pocket48:pocket48` | 0750 | 可写（数据目录） |
+
+- 已存在的不安全目录仍 fail closed，不递归 chmod/chown；符号链接检查覆盖所有组件。
+- 事务备份、manifest、自动回滚、幂等与 Dry-run 逻辑均未改变。
+
+### 测试
+
+新增 `test_fix08_missing_ancestors_use_their_own_policy`（映射根：`/var`、`/var/backups`、`/usr*` 均为 0755 且无 group/other 写位；事务 0700；日常 0750 且可创建/rename）与 `test_fix08_real_root_backup_permission_matrix`（root-only，本机跳过）。真实 DAC 验收未执行。

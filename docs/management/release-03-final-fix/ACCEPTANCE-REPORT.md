@@ -192,3 +192,32 @@ ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py   # 
 
 - Commit `a7de0c4`：https://github.com/billjyc/pocket48-summarizer/actions/runs/51207056071 — success
 - Smoke：28 个选择 → `29 passed, 1 warning in 13.51s`（含新增 `test_fix07_daily_backup_dir_is_service_writable_and_separate`、`test_fix07_dry_run_plan_separates_backup_directories`）
+
+## 9. FIX-08：备份父目录权限模型
+
+| 场景 | 测试 | 结果 |
+| --- | --- | --- |
+| `/var/backups` 完全不存在 | `test_fix08_missing_ancestors_use_their_own_policy` | 通过（创建 0755，无 group/other 写位） |
+| 日常备份目录创建 | 同上 | 通过（0750；映射根下可创建/rename，模拟服务身份） |
+| 事务备份目录创建 | 同上 | 通过（0700，无 group/other 位） |
+| pocket48 进入日常目录 / 修改事务 manifest | `test_fix08_real_root_backup_permission_matrix` | 跳过（需 Linux + root + `pocket48`） |
+| `/var/backups` 已有不安全权限 | `test_fix06_var_backups_group_writable_is_refused` | 通过（fail closed） |
+| `/var/backups` 是符号链接 | `test_fix06_backup_ancestor_symlink_is_refused` | 通过（拒绝） |
+| Dry-run 零副作用 | `test_fix06_dry_run_does_not_create_backup_paths`、`test_fix07_dry_run_plan_separates_backup_directories` | 通过（未创建 `/var` 及任何备份目录） |
+| 安装失败回滚 | `test_t10_t11_failure_restores_files_modes_and_created_paths`（扩展） | 通过（清理本次创建的日常目录；事务恢复记录保留在 root-only 事务根） |
+| 重复安装幂等 | `test_t08_reinstall_is_idempotent` | 通过 |
+
+定向回归：
+
+```sh
+.venv/bin/python -m pytest -q tests/test_review_fix_mobile_ops.py tests/test_ops_install_security.py
+# 34 passed, 6 skipped
+.venv/bin/python scripts/ops_readiness_drill.py --output /tmp/drill-fix08.json   # 退出码 0
+ruff check scripts/install_mobile_ops.py tests/test_ops_install_security.py     # All checks passed!
+ruff format --check <同上>                                                      # 2 files already formatted
+.venv/bin/python -m compileall -q src scripts                                   # 通过
+```
+
+**模拟与真实权限的区分**：`test_fix08_missing_ancestors_use_their_own_policy` 在映射根中运行，mode/owner 断言真实有效，但“服务账户能否进入/写入”由当前进程代替，属于模拟验证；真实 Linux DAC（`runuser -u pocket48` 进入/写入/读取拒绝）只在 `test_fix08_real_root_backup_permission_matrix` 中执行，本机未执行，不得视为已通过。
+
+未验证：真实 root UID/GID 与 DAC 行为、`systemd-analyze verify`、生产目录实际权限、生产安装与 Timer 启用。

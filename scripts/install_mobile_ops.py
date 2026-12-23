@@ -102,6 +102,28 @@ MANAGED_DIRECTORIES = (
 TRANSACTION_DIRECTORY = (BACKUP_ROOT, 0o700, ROLE_ROOT_ROOT, False, frozenset())
 ALL_MANAGED_DIRECTORIES = MANAGED_DIRECTORIES + (TRANSACTION_DIRECTORY,)
 
+# Every component of a managed path has its own explicit policy. Ancestors are
+# never created with the leaf's owner/mode: /var/backups must stay 0755 so the
+# service account can traverse it while remaining unable to write there.
+ANCESTOR_DIRECTORY_POLICIES: dict[str, tuple[int, str]] = {
+    "/etc": (0o755, ROLE_ROOT_ROOT),
+    "/etc/systemd": (0o755, ROLE_ROOT_ROOT),
+    "/usr": (0o755, ROLE_ROOT_ROOT),
+    "/usr/local": (0o755, ROLE_ROOT_ROOT),
+    "/usr/local/lib": (0o755, ROLE_ROOT_ROOT),
+    "/var": (0o755, ROLE_ROOT_ROOT),
+    "/var/lib": (0o755, ROLE_ROOT_ROOT),
+    DATA_DIR: (0o750, ROLE_SERVICE_SERVICE),
+    "/var/backups": (0o755, ROLE_ROOT_ROOT),
+}
+COMPONENT_POLICIES: dict[str, tuple[int, str]] = {
+    **ANCESTOR_DIRECTORY_POLICIES,
+    **{
+        logical: (mode, role)
+        for logical, mode, role, _service_writable, _trusted in ALL_MANAGED_DIRECTORIES
+    },
+}
+
 MANIFEST_VERSION = 2
 
 
@@ -372,8 +394,6 @@ def _ensure_directory(
     root: str,
     logical: str,
     *,
-    mode: int,
-    role: str,
     identities: Identities,
     service_writable: bool,
     created: list[dict[str, Any]],
@@ -390,6 +410,7 @@ def _ensure_directory(
         if current.is_symlink():
             raise InstallError(f"refusing to use symbolic link directory: {current}")
         is_leaf = index == len(parts) - 1
+        component = _component_logical(current, base, root)
         if current.exists():
             if not current.is_dir():
                 raise InstallError(f"install target is not a directory: {current}")
@@ -399,14 +420,13 @@ def _ensure_directory(
                 identities,
                 is_leaf=is_leaf,
                 service_writable=service_writable,
-                allow_service_write=_component_logical(current, base, root)
-                in trusted_ancestors,
+                allow_service_write=component in trusted_ancestors,
             )
             if reason:
                 raise _unsafe_directory_error(current, reason)
             existing.append(
                 {
-                    "logical": _component_logical(current, base, root),
+                    "logical": component,
                     "kind": "directory",
                     "action": "exists",
                     "mode": _mode_str(st.st_mode),
@@ -415,6 +435,13 @@ def _ensure_directory(
                 }
             )
             continue
+        policy = COMPONENT_POLICIES.get(component)
+        if policy is None:
+            raise InstallError(
+                f"refusing to create {current}: no explicit directory policy "
+                "for this path component"
+            )
+        mode, role = policy
         current.mkdir(mode=mode)
         os.chmod(current, mode)
         owner = identities.owner_for(role)
@@ -423,7 +450,7 @@ def _ensure_directory(
         stat_result = current.stat()
         created.append(
             {
-                "logical": _component_logical(current, base, root),
+                "logical": component,
                 "kind": "directory",
                 "action": "created",
                 "mode": _mode_str(mode),
@@ -1014,8 +1041,6 @@ def _install(args) -> dict[str, Any]:
             _ensure_directory(
                 root,
                 TRANSACTION_DIRECTORY[0],
-                mode=TRANSACTION_DIRECTORY[1],
-                role=TRANSACTION_DIRECTORY[2],
                 identities=identities,
                 service_writable=TRANSACTION_DIRECTORY[3],
                 created=directory_changes,
@@ -1049,16 +1074,14 @@ def _install(args) -> dict[str, Any]:
                 manifest["entries"].append(entry)
         for (
             logical,
-            mode,
-            role,
+            _mode,
+            _role,
             service_writable,
             trusted_ancestors,
         ) in MANAGED_DIRECTORIES:
             _ensure_directory(
                 root,
                 logical,
-                mode=mode,
-                role=role,
                 identities=identities,
                 service_writable=service_writable,
                 created=directory_changes,

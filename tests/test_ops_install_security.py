@@ -622,6 +622,9 @@ def test_t10_t11_failure_restores_files_modes_and_created_paths(tmp_path):
     assert not (root / "var" / "lib" / "pocket48-mobile" / "ops-monitor").exists()
     assert not (root / "etc" / "pocket48-mobile" / "ops-monitor.env").exists()
     assert not _sqlite_backup_dir(root).exists()
+    # The transaction recovery record under the root-only backup root is kept.
+    assert _backup_root(root).is_dir()
+    assert (root / "var" / "backups").stat().st_mode & 0o777 == 0o755
     payload = json.loads(result.stdout)
     assert payload["status"] == "failed_rolled_back"
     backup_dir = Path(payload["backup_dir"])
@@ -1327,3 +1330,69 @@ def test_fix07_real_root_service_writes_backups_but_not_transactions(tmp_path):
     assert tamper_file.returncode != 0
     tamper_manifest = _run_as_service(f'printf x >> "{transaction_dir}/manifest.json"')
     assert tamper_manifest.returncode != 0
+
+
+# ---------------------------------------------------------------------------
+# FIX-08: per-level ancestor directory policy
+# ---------------------------------------------------------------------------
+
+
+def test_fix08_missing_ancestors_use_their_own_policy(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    expectations = {
+        "/var": 0o755,
+        "/var/backups": 0o755,
+        "/usr": 0o755,
+        "/usr/local": 0o755,
+        "/usr/local/lib": 0o755,
+    }
+    for relative, mode in expectations.items():
+        path = root / relative.lstrip("/")
+        assert path.is_dir(), relative
+        assert path.stat().st_mode & 0o777 == mode, relative
+        assert path.stat().st_mode & 0o022 == 0, relative
+    transaction = _backup_root(root)
+    assert transaction.stat().st_mode & 0o777 == 0o700
+    assert transaction.stat().st_mode & 0o077 == 0
+    daily = _sqlite_backup_dir(root)
+    assert daily.stat().st_mode & 0o777 == 0o750
+    # Traversal of /var/backups stays possible for the service account while
+    # writes there are denied by mode; the daily directory stays writable.
+    assert os.access(root / "var" / "backups", os.X_OK)
+    assert (root / "var" / "backups").stat().st_mode & 0o022 == 0
+    probe = daily / "probe.sqlite3"
+    probe.write_bytes(b"x")
+    probe.rename(daily / "probe.renamed")
+    assert (daily / "probe.renamed").read_bytes() == b"x"
+
+
+@requires_real_root
+def test_fix08_real_root_backup_permission_matrix(tmp_path):
+    root, release, _app_env = make_layout(tmp_path)
+    systemctl, _log, _state = make_systemctl(tmp_path, release)
+    result = run_installer(root, systemctl)
+    assert result.returncode == 0, result.stderr
+    transaction = _backup_root(root)
+    daily = _sqlite_backup_dir(root)
+    transaction_dir = Path(json.loads(result.stdout)["backup_dir"])
+    backups_parent = root / "var" / "backups"
+
+    traverse = _run_as_service(f'test -x "{backups_parent}"')
+    assert traverse.returncode == 0, traverse.stderr
+    parent_write = _run_as_service(f'touch "{backups_parent}/probe"')
+    assert parent_write.returncode != 0
+    daily_write = _run_as_service(
+        f'printf x > "{daily}/probe" && mv "{daily}/probe" "{daily}/probe.renamed"'
+    )
+    assert daily_write.returncode == 0, daily_write.stderr
+    transaction_enter = _run_as_service(
+        f'test -x "{transaction}" && ls "{transaction}"'
+    )
+    assert transaction_enter.returncode != 0
+    manifest_read = _run_as_service(f'cat "{transaction_dir}/manifest.json"')
+    assert manifest_read.returncode != 0
+    manifest_write = _run_as_service(f'printf x >> "{transaction_dir}/manifest.json"')
+    assert manifest_write.returncode != 0
