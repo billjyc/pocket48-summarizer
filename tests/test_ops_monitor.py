@@ -31,6 +31,30 @@ T0 = 1_800_000_000_000
 RELEASE = "a" * 40
 
 
+def _parse_feishu_alert(body: bytes) -> dict:
+    envelope = json.loads(body)
+    assert envelope["msg_type"] == "text"
+    text = envelope["content"]["text"]
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if "：" in line:
+            key, value = line.split("：", 1)
+            fields[key.strip()] = value
+    event = {"FIRING": "firing", "RECOVERY": "recovery"}.get(
+        fields.get("事件", ""), fields.get("事件", "").lower()
+    )
+    return {
+        "event": event,
+        "key": fields.get("告警键", ""),
+        "severity": fields.get("级别", ""),
+        "title": fields.get("标题", ""),
+        "message": fields.get("详情", ""),
+        "owner": fields.get("负责人", ""),
+        "runbook": fields.get("Runbook", ""),
+        "environment": fields.get("环境", ""),
+    }
+
+
 class MockOpsServer:
     def __init__(self):
         self.health_status = 200
@@ -46,6 +70,7 @@ class MockOpsServer:
         self.metrics_payload = None
         self.metrics_delay = 0.0
         self.alert_status = 200
+        self.alert_payload = {"code": 0, "msg": "success"}
         self.alert_delay = 0.0
         self.alerts: list[dict] = []
         self.alert_headers: list[dict] = []
@@ -89,10 +114,10 @@ class MockOpsServer:
                     outer.alert_headers.append(dict(self.headers))
                     if outer.alert_status == 200:
                         try:
-                            outer.alerts.append(json.loads(body))
-                        except ValueError:
+                            outer.alerts.append(_parse_feishu_alert(body))
+                        except (ValueError, KeyError, TypeError):
                             pass
-                self._send(outer.alert_status, {"ok": True})
+                self._send(outer.alert_status, outer.alert_payload)
 
             def log_message(self, *_args):
                 return

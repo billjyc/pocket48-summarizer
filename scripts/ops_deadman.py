@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
@@ -23,7 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from pocket48_summarizer import logsafe  # noqa: E402
+from pocket48_summarizer import alert_notify, logsafe  # noqa: E402
+
+log = logging.getLogger("pocket48_summarizer.ops_deadman")
 
 
 def _load_state(path: Path, default: dict) -> dict:
@@ -46,29 +49,17 @@ def _save_state(path: Path, state: dict) -> None:
     temporary.replace(path)
 
 
-def _send_webhook(url: str, header: str, token: str, payload: dict, timeout: float) -> tuple[bool, str]:
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-    headers = {"Content-Type": "application/json", "User-Agent": "pocket48-ops-deadman/1"}
-    if token:
-        name = header or "Authorization"
-        value = token
-        if name.lower() == "authorization" and not token.lower().startswith("bearer "):
-            value = f"Bearer {token}"
-        headers[name] = value
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return 200 <= int(response.status) < 300, ""
-    except urllib.error.HTTPError as exc:
-        return False, f"http_status_{int(exc.code)}"
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
-            return False, "timeout"
-        return False, "connection_error"
-    except TimeoutError:
-        return False, "timeout"
-    except OSError:
-        return False, "connection_error"
+def _send_webhook(
+    url: str, header: str, token: str, payload: dict, timeout: float
+) -> tuple[bool, str]:
+    return alert_notify.send_feishu_alert(
+        url,
+        payload,
+        timeout,
+        header=header,
+        token=token,
+        user_agent="pocket48-ops-deadman/1",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -119,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         "reason": reason,
         "monitor_age_seconds": age_seconds,
         "delivered": 0,
+        "not_configured": 0,
         "pending": 0,
         "dead_letters": 0,
         "external_watchdog": "not_configured_pending_authorization",
@@ -188,8 +180,14 @@ def main(argv: list[str] | None = None) -> int:
             remaining.append(item)
             continue
         if not webhook_url:
-            summary["delivered"] = summary["delivered"]
             item["not_configured"] = True
+            summary["not_configured"] += 1
+            log.warning(
+                "ALERT not_configured key=%s event=%s "
+                "reason=OPS_ALERT_WEBHOOK_URL_missing",
+                item.get("key"),
+                item.get("event"),
+            )
             remaining.append(item)
             continue
         ok, error = _send_webhook(
