@@ -129,75 +129,110 @@
 - **仓库/部署记录检查结果**：
   - 评审代码基线 `bb274f4d6ee98e23d73c2fbbcf7ba4fbbf90bae2` 的 `scripts/ops_restore.py` 已包含：`_authorization_snapshot` 与 `mobile_authorization_grants` / `mobile_authorization_events` 校验（`scripts/ops_restore.py:162-352, 494-504`）、恢复差异审计（`705-762, 932-961`）及 restore safety gate（`1686-1711, 1739-1772`）。
   - 仓库历史验收记录曾记录生产 Ops Tools 基线为 `e85d792`（`docs/management/release-03-production-acceptance/ACCEPTANCE-REPORT.md`），后续部署记录/基线提及 `bb274f4`；但本次检查未取得生产主机实时只读输出、安装日志或实际 Release 文件哈希证据。**Git Main HEAD、RELEASE-03 Ops Tools 代码基线 `bb274f4` 与生产实际运行 Release 三者不同**，不得将前两者直接当作生产实际运行版本，因此不能直接标记 R-06 CLOSED。
-  - 生产环境实际 `WorkingDirectory` 可能为 `/opt/pocket48-mobile`；真正的 Release 根目录位于 `/opt/pocket48-mobile/releases/<release-sha>`。**不得用 WorkingDirectory 或 Git SHA 猜测 Release 根目录**，必须从各 systemd 单元的 `ExecStart` 解析并对 API、Ops Monitor、Deadman 分别核验。
+  - 生产环境实际 `WorkingDirectory` 可能为 `/opt/pocket48-mobile`。**API Release 路径规则**：必须位于 `/opt/pocket48-mobile/releases/<release-sha>`；**Ops Tools Release 路径规则**：实际部署可位于 `/opt/pocket48-mobile/ops-tools/<release-sha>`，并兼容 Ops 脚本位于 `/opt/pocket48-mobile/releases/<release-sha>` 的合法布局。**不得用 WorkingDirectory 或 Git SHA 猜测 Release 根目录**，必须分别从 API、Ops Monitor、Deadman 三个单元的 `ExecStart` 实际执行路径独立解析，并允许三个服务使用不同版本。
   - 备份工具 `backup_sqlite.py` 使用 SQLite 在线整库备份，无 046 专用结构变更；恢复工具、回滚工具与运行中 Release 必须使用兼容版本。
 - **旧版本风险（条件性）**：历史 `e85d792:scripts/ops_restore.py` 中不存在 `mobile_authorization_grants` / `_authorization_snapshot` 审计逻辑（0 处匹配）。若生产实际仍运行旧 Ops Tools，却将新 Release 的 migrations 目录传给旧 `ops_restore.py`，可能绕过 046 授权记录/审计事件差异告警；若使用旧 Release 自身不含 046 的 migrations 目录，则会因 046 迁移缺失拒绝 046 备份，不会静默接受。
 - **生产只读核验命令**（需所有者在生产机执行并保存脱敏输出；本任务未执行；路径解析失败、目录不存在、目录不在预期 Root 下均 fail-closed）：
 
 ```bash
 set -euo pipefail
-RELEASES_ROOT=/opt/pocket48-mobile/releases
-BACKUP_LIB=/usr/local/lib/pocket48-mobile
+MOBILE_ROOT="${POCKET48_MOBILE_ROOT:-/opt/pocket48-mobile}"
+RELEASES_ROOT_RAW="$MOBILE_ROOT/releases"
+OPS_TOOLS_ROOT_RAW="$MOBILE_ROOT/ops-tools"
+RELEASES_ROOT="$(readlink -f "$RELEASES_ROOT_RAW" 2>/dev/null || printf '%s' "$RELEASES_ROOT_RAW")"
+OPS_TOOLS_ROOT="$(readlink -f "$OPS_TOOLS_ROOT_RAW" 2>/dev/null || printf '%s' "$OPS_TOOLS_ROOT_RAW")"
+BACKUP_LIB="${POCKET48_BACKUP_LIB:-/usr/local/lib/pocket48-mobile}"
+BACKUP_DATA_DIR="${POCKET48_BACKUP_DATA_DIR:-/var/backups/pocket48-mobile}"
+SYSTEMCTL_BIN="${POCKET48_SYSTEMCTL_BIN:-systemctl}"
+
 fail_closed() { echo "FAIL_CLOSED: $*" >&2; exit 1; }
 
-resolve_unit_release() {
-  local unit="$1" exec_start path resolved count
-  exec_start="$(systemctl show -p ExecStart --value "$unit")"
-  [ -n "$exec_start" ] || fail_closed "$unit ExecStart is empty"
-  mapfile -t paths < <(
+regex_escape() { printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'; }
+ROOT_RE="$(regex_escape "$MOBILE_ROOT")"
+
+exec_start_of() {
+  local unit="$1" value
+  value="$("$SYSTEMCTL_BIN" show -p ExecStart --value "$unit")"
+  [ -n "$value" ] || fail_closed "$unit ExecStart is empty"
+  printf '%s\n' "$value"
+}
+
+require_executable() {
+  local unit="$1" exec_start="$2" path
+  path="$(printf '%s\n' "$exec_start" | grep -oE 'path=[^ ;]+' | head -n1 | cut -d= -f2- || true)"
+  if [ -z "$path" ]; then
+    path="$(printf '%s\n' "$exec_start" | grep -oE "$ROOT_RE/(releases|ops-tools)/[0-9a-fA-F]{7,40}/[^ ;]+" | head -n1 || true)"
+  fi
+  [ -n "$path" ] || fail_closed "$unit ExecStart has no executable path"
+  [ -x "$path" ] || fail_closed "$unit executable missing/not executable: $path"
+  printf '%s\n' "$path"
+}
+
+resolve_release_root() {
+  local unit="$1" kind="$2" exec_start pattern
+  exec_start="$(exec_start_of "$unit")"
+  if [ "$kind" = "api" ]; then
+    pattern="$ROOT_RE/releases/[0-9a-fA-F]{7,40}"
+  else
+    pattern="$ROOT_RE/(ops-tools|releases)/[0-9a-fA-F]{7,40}"
+  fi
+  local -a candidates=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && candidates+=("$line")
+  done < <(
     printf '%s\n' "$exec_start" \
-      | grep -oE '/opt/pocket48-mobile/releases/[0-9a-fA-F]{7,40}' \
-      | sort -u
+      | grep -oE "$pattern" \
+      | sort -u || true
   )
-  count="${#paths[@]}"
-  [ "$count" -eq 1 ] || fail_closed "$unit expected exactly one release path in ExecStart, got $count"
-  path="${paths[0]}"
-  [ -d "$path" ] || fail_closed "$unit release dir missing: $path"
-  resolved="$(readlink -f "$path")"
-  case "$resolved" in
-    "$RELEASES_ROOT"/*) ;;
-    *) fail_closed "$unit release outside expected root: $resolved" ;;
-  esac
+  [ "${#candidates[@]}" -eq 1 ] \
+    || fail_closed "$unit expected exactly one $kind release root in ExecStart, got ${#candidates[@]}"
+  local candidate="${candidates[0]}" resolved
+  [ -d "$candidate" ] || fail_closed "$unit release directory missing: $candidate"
+  resolved="$(readlink -f "$candidate")"
+  if [ "$kind" = "api" ]; then
+    case "$resolved" in
+      "$RELEASES_ROOT"/*) ;;
+      *) fail_closed "$unit API release outside $RELEASES_ROOT: $resolved" ;;
+    esac
+  else
+    case "$resolved" in
+      "$OPS_TOOLS_ROOT"/*|"$RELEASES_ROOT"/*) ;;
+      *) fail_closed "$unit Ops Tools release outside allowed roots: $resolved" ;;
+    esac
+  fi
   [ -d "$resolved" ] || fail_closed "$unit resolved release is not a directory: $resolved"
+  require_executable "$unit" "$exec_start" >/dev/null
   printf '%s\n' "$resolved"
 }
 
-# 1) 只读记录各单元 WorkingDirectory/ExecStart，并从 ExecStart 分别解析真实 Release 根目录
-sudo systemctl cat pocket48-ops-monitor-mobile.service \
+# 1) 只读记录各单元 WorkingDirectory/ExecStart，并分别从 ExecStart 解析实际 Release 根目录。
+#    三个服务可使用不同版本，不要求 API/Monitor/Deadman 的 SHA 相同。
+"$SYSTEMCTL_BIN" cat pocket48-ops-monitor-mobile.service \
   pocket48-ops-deadman-mobile.service pocket48-mobile-backup.service
-sudo systemctl show -p WorkingDirectory -p ExecStart \
+"$SYSTEMCTL_BIN" show -p WorkingDirectory -p ExecStart \
   pocket48-mobile-api.service \
   pocket48-ops-monitor-mobile.service \
   pocket48-ops-deadman-mobile.service
-API_RELEASE="$(resolve_unit_release pocket48-mobile-api.service)"
-MON_RELEASE="$(resolve_unit_release pocket48-ops-monitor-mobile.service)"
-DEADMAN_RELEASE="$(resolve_unit_release pocket48-ops-deadman-mobile.service)"
-printf 'API_RELEASE=%s\nMON_RELEASE=%s\nDEADMAN_RELEASE=%s\n' \
-  "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE"
+API_RELEASE="$(resolve_release_root pocket48-mobile-api.service api)"
+MON_ROOT="$(resolve_release_root pocket48-ops-monitor-mobile.service ops)"
+DEADMAN_ROOT="$(resolve_release_root pocket48-ops-deadman-mobile.service ops)"
+printf 'API_RELEASE=%s\nOPS_MONITOR_RELEASE=%s\nOPS_DEADMAN_RELEASE=%s\n' \
+  "$API_RELEASE" "$MON_ROOT" "$DEADMAN_ROOT"
 
-# 2) 分别核验实际路径下的必要文件与 Migration 046（任何缺失均 fail-closed）
-for item in "API:$API_RELEASE" "MONITOR:$MON_RELEASE" "DEADMAN:$DEADMAN_RELEASE"; do
+# 2) 分别核验 API、Ops Monitor、Ops Deadman 实际根目录下的脚本与 Migration 046；
+#    任何路径缺失、脚本缺失、046 兼容性不足均 fail-closed。
+for item in "API:$API_RELEASE" "OPS_MONITOR:$MON_ROOT" "OPS_DEADMAN:$DEADMAN_ROOT"; do
   label="${item%%:*}"
-  release="${item#*:}"
-  echo "== $label $release =="
+  root="${item#*:}"
+  echo "== $label $root =="
   for rel in \
     scripts/ops_restore.py \
     scripts/rollback_mobile_release.py \
     scripts/backup_sqlite.py \
+    scripts/ops_deadman.py \
     src/pocket48_summarizer/migrations/046_mobile_authorization_grants.sql; do
-    [ -f "$release/$rel" ] || fail_closed "$label missing $release/$rel"
+    [ -f "$root/$rel" ] || fail_closed "$label missing $root/$rel"
   done
-  sudo sha256sum "$release/scripts/ops_restore.py" \
-    "$release/scripts/rollback_mobile_release.py" \
-    "$release/scripts/backup_sqlite.py" \
-    "$release/scripts/ops_deadman.py" \
-    "$release/src/pocket48_summarizer/migrations/046_mobile_authorization_grants.sql"
-done
-
-# 3) 检查实际 Release 的 ops_restore.py 是否包含 046 快照检查、差异审计与 restore safety gate；
-#    检查 rollback_mobile_release.py 的 046 不兼容拒绝逻辑。
-for release in $(printf '%s\n' "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE" | sort -u); do
-  echo "== compatibility checks: $release =="
   for pattern in \
     'def _authorization_snapshot' \
     'mobile_authorization_grants' \
@@ -205,45 +240,70 @@ for release in $(printf '%s\n' "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE" 
     'def audit_restore_diff' \
     'restore_gate_payload' \
     'GATE_FILENAME'; do
-    sudo grep -qF "$pattern" "$release/scripts/ops_restore.py" \
-      || fail_closed "$release/scripts/ops_restore.py missing $pattern"
+    grep -qF "$pattern" "$root/scripts/ops_restore.py" \
+      || fail_closed "$root/scripts/ops_restore.py missing $pattern"
   done
-  sudo grep -qE '046_|Migration 046 cannot be reverted|_schema_versions|incompatible' \
-    "$release/scripts/rollback_mobile_release.py" \
-    || fail_closed "$release/scripts/rollback_mobile_release.py lacks 046/incompatible guard"
+  grep -qE '046_|Migration 046 cannot be reverted|_schema_versions|incompatible' \
+    "$root/scripts/rollback_mobile_release.py" \
+    || fail_closed "$root/scripts/rollback_mobile_release.py lacks 046/incompatible guard"
+  grep -qF 'source.backup(target)' "$root/scripts/backup_sqlite.py" \
+    || fail_closed "$root/scripts/backup_sqlite.py lacks SQLite online backup"
+  grep -qF 'integrity_check' "$root/scripts/backup_sqlite.py" \
+    || fail_closed "$root/scripts/backup_sqlite.py lacks integrity_check"
+  grep -qF 'foreign_key_check' "$root/scripts/backup_sqlite.py" \
+    || fail_closed "$root/scripts/backup_sqlite.py lacks foreign_key_check"
+  sha256sum "$root/scripts/ops_restore.py" \
+    "$root/scripts/rollback_mobile_release.py" \
+    "$root/scripts/backup_sqlite.py" \
+    "$root/scripts/ops_deadman.py" \
+    "$root/src/pocket48_summarizer/migrations/046_mobile_authorization_grants.sql"
 done
 
-# 4) 检查实际安装的备份工具与备份 systemd 单元来源一致
+# 3) 检查实际安装的备份工具与备份 systemd 单元来源一致
 [ -f "$BACKUP_LIB/backup_sqlite.py" ] || fail_closed "missing $BACKUP_LIB/backup_sqlite.py"
 [ -f "$BACKUP_LIB/backup-sqlite.sh" ] || fail_closed "missing $BACKUP_LIB/backup-sqlite.sh"
 matched_backup=0
-for release in "$API_RELEASE" "$MON_RELEASE" "$DEADMAN_RELEASE"; do
-  if sudo cmp -s "$BACKUP_LIB/backup_sqlite.py" "$release/scripts/backup_sqlite.py"; then
+for root in "$API_RELEASE" "$MON_ROOT" "$DEADMAN_ROOT"; do
+  if cmp -s "$BACKUP_LIB/backup_sqlite.py" "$root/scripts/backup_sqlite.py"; then
     matched_backup=1
   fi
 done
 [ "$matched_backup" -eq 1 ] || fail_closed "installed backup_sqlite.py differs from all actual releases"
-sudo grep -qF 'source.backup(target)' "$BACKUP_LIB/backup_sqlite.py" \
+grep -qF 'source.backup(target)' "$BACKUP_LIB/backup_sqlite.py" \
   || fail_closed "installed backup_sqlite.py lacks SQLite online backup"
-sudo grep -qF 'integrity_check' "$BACKUP_LIB/backup_sqlite.py" \
+grep -qF 'integrity_check' "$BACKUP_LIB/backup_sqlite.py" \
   || fail_closed "installed backup_sqlite.py lacks integrity_check"
-BACKUP_EXEC="$(systemctl show -p ExecStart --value pocket48-mobile-backup.service)"
+BACKUP_EXEC="$("$SYSTEMCTL_BIN" show -p ExecStart --value pocket48-mobile-backup.service)"
 printf '%s\n' "$BACKUP_EXEC" | grep -qF "$BACKUP_LIB/backup-sqlite.sh" \
   || fail_closed "backup service ExecStart does not use $BACKUP_LIB/backup-sqlite.sh"
-sudo sha256sum "$BACKUP_LIB/backup_sqlite.py" "$BACKUP_LIB/backup-sqlite.sh"
+sha256sum "$BACKUP_LIB/backup_sqlite.py" "$BACKUP_LIB/backup-sqlite.sh"
 
-# 5) 只读校验最新备份（不修改数据库；使用实际 API Release 的 Python/ops_restore/migrations）
+# 4) 只读校验最新备份（不修改数据库；使用实际 API Release 的 Python/ops_restore/migrations）
 [ -x "$API_RELEASE/.venv/bin/python" ] || fail_closed "missing $API_RELEASE/.venv/bin/python"
-BACKUP="$(sudo python3 -c 'import json; print(json.load(open("/var/backups/pocket48-mobile/last-success.json"))["filename"])')"
+[ -f "$BACKUP_DATA_DIR/last-success.json" ] || fail_closed "missing $BACKUP_DATA_DIR/last-success.json"
+BACKUP_FILENAME="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["filename"])' "$BACKUP_DATA_DIR/last-success.json")"
+[ -f "$BACKUP_DATA_DIR/$BACKUP_FILENAME" ] || fail_closed "backup file missing: $BACKUP_DATA_DIR/$BACKUP_FILENAME"
 MIGRATIONS_DIR="$API_RELEASE/src/pocket48_summarizer/migrations"
 [ -f "$MIGRATIONS_DIR/046_mobile_authorization_grants.sql" ] \
   || fail_closed "Migration 046 missing in $MIGRATIONS_DIR"
-sudo "$API_RELEASE/.venv/bin/python" "$API_RELEASE/scripts/ops_restore.py" verify \
-  --backup "/var/backups/pocket48-mobile/$BACKUP" \
+"$API_RELEASE/.venv/bin/python" "$API_RELEASE/scripts/ops_restore.py" verify \
+  --backup "$BACKUP_DATA_DIR/$BACKUP_FILENAME" \
   --migrations-dir "$MIGRATIONS_DIR" --json
 ```
 
-**核验通过标准**：API、Ops Monitor、Deadman 的 `ExecStart` 均解析出位于 `/opt/pocket48-mobile/releases/<sha>` 的实际 Release 根目录且目录存在；三处路径下 `ops_restore.py` 均含 046 快照/审计/门禁符号、`rollback_mobile_release.py` 含 046/不兼容拒绝逻辑、`046_mobile_authorization_grants.sql` 存在；安装的 `backup_sqlite.py` 与实际 Release 一致且备份单元 ExecStart 指向安装的 `backup-sqlite.sh`；最新备份 `verify` 返回 `integrity=ok` 且无授权完整性错误。以上输出（脱敏）记录留档后，才可将 R-06 标记为 CLOSED；否则保持 `PENDING_PRODUCTION_VERIFICATION`。
+**本地可重复路径解析验证（不访问生产）**：将上述脚本保存为 `/tmp/verify-r06.sh`，用临时目录与伪 `systemctl` 覆盖 `POCKET48_MOBILE_ROOT`、`POCKET48_BACKUP_LIB`、`POCKET48_BACKUP_DATA_DIR`、`POCKET48_SYSTEMCTL_BIN`，可重复验证以下场景：
+
+| 场景 | 夹具 / ExecStart | 预期 |
+| --- | --- | --- |
+| API 使用 releases、Monitor/Deadman 使用 ops-tools | API=`releases/<api-sha>`，Monitor/Deadman=`ops-tools/<mon-sha>` | PASS，分别输出不同根目录 |
+| 三个服务使用不同版本 | API/Monitor/Deadman 各自 SHA 不同 | PASS，独立解析，不强制 SHA 相同 |
+| Ops 脚本合法旧布局 | Monitor/Deadman ExecStart 指向 `releases/<sha>` | PASS |
+| API 指向 ops-tools 或 WorkingDirectory 猜测路径 | API ExecStart 不含 `releases/<sha>` | FAIL_CLOSED |
+| 路径缺失 | ExecStart 指向不存在的目录 | FAIL_CLOSED |
+| 路径越界 | symlink 解析到允许 Root 之外 | FAIL_CLOSED |
+| ExecStart 存在多个候选路径 | 同一 unit ExecStart 出现两个不同版本的 release root | FAIL_CLOSED |
+
+**核验通过标准**：API Release 从 `pocket48-mobile-api.service` ExecStart 独立解析且位于 `/opt/pocket48-mobile/releases/<sha>`；Ops Monitor 与 Deadman 分别从各自 unit ExecStart 独立解析且位于 `/opt/pocket48-mobile/ops-tools/<sha>`（或兼容的 `/opt/pocket48-mobile/releases/<sha>`）；三个服务可处于不同版本；各实际根目录存在必要脚本、046 Migration 与兼容性符号；安装的 `backup_sqlite.py` 与实际 Release 一致且备份单元 ExecStart 指向安装的 `backup-sqlite.sh`；最新备份 `verify` 返回 `integrity=ok` 且无授权完整性错误。以上输出（脱敏）记录留档后，才可将 R-06 标记为 CLOSED；否则保持 `PENDING_PRODUCTION_VERIFICATION`。
 
 ### 3.5 恢复失败保护与测试结论
 
