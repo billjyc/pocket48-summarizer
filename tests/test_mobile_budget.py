@@ -96,9 +96,9 @@ def test_single_call_quotes_are_conservative_and_bounded(tmp_path):
     assert budget.usage_actual_micros(settings, {"prompt_tokens": 1}) is None
 
 
-def test_budget_cannot_exceed_five_cny_or_use_unbounded_llm(tmp_path):
+def test_budget_cannot_exceed_twenty_cny_or_use_unbounded_llm(tmp_path):
     with pytest.raises(ValidationError):
-        _settings(tmp_path, mobile_budget_cny=5.01)
+        _settings(tmp_path, mobile_budget_cny=20.01)
     with pytest.raises(ValidationError):
         _settings(tmp_path, mobile_budget_cny=0)
     with pytest.raises(ValidationError):

@@ -272,6 +272,64 @@ def verify_backup(backup: Path, migrations_dir: Path) -> dict[str, Any]:
                     raise VerifyError(
                         "inconsistent one-shot authorization state"
                     )
+        if _has_table(connection, "mobile_authorization_grants"):
+            granted = connection.execute(
+                "SELECT grant_id,policy,generation,state,job_id,owner_id,claimed_ms,"
+                "consumed_ms,created_ms,expires_ms,revoked_ms,revoked_by,revoke_reason,"
+                "authorized_scope_json,max_budget_micros "
+                "FROM mobile_authorization_grants"
+            ).fetchall()
+            generations: set[int] = set()
+            available = 0
+            for grant in granted:
+                generation = int(grant["generation"])
+                if generation <= 0 or generation in generations:
+                    raise VerifyError("invalid authorization grant generation")
+                generations.add(generation)
+                if grant["policy"] not in ("g4b-one-job-v1", "g4b-multi-grant-v2"):
+                    raise VerifyError("invalid authorization grant policy")
+                if (
+                    int(grant["max_budget_micros"]) <= 0
+                    or int(grant["expires_ms"]) <= int(grant["created_ms"])
+                ):
+                    raise VerifyError("invalid authorization grant bounds")
+                try:
+                    scope = json.loads(grant["authorized_scope_json"])
+                except (TypeError, ValueError) as exc:
+                    raise VerifyError("invalid authorization grant scope") from exc
+                if (
+                    not isinstance(scope, dict)
+                    or set(scope)
+                    != {"analysis", "highlight_reanalysis", "highlights"}
+                    or any(type(value) is not bool for value in scope.values())
+                ):
+                    raise VerifyError("invalid authorization grant scope")
+                populated = (
+                    grant["job_id"] is not None
+                    and grant["owner_id"] is not None
+                    and grant["claimed_ms"] is not None
+                    and grant["consumed_ms"] is not None
+                )
+                revoked = (
+                    grant["revoked_ms"] is not None
+                    and grant["revoked_by"] is not None
+                    and grant["revoke_reason"] is not None
+                )
+                state = grant["state"]
+                if state == "available":
+                    if populated or revoked:
+                        raise VerifyError("inconsistent authorization grant state")
+                    available += 1
+                elif state == "consumed":
+                    if not populated or revoked:
+                        raise VerifyError("inconsistent authorization grant state")
+                elif state in ("revoked", "expired"):
+                    if populated or revoked != (state == "revoked"):
+                        raise VerifyError("inconsistent authorization grant state")
+                else:
+                    raise VerifyError("invalid authorization grant state")
+            if available > 1:
+                raise VerifyError("multiple available authorization grants")
         return {
             "backup": str(backup),
             "integrity": "ok",
@@ -472,9 +530,32 @@ def audit_restore_diff(current_db: Path, backup_db: Path) -> dict[str, Any]:
                 bak_state = str(bak[0]) if bak else "absent"
                 label = f"{cur_state}->{bak_state}"
                 auth_transitions[label] = auth_transitions.get(label, 0) + 1
+        grants_current = _map_rows(
+            current,
+            "mobile_authorization_grants",
+            ("grant_id",),
+            "generation, state, job_id, owner_id, claimed_ms, consumed_ms, revoked_ms",
+        )
+        grants_backup = _map_rows(
+            backup,
+            "mobile_authorization_grants",
+            ("grant_id",),
+            "generation, state, job_id, owner_id, claimed_ms, consumed_ms, revoked_ms",
+        )
+        grant_transitions: dict[str, int] = {}
+        for key in set(grants_current) | set(grants_backup):
+            cur = grants_current.get(key)
+            bak = grants_backup.get(key)
+            if cur != bak:
+                cur_state = str(cur[1]) if cur else "absent"
+                bak_state = str(bak[1]) if bak else "absent"
+                label = f"{cur_state}->{bak_state}"
+                grant_transitions[label] = grant_transitions.get(label, 0) + 1
         categories["authorization"] = {
-            "changed": bool(auth_transitions),
+            "changed": bool(auth_transitions) or bool(grant_transitions),
             "restore_transitions": auth_transitions,
+            "grants_changed": bool(grant_transitions),
+            "grant_restore_transitions": grant_transitions,
         }
 
         # Jobs / stages / supplier identifiers / results.

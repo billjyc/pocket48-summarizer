@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from ..auth import token_digest
 from ..db import Database
 from ..errors import AppError
+from . import authorization
 from .highlights.recovery import can_resume
 from .schemas import Create, Declare, Inline, Profile
 from .store import PREFIX
@@ -128,7 +129,7 @@ def check_queue(c, owner):
         raise Problem(429, "queue_full", "任务队列已满", True)
 
 
-ONE_JOB_GATE_POLICY = "g4b-one-job-v1"
+ONE_JOB_GATE_POLICY = authorization.LEGACY_POLICY
 
 
 def _gate_unavailable() -> Problem:
@@ -229,9 +230,58 @@ def _claim_one_job_gate(c, owner: str, jid: str, now: int) -> None:
 
 
 class MobileRepository:
-    def __init__(self, db: Database, clock=now_ms):
+    def __init__(self, db: Database, clock=now_ms, settings=None):
         self.db = db
         self.clock = clock
+        self.settings = settings
+
+    def _gate_policy(self):
+        if self.settings is None:
+            return authorization.LEGACY_POLICY
+        return self.settings.mobile_authorization_policy
+
+    def _grant_scope(self, data: Create) -> authorization.GrantScope:
+        return authorization.GrantScope(
+            analysis=True,
+            highlights=bool(data.options.highlights),
+            highlight_reanalysis=False,
+        )
+
+    def _consume_grant(self, c, owner: str, jid: str, data: Create, now: int) -> None:
+        if self.settings is None:
+            raise Problem(
+                503, "authorization_gate_unavailable", "授权门禁配置不可用"
+            )
+        try:
+            authorization.consume_grant(
+                c,
+                self.settings,
+                owner=owner,
+                job_id=jid,
+                requested=self._grant_scope(data),
+                at_ms=now,
+            )
+        except authorization.GrantRefused as exc:
+            raise Problem(exc.status, exc.code, exc.message, False) from exc
+
+    def _verify_grant_replay(self, c, owner: str, jid: str) -> None:
+        try:
+            authorization.verify_replay(c, owner, jid)
+        except authorization.GrantRefused as exc:
+            raise Problem(exc.status, exc.code, exc.message, False) from exc
+
+    def require_grant_feature(self, owner: str, jid: str, feature: str) -> None:
+        if (
+            self.settings is None
+            or not self.settings.mobile_single_job_gate_enabled
+            or self._gate_policy() != authorization.GRANT_POLICY
+        ):
+            return
+        with closing(self.db.connect()) as c:
+            try:
+                authorization.require_job_feature(c, owner, jid, feature)
+            except authorization.GrantRefused as exc:
+                raise Problem(exc.status, exc.code, exc.message, False) from exc
 
     @contextmanager
     def transaction(self):
@@ -424,10 +474,14 @@ class MobileRepository:
         payload = data.model_dump()
         with self.transaction() as c:
             now = self.clock()
+            grant_policy = self._gate_policy()
             old = action(c, owner, "create", key, payload, jid, now)
             if old:
                 if one_job_gate_enabled:
-                    _verify_one_job_gate_replay(c, owner, old)
+                    if grant_policy == authorization.GRANT_POLICY:
+                        self._verify_grant_replay(c, owner, old)
+                    else:
+                        _verify_one_job_gate_replay(c, owner, old)
                 return status(self.job(c, owner, old))
             row = self.upload(c, owner, data.upload_id)
             if row["state"] == "bound":
@@ -444,7 +498,10 @@ class MobileRepository:
             ):
                 raise Problem(422, "audio_mismatch", "音频声明不一致")
             if one_job_gate_enabled:
-                _claim_one_job_gate(c, owner, jid, now)
+                if grant_policy == authorization.GRANT_POLICY:
+                    self._consume_grant(c, owner, jid, data, now)
+                else:
+                    _claim_one_job_gate(c, owner, jid, now)
             check_queue(c, owner)
             modules = {
                 "transcript": "pending",

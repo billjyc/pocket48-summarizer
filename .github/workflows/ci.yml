@@ -142,6 +142,7 @@ jobs:
             scripts/backup_sqlite.py \
             scripts/ops_deadman.py \
             scripts/mobile_prod_preflight.py \
+            scripts/mobile_authorize.py \
             scripts/check_mobile_deploy.py \
             scripts/install_mobile_ops.py \
             scripts/rollback_mobile_release.py \

@@ -166,7 +166,7 @@ class MobileService:
         adapter: AnalysisAdapter | None = None,
     ):
         self.settings = settings
-        self.repo = MobileRepository(db)
+        self.repo = MobileRepository(db, settings=settings)
         self.safety_gate_active = restore_gate_active(settings)
         self.store = store or (
             MobileOSS(settings) if settings.mobile_oss_verified else None
@@ -408,6 +408,7 @@ def mobile_app(service: MobileService, auth: AuthService):
             or not service.settings.mobile_highlight_reanalysis_enabled
         ):
             raise Problem(422, "unsupported_feature", "高光重分析尚未启用")
+        repo.require_grant_feature(user, id, "highlight_reanalysis")
         result, response.status_code = queue(
             repo, service.settings, user, id, key, data
         )

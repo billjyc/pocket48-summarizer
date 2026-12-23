@@ -274,14 +274,21 @@ WAL 与并发行为：
 - 实例路径防误判：要求 `schema_migrations` 有记录且存在 `users` 核心表，否则按“不是初始化的 Pocket48 数据库/错误路径”返回 3。`--first-deploy` 仅接受缺失文件、空文件或未初始化空库，不会隐藏已有活动工作。
 - API 与 Worker 共享同一 WAL 数据库；连接先设置 `busy_timeout=10000` 再设置其他 PRAGMA，写入使用 `BEGIN IMMEDIATE`。部署/切换槽位前仍需保证服务空闲或按脚本退出码等待排空。
 
-## 11. G4-B 一次性授权硬门禁（Migration 044）
+## 11. G4-B 授权硬门禁（Migration 044 / 046）
 
 `MOBILE_SINGLE_JOB_GATE_ENABLED=true` 时启用持久化一次性任务授权；默认 `false` 保持现有移动端功能与其他部署行为不变。隔离联调配置 `deploy/mobile-integration.env.example` 已显式开启；真实 G4-B 执行环境必须保持为 `true`。
+
+`MOBILE_AUTHORIZATION_POLICY` 选择授权来源（默认 `g4b-one-job-v1` 保持历史行为）：
+
+- `g4b-one-job-v1`：沿用 Migration 044 的单行表 `mobile_g4b_authorization`，实现与下方历史说明完全一致。
+- `g4b-multi-grant-v2`：使用 Migration 046 的可审计多批次表 `mobile_authorization_grants`，每个批次（generation 单调递增）只允许消费一个任务；历史 044 表及已消费记录原样保留，不得删除或重置。管理员只能通过 `scripts/mobile_authorize.py`（dry-run 默认、`--confirm` 生效、身份/依据/预算上限/有效期/幂等键校验）发放或撤销批次，没有无条件重置的 HTTP API。迁移未完成、授权缺失/损坏/过期/已消费/已撤销、范围不匹配、恢复安全门禁生效、预算账本异常或存在未知冻结费用时，创建任务一律 fail closed。
+
+多批次模型的完整审计、迁移、威胁分析、生产升级/回滚与 ¥20 授权操作手册见 `docs/management/g4b-multi-batch-authorization/IMPLEMENTATION-AND-OPERATIONS.md`。
 
 - **授权记录**：`mobile_g4b_authorization` 单行表（`id=1`、`policy='g4b-one-job-v1'`、`state` 为 `available`/`consumed`、`job_id`/`owner_id`/`claimed_ms`）。Migration 044 建表并种入唯一的 `available` 记录；该状态与 `mobile_jobs` 生命周期彻底分离，不依赖 active job 数量。
 - **创建流程**：`POST /api/mobile/v1/analysis-jobs` 在同一 `BEGIN IMMEDIATE` 事务内先做幂等键重放判定；新请求通过上传/参数校验后执行 `UPDATE ... WHERE id=1 AND state='available'` 原子消费授权并写入 `job_id`，再插入 Job。仅一个并发请求能成功；其余得到 `409 one_job_limit_reached`（拒绝请求的幂等记录/上传绑定随事务回滚）。
 - **重放**：同一 `Idempotency-Key` 同 payload 重放仍返回原 Job（并校验授权记录确为同一 Job）；同键不同 payload 仍为 `409 idempotency_conflict`。
 - **不可绕过**：不同幂等键、新上传、Job 完成/失败/取消/unknown 后的新请求均被拒绝；删除或改写 Job ID、删除幂等记录不会恢复授权（授权行保持 `consumed`）。API/Worker 重启仅从 SQLite 重新读取，不会清除授权。
 - **FAIL CLOSED**：授权表/行缺失、列结构损坏、policy/state 非法、`available` 却已有历史 Job、`consumed` 指向不存在或 owner 不匹配的 Job，均返回 `503 authorization_gate_unavailable` 并拒绝创建（不自动修复/重置）。创建请求返回 `409 one_job_limit_reached` 表示授权已被合法消费。
-- **预算不变**：账本仍为 `mobile_budget` 单行 CNY 5.00（5,000,000 micros）与 `mobile_budget_calls`；一次性门禁不修改、清理或重置预算记录。
+- **预算不变**：账本仍为 `mobile_budget` 单行（默认 CNY 5.00 / 5,000,000 micros，`MOBILE_BUDGET_CNY` 上限为全局 ¥20 硬上限）与 `mobile_budget_calls`；授权门禁不修改、清理或重置历史支出、预占或未知费用。多批次创建任务前还会校验账本完整性、`guard_state='ok'` 且 `unknown_micros=0`。
 - **启用前检查**：迁移 044 后的新隔离库初始为 `available` 且 `mobile_jobs=0`；若启用门禁的库中已有 Job（非全新隔离库），首次创建会按状态不一致 fail closed，需重新建立全新隔离数据库。

@@ -20,6 +20,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .errors import ConfigurationError
 
 VOICE_MONITOR_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# Hard ceiling for the cumulative mobile CNY budget (¥20 owner authorization).
+MAX_MOBILE_BUDGET_CNY = 20.0
 
 
 def parse_trusted_proxy_networks(
@@ -145,6 +147,12 @@ class Settings(BaseSettings):
     # mobile deployments keep existing behavior; the isolated G4-B execution
     # profile sets it true.
     mobile_single_job_gate_enabled: bool = False
+    # Authorization source when the single-job gate is enabled. Legacy keeps the
+    # migration-044 singleton row untouched; multi-grant uses the audited,
+    # per-batch mobile_authorization_grants table (migration 046).
+    mobile_authorization_policy: Literal[
+        "g4b-one-job-v1", "g4b-multi-grant-v2"
+    ] = "g4b-one-job-v1"
     mobile_analysis_enabled: bool = False
     mobile_highlights_enabled: bool = False
     mobile_highlight_reanalysis_enabled: bool = False
@@ -156,8 +164,10 @@ class Settings(BaseSettings):
     mobile_upload_only_enabled: bool = False
     mobile_oss_verified: bool = False
     mobile_oss_region: str | None = None
-    # Shared ASR + LLM hard budget (CNY). Never configurable above 5 CNY.
-    mobile_budget_cny: float = Field(default=5.0, gt=0, le=5.0)
+    # Shared ASR + LLM hard budget (CNY). Never configurable above the ¥20 ceiling.
+    mobile_budget_cny: float = Field(
+        default=5.0, gt=0, le=MAX_MOBILE_BUDGET_CNY
+    )
     mobile_asr_price_cny_per_second: float = Field(default=0.00008, gt=0)
     mobile_llm_input_price_cny_per_million_tokens: float = Field(
         default=2.0, gt=0

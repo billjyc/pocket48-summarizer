@@ -538,5 +538,5 @@ async def test_gate_disabled_preserves_existing_behavior_and_budget(tmp_path):
             Settings(
                 _env_file=None,
                 data_dir=tmp_path,
-                mobile_budget_cny=5.01,
+                mobile_budget_cny=20.01,
             )

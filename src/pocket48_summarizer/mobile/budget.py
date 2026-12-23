@@ -149,6 +149,25 @@ def _check_integrity(c, row, settings=None, require_ok: bool = True):
     return row
 
 
+def submission_gate(c, settings) -> str | None:
+    """Fail-closed ledger check before accepting a new paid job submission.
+
+    Returns None only when the ledger is intact, matches settings, is guard_state
+    'ok', and has no frozen unknown cost awaiting reconciliation.
+    """
+    from .worker import StageFailure
+
+    try:
+        row = _check_integrity(c, _budget_row(c), settings)
+    except StageFailure as exc:
+        return exc.code or "budget_guard_unavailable"
+    except sqlite3.Error:
+        return "budget_guard_unavailable"
+    if row["unknown_micros"] != 0:
+        return "budget_unknown_present"
+    return None
+
+
 def ensure(database, settings, now: int) -> None:
     """Create or verify the singleton ledger row. Any mismatch fails closed."""
     try:
