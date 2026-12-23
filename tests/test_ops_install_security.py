@@ -1473,19 +1473,33 @@ def test_permission_model_real_root_rejects_more_permissive_backup_parent(tmp_pa
 def test_env_dir_requires_service_traverse(tmp_path):
     root, release, app_env = make_layout(tmp_path)
     env_dir = app_env.parent
-    # 0700 keeps the test process able to inspect children while denying the
-    # simulated service identity (uid 0) traversal.
-    env_dir.chmod(0o700)
+    # 0600 removes execute/traverse for everyone, including this test process:
+    # inspect the directory entry first, then restore traverse before checking
+    # anything inside it.
+    env_dir.chmod(0o600)
     user, group = _group_writable_identity()
     systemctl, log, state = make_systemctl(tmp_path, release)
-    result = run_installer(
-        root, systemctl, "--service-user", user, "--service-group", group
-    )
-    _assert_fix06_rejected(root, result, log, state)
-    assert "cannot traverse" in result.stderr
-    assert "expected root:" in result.stderr
-    assert "mode 0750" in result.stderr
-    assert env_dir.stat().st_mode & 0o777 == 0o700
+    try:
+        result = run_installer(
+            root, systemctl, "--service-user", user, "--service-group", group
+        )
+        assert result.returncode != 0
+        assert "cannot traverse" in result.stderr
+        assert "expected root:" in result.stderr
+        assert "mode 0750" in result.stderr
+        # Fail closed before any systemd interaction or write.
+        assert log.read_text(encoding="utf-8") == ""
+        assert json.loads(state.read_text(encoding="utf-8")) == {}
+        # The installer must not chmod/chown the configuration directory.
+        assert env_dir.stat().st_mode & 0o777 == 0o600
+    finally:
+        env_dir.chmod(0o755)
+    assert not (env_dir / "ops-monitor.env").exists()
+    assert not (root / "usr" / "local" / "lib" / "pocket48-mobile").exists()
+    assert not (root / "var" / "lib" / "pocket48-mobile").exists()
+    assert not (root / "var" / "backups" / "pocket48-mobile").exists()
+    assert not list(root.rglob("ops-install-*"))
+    assert env_dir.stat().st_mode & 0o777 == 0o755
 
 
 def test_env_dir_plan_uses_root_service_policy(tmp_path):
