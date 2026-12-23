@@ -149,7 +149,7 @@ async def node(run, client, version, level, index, items):
         if actual is None:
             budget.freeze_key(c, call_key, run.repo.clock())
         else:
-            budget.settle_key(c, call_key, actual, run.repo.clock())
+            budget.settle_key(c, call_key, actual, run.repo.clock(), settings)
 
     _usage.set({})
     _status.set(None)

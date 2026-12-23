@@ -17,7 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 from ..config import Settings
 from ..errors import AppError
 from ..runtime_lock import shared_runtime_lock
-from . import budget
+from . import authorization, budget
 from .highlights.storage import latest
 from .repository import DAY, HOUR, MobileRepository, cancel_job, digest, encode
 from .safety_gate import restore_gate_active
@@ -331,6 +331,12 @@ class MobileWorker:
                     return None
             jid = row["id"]
             stage = next_stage(c, row)
+            try:
+                authorization.verify_job_authorization(
+                    c, self.settings, jid, stage=stage
+                )
+            except authorization.GrantRefused as exc:
+                raise StageFailure(False, code=exc.code) from exc
             epoch = slot["epoch"] + 1
             modules = json.loads(row["modules_json"])
             modules[MODULE[stage]] = "running"
@@ -646,64 +652,91 @@ class MobileWorker:
             if ledger_stage:
                 budget.freeze_stage(c, jid, ledger_stage, now)
 
+    def verify_paid_execution(self, jid: str, stage: str) -> None:
+        if self.safety_gate or restore_gate_active(self.settings):
+            self.safety_gate = True
+            raise StageFailure(False, code="restore_safety_gate")
+        with closing(self.repo.db.connect()) as c:
+            try:
+                authorization.verify_job_authorization(
+                    c, self.settings, jid, stage=stage
+                )
+            except authorization.GrantRefused as exc:
+                raise StageFailure(False, code=exc.code) from exc
+
     async def run_one(self):
         if not self.adapter:
             return False
         reconcile = getattr(self.adapter, "reconcile", None)
         if reconcile and await reconcile(self.repo):
             return False
-        claim = await asyncio.to_thread(self.claim)
+        try:
+            claim = await asyncio.to_thread(self.claim)
+        except StageFailure as exc:
+            log.warning("Mobile claim refused: code=%s", exc.code)
+            return False
         if not claim:
             return False
         jid, stage, epoch, _, op = claim
         inputs = await asyncio.to_thread(self.inputs, jid, stage)
         output = failure = None
         if await asyncio.to_thread(self.renew, jid, epoch):
-            execute_claim = getattr(self.adapter, "execute_claim", None)
-            task = asyncio.create_task(
-                execute_claim(self, claim, inputs)
-                if execute_claim
-                else self.adapter.execute(stage, op, inputs)
-            )
             try:
-                deadline = (
-                    asyncio.get_running_loop().time()
-                    + self.settings.dashscope_timeout_seconds
-                )
-                while not task.done():
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        task.cancel()
-                        # Unknown outcome. Reclaim with the same operation id.
-                        log.warning("Mobile stage timed out: %s", stage)
-                        return False
-                    done, _ = await asyncio.wait([task], timeout=min(5, remaining))
-                    if not done and not await asyncio.to_thread(self.renew, jid, epoch):
-                        task.cancel()
-                        break
-                if task.done() and not task.cancelled():
-                    value = task.result()
-                    output = await asyncio.to_thread(
-                        validate_output, stage, value, inputs
-                    )
-                else:
-                    failure = StageFailure(True)
+                await asyncio.to_thread(self.verify_paid_execution, jid, stage)
             except StageFailure as exc:
                 failure = exc
-            except (
-                ValidationError,
-                ValueError,
-                TypeError,
-                KeyError,
-                RuntimeError,
-                OSError,
-            ) as exc:
-                log.error("Mobile adapter %s failed: %s", stage, type(exc).__name__)
-                failure = StageFailure(False)
-            finally:
-                if not task.done():
-                    task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            if failure is None:
+                execute_claim = getattr(self.adapter, "execute_claim", None)
+                task = asyncio.create_task(
+                    execute_claim(self, claim, inputs)
+                    if execute_claim
+                    else self.adapter.execute(stage, op, inputs)
+                )
+                try:
+                    deadline = (
+                        asyncio.get_running_loop().time()
+                        + self.settings.dashscope_timeout_seconds
+                    )
+                    while not task.done():
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            task.cancel()
+                            # Unknown outcome. Reclaim with the same operation id.
+                            log.warning("Mobile stage timed out: %s", stage)
+                            return False
+                        done, _ = await asyncio.wait(
+                            [task], timeout=min(5, remaining)
+                        )
+                        if not done and not await asyncio.to_thread(
+                            self.renew, jid, epoch
+                        ):
+                            task.cancel()
+                            break
+                    if task.done() and not task.cancelled():
+                        value = task.result()
+                        output = await asyncio.to_thread(
+                            validate_output, stage, value, inputs
+                        )
+                    else:
+                        failure = StageFailure(True)
+                except StageFailure as exc:
+                    failure = exc
+                except (
+                    ValidationError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    RuntimeError,
+                    OSError,
+                ) as exc:
+                    log.error(
+                        "Mobile adapter %s failed: %s", stage, type(exc).__name__
+                    )
+                    failure = StageFailure(False)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
         if failure:
             log.warning(
                 "Mobile stage failed: stage=%s code=%s retryable=%s",

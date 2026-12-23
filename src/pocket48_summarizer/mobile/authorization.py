@@ -16,14 +16,27 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
-from ..config import MAX_MOBILE_BUDGET_CNY
+from ..config import (
+    MAX_MOBILE_BUDGET_CNY,
+    MOBILE_GRANT_POLICY,
+    MOBILE_LEGACY_POLICY,
+)
 from ..db import Database
 from . import budget
 from .safety_gate import restore_gate_active
 
-LEGACY_POLICY = "g4b-one-job-v1"
-GRANT_POLICY = "g4b-multi-grant-v2"
+LEGACY_POLICY = MOBILE_LEGACY_POLICY
+GRANT_POLICY = MOBILE_GRANT_POLICY
+ACTIVE_JOB_STATES = (
+    "queued",
+    "transcribing",
+    "normalizing",
+    "summarizing",
+    "highlighting",
+    "cancelling",
+)
 GRANT_MIGRATION = "046_mobile_authorization_grants.sql"
 MAX_GRANT_BUDGET_MICROS = int(MAX_MOBILE_BUDGET_CNY * 1_000_000)
 MAX_GRANT_TTL_MS = 366 * 24 * 3_600_000
@@ -245,6 +258,227 @@ def _check_row(row: sqlite3.Row) -> GrantScope:
         raise _gate_unavailable() from exc
 
 
+def _single_job_blockers(c: sqlite3.Connection) -> list[str]:
+    blockers: list[str] = []
+    try:
+        if c.execute(
+            """SELECT 1 FROM mobile_jobs WHERE state IN
+            ('queued','transcribing','normalizing','summarizing','highlighting',
+             'cancelling') LIMIT 1"""
+        ).fetchone():
+            blockers.append("active_job")
+        if c.execute(
+            "SELECT 1 FROM mobile_slots WHERE id=1 AND job_id IS NOT NULL"
+        ).fetchone():
+            blockers.append("active_worker_lease")
+        if c.execute(
+            """SELECT 1 FROM mobile_jobs
+            WHERE lease_owner IS NOT NULL OR lease_until_ms IS NOT NULL LIMIT 1"""
+        ).fetchone():
+            blockers.append("active_worker_lease")
+        if c.execute(
+            "SELECT 1 FROM mobile_budget_calls WHERE state='calling' LIMIT 1"
+        ).fetchone():
+            blockers.append("unsettled_budget_calls")
+        ledger = c.execute(
+            "SELECT reserved_micros FROM mobile_budget WHERE id=1"
+        ).fetchone()
+        if ledger is not None and ledger["reserved_micros"] != 0:
+            blockers.append("unsettled_budget_calls")
+    except sqlite3.Error as exc:
+        raise _gate_unavailable("授权存储不可用") from exc
+    return sorted(set(blockers))
+
+
+def _prepare_issue_request(
+    *,
+    scope: GrantScope,
+    authorization_reference: str,
+    max_budget_micros: int,
+    created_by: str,
+    expires_ms: int,
+    validity_ms: int | None,
+    issue_key: str,
+    now: int,
+) -> tuple[str, str, str, int, str]:
+    scope.validate()
+    reference = _text(authorization_reference, 200, "授权依据")
+    actor = _text(created_by, 64, "操作人")
+    key = _issue_key(issue_key)
+    if type(max_budget_micros) is not int or not (
+        0 < max_budget_micros <= MAX_GRANT_BUDGET_MICROS
+    ):
+        raise GrantRefused(
+            422,
+            "grant_budget_invalid",
+            "单次授权预算上限必须在 0 与全局 ¥5 硬上限之间",
+        )
+    if type(expires_ms) is not int:
+        raise GrantRefused(422, "grant_expiry_invalid", "授权有效期不合法")
+    if validity_ms is None:
+        validity_ms = expires_ms - now
+    if (
+        type(validity_ms) is not int
+        or not (0 < validity_ms <= MAX_GRANT_TTL_MS)
+        or expires_ms != now + validity_ms
+    ):
+        raise GrantRefused(422, "grant_expiry_invalid", "授权有效期不合法")
+    payload = {
+        "scope": scope.as_dict(),
+        "authorization_reference": reference,
+        "max_budget_micros": max_budget_micros,
+        "created_by": actor,
+        "validity_ms": validity_ms,
+    }
+    return reference, actor, key, validity_ms, _digest(payload)
+
+
+def record_legacy_consumption(
+    c: sqlite3.Connection, *, job_id: str, owner: str, at_ms: int
+) -> None:
+    """Record a v1 legacy consumption as a v1 grant when migration 046 is present."""
+    try:
+        if not c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='mobile_authorization_grants'"
+        ).fetchone():
+            return
+        if c.execute(
+            "SELECT 1 FROM mobile_authorization_grants WHERE job_id=?", (job_id,)
+        ).fetchone():
+            return
+        generation = c.execute(
+            "SELECT COALESCE(MAX(generation),0)+1 FROM mobile_authorization_grants"
+        ).fetchone()[0]
+        grant_id = "legacy_v1_" + hashlib.sha256(job_id.encode()).hexdigest()[:32]
+        c.execute(
+            """INSERT INTO mobile_authorization_grants(
+            grant_id,policy,generation,state,authorization_reference,
+            authorized_scope_json,max_budget_micros,job_id,owner_id,created_ms,
+            claimed_ms,consumed_ms,expires_ms,created_by,issue_key,request_digest)
+            VALUES(?,?,?,'consumed',?,?,?,?,?,?,?,?,?,?,NULL,NULL)""",
+            (
+                grant_id,
+                LEGACY_POLICY,
+                generation,
+                f"legacy:g4b-one-job-v1:job={job_id}"[:200],
+                GrantScope(True, True, False).encode(),
+                MAX_GRANT_BUDGET_MICROS,
+                job_id,
+                owner,
+                at_ms,
+                at_ms,
+                at_ms,
+                at_ms + 1,
+                "legacy:g4b-one-job-v1",
+            ),
+        )
+        _event(
+            c,
+            grant_id,
+            "consumed",
+            "legacy:g4b-one-job-v1",
+            f"legacy v1 authorization consumed for job={job_id}",
+            at_ms,
+        )
+    except sqlite3.Error as exc:
+        raise _gate_unavailable("授权存储不可用") from exc
+
+
+def _job_stage_feature(
+    c: sqlite3.Connection, job_id: str, stage: str | None
+) -> str:
+    if stage in (None, "transcribing", "normalizing", "summarizing"):
+        return "analysis"
+    if stage == "highlighting":
+        try:
+            row = c.execute(
+                "SELECT base_version FROM mobile_highlight_runs "
+                "WHERE job_id=? ORDER BY run_no DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None and int(row["base_version"] or 0) > 0:
+            return "highlight_reanalysis"
+        return "highlights"
+    raise _gate_unavailable("未知任务阶段")
+
+
+def verify_job_authorization(
+    c: sqlite3.Connection, settings, job_id: str, *, stage: str | None = None
+) -> dict:
+    """Fail-closed worker-side authorization verification for one job."""
+    if restore_gate_active(settings):
+        raise GrantRefused(
+            503,
+            "restore_safety_gate",
+            "恢复安全门禁生效：付费分析已关闭，等待人工对账",
+        )
+    if settings.mobile_single_job_gate_enabled:
+        _schema_ready(c)
+    try:
+        job = c.execute(
+            "SELECT id,owner_id FROM mobile_jobs WHERE id=?", (job_id,)
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise _gate_unavailable() from exc
+    if job is None:
+        raise _gate_unavailable("任务不存在")
+    try:
+        grant = c.execute(
+            "SELECT * FROM mobile_authorization_grants WHERE job_id=?", (job_id,)
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise _gate_unavailable() from exc
+    if grant is not None:
+        scope = _check_row(grant)
+        if (
+            grant["state"] != "consumed"
+            or grant["owner_id"] != job["owner_id"]
+            or grant["job_id"] != job_id
+        ):
+            raise _gate_unavailable("授权批次与任务不匹配")
+        feature = _job_stage_feature(c, job_id, stage)
+        if feature != "analysis" and getattr(scope, feature) is not True:
+            raise GrantRefused(
+                403, "authorization_scope_mismatch", "当前授权范围不包含请求能力"
+            )
+        return {
+            "mode": "grant",
+            "grant_id": grant["grant_id"],
+            "policy": grant["policy"],
+            "max_budget_micros": grant["max_budget_micros"],
+            "scope": scope.as_dict(),
+            "job_id": job_id,
+            "owner_id": job["owner_id"],
+        }
+    if not settings.mobile_single_job_gate_enabled:
+        return {"mode": "disabled", "job_id": job_id}
+    try:
+        legacy = c.execute(
+            "SELECT * FROM mobile_g4b_authorization WHERE id=1"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise _gate_unavailable() from exc
+    if (
+        legacy is not None
+        and legacy["policy"] == LEGACY_POLICY
+        and legacy["state"] == "consumed"
+        and legacy["job_id"] == job_id
+        and legacy["owner_id"] == job["owner_id"]
+    ):
+        feature = _job_stage_feature(c, job_id, stage)
+        if feature == "highlight_reanalysis":
+            raise GrantRefused(
+                403, "authorization_scope_mismatch", "历史 v1 授权不包含该能力"
+            )
+        return {"mode": "legacy_v1", "job_id": job_id, "owner_id": job["owner_id"]}
+    if settings.mobile_authorization_policy == GRANT_POLICY:
+        raise _gate_unavailable("多批次授权任务缺少授权记录")
+    raise _gate_unavailable("任务授权记录缺失或状态不一致")
+
+
 def _event(
     c: sqlite3.Connection,
     grant_id: str,
@@ -304,28 +538,21 @@ def issue_grant(
     created_by: str,
     expires_ms: int,
     issue_key: str,
+    validity_ms: int | None = None,
     at_ms: int | None = None,
     restore_gate: bool | None = None,
 ) -> dict:
     now = now_ms() if at_ms is None else at_ms
-    scope.validate()
-    reference = _text(authorization_reference, 200, "授权依据")
-    actor = _text(created_by, 64, "操作人")
-    key = _issue_key(issue_key)
-    if type(max_budget_micros) is not int or not (
-        0 < max_budget_micros <= MAX_GRANT_BUDGET_MICROS
-    ):
-        raise GrantRefused(
-            422,
-            "grant_budget_invalid",
-            "单次授权预算上限必须在 0 与全局 ¥5 硬上限之间",
-        )
-    if (
-        type(expires_ms) is not int
-        or expires_ms <= now
-        or expires_ms - now > MAX_GRANT_TTL_MS
-    ):
-        raise GrantRefused(422, "grant_expiry_invalid", "授权有效期不合法")
+    reference, actor, key, validity_ms, request_digest = _prepare_issue_request(
+        scope=scope,
+        authorization_reference=authorization_reference,
+        max_budget_micros=max_budget_micros,
+        created_by=created_by,
+        expires_ms=expires_ms,
+        validity_ms=validity_ms,
+        issue_key=issue_key,
+        now=now,
+    )
     gate_active = (
         restore_gate_active(settings) if restore_gate is None else bool(restore_gate)
     )
@@ -335,17 +562,22 @@ def issue_grant(
             "restore_safety_gate",
             "恢复安全门禁生效：禁止发放新授权，等待人工对账",
         )
-    payload = {
-        "scope": scope.as_dict(),
-        "authorization_reference": reference,
-        "max_budget_micros": max_budget_micros,
-        "created_by": actor,
-    }
-    request_digest = _digest(payload)
     try:
         with closing(database.connect()) as c, c:
             c.execute("BEGIN IMMEDIATE")
             _schema_ready(c)
+            existing = c.execute(
+                "SELECT * FROM mobile_authorization_grants WHERE issue_key=?", (key,)
+            ).fetchone()
+            if existing is not None:
+                if existing["request_digest"] != request_digest:
+                    raise GrantRefused(
+                        409, "issue_key_conflict", "幂等键已用于不同的授权内容"
+                    )
+                _check_row(existing)
+                result = _grant_dict(existing, now)
+                result["created"] = False
+                return result
             failure = budget.submission_gate(c, settings)
             if failure == "budget_unknown_present":
                 raise GrantRefused(
@@ -364,18 +596,19 @@ def issue_grant(
                     "grant_budget_exceeds_ledger",
                     "单次授权预算上限超过权威预算账本限额",
                 )
-            existing = c.execute(
-                "SELECT * FROM mobile_authorization_grants WHERE issue_key=?", (key,)
-            ).fetchone()
-            if existing is not None:
-                if existing["request_digest"] != request_digest:
-                    raise GrantRefused(
-                        409, "issue_key_conflict", "幂等键已用于不同的授权内容"
-                    )
-                _check_row(existing)
-                result = _grant_dict(existing, now)
-                result["created"] = False
-                return result
+            blockers = _single_job_blockers(c)
+            if "active_job" in blockers or "active_worker_lease" in blockers:
+                raise GrantRefused(
+                    409,
+                    "active_job_in_progress",
+                    "存在未完成的分析任务或 Worker lease，禁止发放新授权",
+                )
+            if "unsettled_budget_calls" in blockers:
+                raise GrantRefused(
+                    409,
+                    "budget_calls_unsettled",
+                    "存在未结算的付费调用或预算预占，禁止发放新授权",
+                )
             stale = c.execute(
                 "SELECT grant_id FROM mobile_authorization_grants "
                 "WHERE state='available' AND expires_ms<=?",
@@ -434,8 +667,8 @@ def issue_grant(
                 "issued",
                 actor,
                 f"policy={GRANT_POLICY} scope={scope.encode()} "
-                f"max_budget_micros={max_budget_micros} expires_ms={expires_ms} "
-                f"reference={reference}",
+                f"max_budget_micros={max_budget_micros} expiry_ms={validity_ms} "
+                f"expires_ms={expires_ms} reference={reference}",
                 now,
             )
             row = c.execute(
@@ -447,6 +680,196 @@ def issue_grant(
             return result
     except sqlite3.Error as exc:
         raise _gate_unavailable("授权存储不可用") from exc
+
+
+def preflight_issue(
+    database: Database,
+    settings,
+    *,
+    scope: GrantScope,
+    authorization_reference: str,
+    max_budget_micros: int,
+    created_by: str,
+    expires_ms: int,
+    issue_key: str,
+    validity_ms: int | None = None,
+    at_ms: int | None = None,
+    restore_gate: bool | None = None,
+) -> dict:
+    """Read-only operator dry-run with the same validation semantics as issue_grant."""
+    now = now_ms() if at_ms is None else at_ms
+    reference, actor, key, validity_ms, request_digest = _prepare_issue_request(
+        scope=scope,
+        authorization_reference=authorization_reference,
+        max_budget_micros=max_budget_micros,
+        created_by=created_by,
+        expires_ms=expires_ms,
+        validity_ms=validity_ms,
+        issue_key=issue_key,
+        now=now,
+    )
+    gate_active = (
+        restore_gate_active(settings) if restore_gate is None else bool(restore_gate)
+    )
+    checks: dict = {"scope_valid": True}
+    blocking: list[str] = []
+    existing_grant_id = None
+    checks["authorization_policy"] = (
+        settings.mobile_authorization_policy == GRANT_POLICY
+    )
+    if not checks["authorization_policy"]:
+        blocking.append("policy_mismatch")
+    checks["restore_safety_gate_inactive"] = not gate_active
+    if gate_active:
+        blocking.append("restore_safety_gate")
+    path = Path(database.path)
+    if not path.is_file():
+        checks["database_accessible"] = False
+        blocking.append("database_missing")
+    else:
+        connection = None
+        try:
+            connection = sqlite3.connect(
+                path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=5,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 5000")
+
+            def has_table(name: str) -> bool:
+                return bool(
+                    connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (name,),
+                    ).fetchone()
+                )
+
+            checks["database_accessible"] = True
+            migration_ready = False
+            if (
+                has_table("schema_migrations")
+                and has_table("mobile_authorization_grants")
+                and has_table("mobile_authorization_events")
+            ):
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(mobile_authorization_grants)"
+                    )
+                }
+                migration_ready = GRANT_COLUMNS.issubset(columns) and bool(
+                    connection.execute(
+                        "SELECT 1 FROM schema_migrations WHERE version=?",
+                        (GRANT_MIGRATION,),
+                    ).fetchone()
+                )
+            checks["migration_applied"] = migration_ready
+            if not migration_ready:
+                blocking.append("migration_incomplete")
+            try:
+                blockers = _single_job_blockers(connection)
+            except GrantRefused:
+                blockers = ["active_job_in_progress"]
+                checks["database_consistent"] = False
+                blocking.append("authorization_gate_unavailable")
+            checks["no_active_jobs"] = "active_job" not in blockers
+            checks["no_active_worker_lease"] = "active_worker_lease" not in blockers
+            checks["no_unsettled_calls_or_reservations"] = (
+                "unsettled_budget_calls" not in blockers
+            )
+            if "active_job" in blockers or "active_worker_lease" in blockers:
+                blocking.append("active_job_in_progress")
+            if "unsettled_budget_calls" in blockers:
+                blocking.append("budget_calls_unsettled")
+            checks["no_available_grant"] = True
+            if has_table("mobile_authorization_grants"):
+                existing = None
+                if migration_ready:
+                    existing = connection.execute(
+                        "SELECT * FROM mobile_authorization_grants WHERE issue_key=?",
+                        (key,),
+                    ).fetchone()
+                if existing is not None:
+                    if existing["request_digest"] == request_digest:
+                        checks["idempotency"] = "same_request_exists"
+                        existing_grant_id = existing["grant_id"]
+                    else:
+                        checks["idempotency"] = "conflict"
+                        blocking.append("issue_key_conflict")
+                else:
+                    checks["idempotency"] = "new"
+                available = connection.execute(
+                    "SELECT grant_id FROM mobile_authorization_grants "
+                    "WHERE state='available' AND expires_ms>?",
+                    (now,),
+                ).fetchone()
+                if available is not None:
+                    checks["no_available_grant"] = False
+                    blocking.append("authorization_already_available")
+            else:
+                checks["idempotency"] = "unknown"
+            if has_table("mobile_budget"):
+                ledger = connection.execute(
+                    "SELECT * FROM mobile_budget WHERE id=1"
+                ).fetchone()
+                checks["budget_ledger_present"] = ledger is not None
+                failure = budget.submission_gate(connection, settings)
+                if failure == "budget_unknown_present":
+                    checks["budget_guard_ok"] = True
+                    checks["no_unknown_costs"] = False
+                    blocking.append("budget_unknown_present")
+                elif failure is not None:
+                    checks["budget_guard_ok"] = False
+                    checks["no_unknown_costs"] = (
+                        ledger is None or ledger["unknown_micros"] == 0
+                    )
+                    blocking.append(failure)
+                else:
+                    checks["budget_guard_ok"] = True
+                    checks["no_unknown_costs"] = True
+                if ledger is None:
+                    blocking.append("budget_guard_unavailable")
+                    checks["ledger_limit_covers_grant"] = False
+                else:
+                    checks["ledger_limit_covers_grant"] = (
+                        max_budget_micros
+                        <= min(ledger["limit_micros"], MAX_GRANT_BUDGET_MICROS)
+                    )
+                    if not checks["ledger_limit_covers_grant"]:
+                        blocking.append("grant_budget_exceeds_ledger")
+            else:
+                checks["budget_ledger_present"] = False
+                checks["budget_guard_ok"] = False
+                checks["no_unknown_costs"] = False
+                checks["ledger_limit_covers_grant"] = False
+                blocking.append("budget_guard_unavailable")
+        except sqlite3.Error:
+            checks["database_accessible"] = False
+            blocking.append("database_unavailable")
+        finally:
+            if connection is not None:
+                connection.close()
+    blocking = sorted(set(blocking))
+    return {
+        "dry_run": True,
+        "action": "issue",
+        "ok": not blocking,
+        "database_path": str(database.path),
+        "scope": scope.as_dict(),
+        "max_budget_micros": max_budget_micros,
+        "authorization_reference": reference,
+        "operator": actor,
+        "validity_ms": validity_ms,
+        "expires_ms": expires_ms,
+        "idempotency_key": key,
+        "checks": checks,
+        "blocking": blocking,
+        "existing_grant_id": existing_grant_id,
+        "note": "pass --confirm to create the grant"
+        if not blocking
+        else "resolve blocking checks before confirming",
+    }
 
 
 def revoke_grant(
@@ -524,6 +947,15 @@ def consume_grant(
         )
     if failure is not None:
         raise GrantRefused(503, "budget_guard_unavailable", "预算账本状态异常")
+    blockers = _single_job_blockers(c)
+    if "unsettled_budget_calls" in blockers:
+        raise GrantRefused(
+            409, "budget_calls_unsettled", "存在未结算的付费调用，暂停接受新任务"
+        )
+    if "active_job" in blockers or "active_worker_lease" in blockers:
+        raise GrantRefused(
+            409, "one_job_limit_reached", "存在未完成的分析任务，仅允许一个分析任务"
+        )
     try:
         rows = c.execute(
             "SELECT * FROM mobile_authorization_grants ORDER BY generation"

@@ -8,13 +8,16 @@ reserved amount frozen; they are never released automatically.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from decimal import ROUND_CEILING, Decimal
 
+from ..config import MAX_MOBILE_BUDGET_CNY, MOBILE_GRANT_POLICY, MOBILE_LEGACY_POLICY
 from .schemas import MAX_MS
 
 MICROS_PER_CNY = Decimal(1_000_000)
+MAX_SINGLE_TASK_MICROS = int(MAX_MOBILE_BUDGET_CNY * 1_000_000)
 # Role markers, JSON request envelope and response schema overhead are not in the
 # prompt strings passed in, so add a fixed byte allowance. Tokens never exceed UTF-8
 # bytes for the prompt text, so byte length is a conservative prompt-token bound.
@@ -149,33 +152,100 @@ def _check_integrity(c, row, settings=None, require_ok: bool = True):
     return row
 
 
-def _grant_budget_cap(c, job_id: str, ledger) -> int | None:
-    """Single-task cap from the task's consumed authorization grant, if any."""
+def _budget_stage_feature(stage: str | None) -> str | None:
+    if stage in (None, "asr", "summary", "transcribing", "normalizing", "summarizing"):
+        return "analysis"
+    if stage in ("highlight", "highlighting"):
+        return "highlights"
+    return None
+
+
+def _grant_budget_cap(
+    c,
+    job_id: str,
+    ledger,
+    *,
+    settings=None,
+    stage: str | None = None,
+) -> int | None:
+    """Resolve and validate the single-task authorization budget cap.
+
+    In multi-grant mode a missing or abnormal grant never silently falls back to
+    the historical cumulative ledger path.
+    """
     try:
         present = c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='mobile_authorization_grants'"
         ).fetchone()
-        if not present:
-            return None
-        row = c.execute(
-            "SELECT state,max_budget_micros FROM mobile_authorization_grants "
-            "WHERE job_id=?",
-            (job_id,),
+        grant = None
+        if present:
+            grant = c.execute(
+                "SELECT * FROM mobile_authorization_grants WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        legacy = None
+        legacy_present = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='mobile_g4b_authorization'"
+        ).fetchone()
+        if legacy_present:
+            legacy = c.execute(
+                "SELECT * FROM mobile_g4b_authorization WHERE id=1"
+            ).fetchone()
+        job = c.execute(
+            "SELECT owner_id FROM mobile_jobs WHERE id=?", (job_id,)
         ).fetchone()
     except sqlite3.Error:
         _fail("budget_guard_unavailable")
-    if row is None:
-        return None
-    cap = row["max_budget_micros"]
-    if (
-        row["state"] != "consumed"
-        or type(cap) is not int
-        or cap <= 0
-        or cap > ledger["limit_micros"]
-    ):
-        _fail("budget_guard_unavailable")
-    return cap
+    enforce_v2 = bool(
+        settings is not None
+        and settings.mobile_single_job_gate_enabled
+        and settings.mobile_authorization_policy == MOBILE_GRANT_POLICY
+    )
+    if grant is not None:
+        cap = grant["max_budget_micros"]
+        if (
+            grant["policy"] not in (MOBILE_LEGACY_POLICY, MOBILE_GRANT_POLICY)
+            or grant["state"] != "consumed"
+            or type(cap) is not int
+            or not 0 < cap <= MAX_SINGLE_TASK_MICROS
+            or cap > ledger["limit_micros"]
+            or job is None
+            or grant["owner_id"] != job["owner_id"]
+        ):
+            _fail("authorization_gate_unavailable")
+        try:
+            scope = json.loads(grant["authorized_scope_json"])
+        except (TypeError, ValueError):
+            _fail("authorization_gate_unavailable")
+        if (
+            not isinstance(scope, dict)
+            or set(scope) != {"analysis", "highlight_reanalysis", "highlights"}
+            or any(type(value) is not bool for value in scope.values())
+            or scope.get("analysis") is not True
+            or (scope.get("highlight_reanalysis") and not scope.get("highlights"))
+        ):
+            _fail("authorization_gate_unavailable")
+        feature = _budget_stage_feature(stage)
+        if feature is None or scope.get(feature) is not True:
+            _fail("authorization_scope_mismatch")
+        return cap
+    if enforce_v2:
+        if (
+            legacy is not None
+            and legacy["policy"] == MOBILE_LEGACY_POLICY
+            and legacy["state"] == "consumed"
+            and legacy["job_id"] == job_id
+            and job is not None
+            and legacy["owner_id"] == job["owner_id"]
+        ):
+            feature = _budget_stage_feature(stage)
+            if feature in (None, "highlight_reanalysis"):
+                _fail("authorization_scope_mismatch")
+            return min(ledger["limit_micros"], MAX_SINGLE_TASK_MICROS)
+        _fail("authorization_gate_unavailable")
+    return None
 
 
 def _job_committed(c, job_id: str, exclude_call_id: int | None = None) -> int:
@@ -256,7 +326,7 @@ def reserve(
             "SELECT 1 FROM mobile_budget_calls WHERE call_key = ?", (call_key,)
         ).fetchone():
             _fail("budget_duplicate_call")
-        cap = _grant_budget_cap(c, job_id, row)
+        cap = _grant_budget_cap(c, job_id, row, settings=settings, stage=stage)
         if cap is not None:
             # Granted jobs enforce the single-task grant cap, not cumulative spend.
             if _job_committed(c, job_id) + cost_micros > cap:
@@ -293,7 +363,13 @@ def reserve(
         _fail("budget_guard_unavailable")
 
 
-def settle_key(c, call_key: str, actual_micros: int, now: int) -> None:
+def settle_key(
+    c,
+    call_key: str,
+    actual_micros: int,
+    now: int,
+    settings=None,
+) -> None:
     """Charge the provider's actual/known cost and release unused reservation."""
     if type(actual_micros) is not int or actual_micros < 0:
         _fail("budget_guard_unavailable")
@@ -305,7 +381,14 @@ def settle_key(c, call_key: str, actual_micros: int, now: int) -> None:
             _fail("budget_guard_unavailable")
         if call["state"] != "calling":
             # Idempotent for replay; an already frozen unknown stays frozen.
-            _check_integrity(c, _budget_row(c), require_ok=False)
+            row = _check_integrity(c, _budget_row(c), require_ok=False)
+            _grant_budget_cap(
+                c,
+                call["job_id"],
+                row,
+                settings=settings,
+                stage=call["stage"],
+            )
             return
         row = _check_integrity(c, _budget_row(c), require_ok=False)
         reserved = call["reserved_micros"]
@@ -313,7 +396,13 @@ def settle_key(c, call_key: str, actual_micros: int, now: int) -> None:
         new_reserved = row["reserved_micros"] - reserved
         if new_reserved < 0:
             _fail("budget_guard_unavailable")
-        cap = _grant_budget_cap(c, call["job_id"], row)
+        cap = _grant_budget_cap(
+            c,
+            call["job_id"],
+            row,
+            settings=settings,
+            stage=call["stage"],
+        )
         if cap is not None:
             job_after = (
                 _job_committed(c, call["job_id"], exclude_call_id=call["id"])

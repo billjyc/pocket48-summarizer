@@ -1,0 +1,22 @@
+# Full G4-B multi-batch authorization regression suite executed by GitHub Actions.
+# Covers authorization lifecycle, single-job gate, single-task budget, paid-call
+# safety, Worker execution/recovery, migrations, API creation/idempotency,
+# backup/restore, upgrade/rollback compatibility and admin CLI.
+tests/test_mobile_authorization_grants.py
+tests/test_mobile_one_job_gate.py
+tests/test_mobile_budget.py
+tests/test_paid_call_safety.py
+tests/test_mobile_worker_cli.py
+tests/test_mobile.py
+tests/test_mobile_asr.py
+tests/test_mobile_summary.py
+tests/test_mobile_highlights.py
+tests/test_mobile_integration_profile.py
+tests/test_mobile_preflight_wal.py
+tests/test_db.py
+tests/test_test_isolation.py
+tests/test_review_fix_restore.py
+tests/test_rollback_ops.py
+tests/test_backup_restore.py
+tests/test_review_fix_mobile_ops.py
+tests/test_ops_monitor.py

@@ -29,6 +29,7 @@ from pocket48_summarizer.mobile.authorization import (
     grant_status,
     issue_grant,
     now_ms,
+    preflight_issue,
     revoke_grant,
 )
 
@@ -94,24 +95,24 @@ def main(argv=None) -> int:
             hours = args.expires_in_hours
             if hours <= 0 or hours * 3_600_000 > MAX_GRANT_TTL_MS:
                 raise GrantRefused(422, "grant_expiry_invalid", "授权有效期不合法")
+            validity_ms = int(hours * 3_600_000)
             at = now_ms()
-            expires_ms = at + int(hours * 3_600_000)
+            expires_ms = at + validity_ms
             if not args.confirm:
-                _print(
-                    {
-                        "dry_run": True,
-                        "action": "issue",
-                        "database_path": str(settings.database_path),
-                        "scope": scope.as_dict(),
-                        "max_budget_micros": max_budget_micros,
-                        "authorization_reference": args.authorization_reference,
-                        "operator": args.operator,
-                        "expires_ms": expires_ms,
-                        "idempotency_key": args.idempotency_key,
-                        "note": "pass --confirm to create the grant",
-                    }
+                result = preflight_issue(
+                    database,
+                    settings,
+                    scope=scope,
+                    authorization_reference=args.authorization_reference,
+                    max_budget_micros=max_budget_micros,
+                    created_by=args.operator,
+                    expires_ms=expires_ms,
+                    issue_key=args.idempotency_key,
+                    validity_ms=validity_ms,
+                    at_ms=at,
                 )
-                return 0
+                _print(result)
+                return 0 if result["ok"] else 2
             result = issue_grant(
                 database,
                 settings,
@@ -121,6 +122,7 @@ def main(argv=None) -> int:
                 created_by=args.operator,
                 expires_ms=expires_ms,
                 issue_key=args.idempotency_key,
+                validity_ms=validity_ms,
                 at_ms=at,
             )
             _print(result)

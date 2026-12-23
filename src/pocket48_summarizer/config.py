@@ -22,6 +22,8 @@ from .errors import ConfigurationError
 VOICE_MONITOR_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # Hard ceiling for the single-task mobile CNY budget (never above ¥5).
 MAX_MOBILE_BUDGET_CNY = 5.0
+MOBILE_LEGACY_POLICY = "g4b-one-job-v1"
+MOBILE_GRANT_POLICY = "g4b-multi-grant-v2"
 
 
 def parse_trusted_proxy_networks(
@@ -151,8 +153,8 @@ class Settings(BaseSettings):
     # migration-044 singleton row untouched; multi-grant uses the audited,
     # per-batch mobile_authorization_grants table (migration 046).
     mobile_authorization_policy: Literal[
-        "g4b-one-job-v1", "g4b-multi-grant-v2"
-    ] = "g4b-one-job-v1"
+        MOBILE_LEGACY_POLICY, MOBILE_GRANT_POLICY
+    ] = MOBILE_LEGACY_POLICY
     mobile_analysis_enabled: bool = False
     mobile_highlights_enabled: bool = False
     mobile_highlight_reanalysis_enabled: bool = False

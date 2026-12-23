@@ -59,13 +59,16 @@
 
 状态机：`available -> consumed`（与任务创建同事务、不可逆）、`available -> revoked`（管理员撤销，不可逆）、`available -> expired`（过期，不可逆；由新批次发放或有效状态判断体现）。
 
-- **发放**：仅通过 `scripts/mobile_authorize.py issue --confirm`。校验操作人、授权依据、范围（`analysis` 必选，`highlight_reanalysis` 需先包含 `highlights`）、`max_budget_micros`（`0 < x <= ¥5` 且 `<=` 权威账本 `limit_micros`）、有效期（`>0` 且 `<=366 天`）、幂等键（重复同键同内容返回原批次，不同内容拒绝）；`restore-safety-gate` 生效、账本异常或 `unknown_micros>0` 一律拒绝；同一时刻仅允许一个可用批次；过期旧批次在发放新批次时转为 `expired` 并写审计事件。
-- **消费**：`POST /api/mobile/v1/analysis-jobs` 在 `BEGIN IMMEDIATE` 事务内：幂等重放校验；校验上传/音频；`consume_grant()` 校验迁移就绪、恢复门禁、预算门禁、唯一可用批次、generation 为最新、未过期、请求范围（`options.highlights`）被授权范围覆盖；条件更新为 `consumed` 并写 `consumed` 事件；随后执行队列限制并插入 Job/绑定上传/幂等记录。任一步失败事务整体回滚，授权恢复可用。
-- **重放**：相同 `Idempotency-Key` + 同 payload 返回原 Job，并校验 grant 确为同一 Job、owner 一致且 Job 存在；不同 payload 仍为 `409 idempotency_conflict`。
+- **发放（FIX-01/FIX-05）**：仅通过 `scripts/mobile_authorize.py issue --confirm`。校验操作人、授权依据、范围（`analysis` 必选，`highlight_reanalysis` 需先包含 `highlights`）、`max_budget_micros`（`0 < x <= ¥5` 且 `<=` 权威账本 `limit_micros`）、有效期（`>0` 且 `<=366 天`）、幂等键（同幂等键 + 相同请求参数含 `validity_ms` 返回原批次且不延长有效期；不同范围/预算/依据/有效期均明确冲突）；`restore-safety-gate` 生效、账本异常或 `unknown_micros>0` 一律拒绝；同一时刻仅允许一个可用批次；存在未完成任务、有效 Worker lease、未释放预算预占或 `calling` 调用时禁止发放新批次；过期旧批次在发放新批次时转为 `expired` 并写审计事件。签发在 `BEGIN IMMEDIATE` 写事务内重新校验全部关键条件。
+- **消费（FIX-01）**：`POST /api/mobile/v1/analysis-jobs` 在 `BEGIN IMMEDIATE` 事务内：幂等重放校验（保留已消费历史任务的幂等重放）；校验上传/音频；`consume_grant()` 校验迁移就绪、恢复门禁、预算门禁、不存在未完成任务/Worker lease/未结算付费调用、唯一可用批次、generation 为最新、未过期、请求范围（`options.highlights`）被授权范围覆盖；条件更新为 `consumed` 并写 `consumed` 事件；随后执行队列限制并插入 Job/绑定上传/幂等记录。任一步失败事务整体回滚，授权恢复可用。
+- **重放（FIX-01/FIX-06）**：相同 `Idempotency-Key` + 同 payload 返回原 Job，并校验 grant 确为同一 Job、owner 一致且 Job 存在；v1 历史任务/迁移后消费任务均可重放；不同 payload 仍为 `409 idempotency_conflict`。
 - **撤销**：仅 `available` 且未过期批次可撤销；同操作人同原因重复撤销幂等返回；已消费/已过期/其他撤销请求拒绝。
-- **过期**：`expires_ms <= now` 的可用批次拒绝提交（`409 authorization_expired`），状态查询展示 `effective_state='expired'`；新批次发放时持久化 `expired`。
-- **范围**：范围 JSON 固定三键布尔值；`highlight_reanalysis` 接口在开启多批次门禁时额外校验任务关联批次范围包含该能力。
-- **单次预算**：已关联多批次授权任务的预算预留/结算，按该任务所有 `mobile_budget_calls`（`calling/unknown` 的 reserved 与 `settled` 的 actual）合计对照 `max_budget_micros` 校验，不按历史任务累计 `spent_micros` 扣减；未关联多批次授权的历史任务保持原累计账本行为兼容。
+- **过期**：`expires_ms <= now` 的可用批次拒绝提交（`409 authorization_expired`），状态查询展示 `effective_state='expired'`；新批次发放时持久化 `expired`。已合法消费授权的下发有效期只约束领取，不因任务执行时间较长而拒绝 Worker 恢复或续跑。
+- **范围**：范围 JSON 固定三键布尔值；`highlight_reanalysis` 接口在开启多批次门禁时额外校验任务关联批次范围包含该能力；Worker 按阶段复核范围（`highlighting` 需 `highlights`，重分析需 `highlight_reanalysis`）。
+- **单次预算（FIX-02）**：所有付费路径（ASR/LLM 摘要/高光/失败重试/Worker 恢复）通过 `budget.reserve` / `budget.settle_key` 的统一预算门禁。多批次任务按该任务所有 `mobile_budget_calls`（`calling`/`unknown` 的 reserved 与 `settled` 的 actual）合计对照授权 `max_budget_micros <= ¥5` 校验，创建新调用、不同 call_key、重试、Worker 重启均不重置额度；供应商实际结算金额如实记录，超过预留或导致任务合计超限会置 `guard_state='fail_closed'`；历史 v1 任务仅在明确匹配旧授权记录时走兼容路径，异常 v2 任务缺失/损坏授权时 fail closed，不静默退回旧的累计预算路径。
+- **Worker 复核（FIX-02）**：Worker claim（含 lease 过期重领）、真实付费调用前、失败重试与重启恢复均在事务/执行边界校验任务关联授权存在、合法消费、job/owner 一致、策略与预算合法（≤¥5）、范围允许当前阶段、恢复安全门禁未生效、迁移完整；缺失或异常直接拒绝付费调用。
+- **CLI 预检（FIX-05）**：dry-run 使用只读 SQLite 连接检查数据库可访问性、迁移状态、授权策略、恢复安全门禁、未完成任务、可用授权、未结算调用、未知费用、授权范围与单次 ¥5 上限、预算账本完整性，不写授权/账本/事件；正式执行在写事务内重新校验。
+- **迁移兼容（FIX-06）**：v1 consumed 升级回填为 generation 1；v1 available 迁移后不产生免费 v2 授权，继续由 v1 合法消费时写入对应 v1 grant；v1→v2 切换后历史任务重放/新批次发放保持可追溯；迁移脚本可重复执行且中断回滚后可安全重试。
 - **查询/审计**：`scripts/mobile_authorize.py status`（只读）输出旧授权行、全部批次、有效状态与全部审计事件。
 
 ## 4. 安全威胁分析与 Fail-Closed 设计
@@ -80,8 +83,10 @@
 | 恢复安全门禁 | API、Worker、发放授权均检查 `restore-safety-gate.json`；门禁存在拒绝新任务与新授权 |
 | 预算账本异常/未知费用 | 创建与发放前校验账本一致性、币种、`pricing_version`、额度与配置、`guard_state='ok'`、`unknown_micros==0`；未知费用不会当零费用，且阻止新授权/新任务 |
 | 单次超预算 | 沿用 `mobile_budget` 账本与 `mobile_budget_calls` 预留/结算/冻结机制；多批次任务按自身授权 `max_budget_micros <= ¥5` 校验单次任务合计，超限拒绝 `budget_exceeded`；结算超限或实际大于预留触发 `fail_closed`；继承历史任务保留原累计校验 |
+| 未完成任务/lease 期间发放或创建第二任务 | 发放与消费均在 `BEGIN IMMEDIATE` 事务内检查活跃任务、`mobile_slots`/lease、未结算 `calling` 调用与预算预占；拒绝 `active_job_in_progress`/`budget_calls_unsettled`/`one_job_limit_reached` |
+| Worker 静默降级 | 多批次任务在 Worker claim、真实付费前最终检查及所有预算路径强制校验授权；无授权或异常不退回旧累计路径，异常拒绝付费；仅显式匹配历史 v1 记录允许兼容 |
 | Worker 安全 | 保留独立 Worker、单实例文件锁、`mobile_slots` lease/epoch/恢复、claim/finish 与预算冻结逻辑，未改变 API/Worker 架构或 healthz 语义 |
-| 恢复/备份绕过 | 恢复安全门禁持久化在数据库外；`requires_reconciliation` 增加新授权表；`ops_restore` 校验新表一致性并把授权批次变更纳入阻塞差异 |
+| 恢复/备份绕过 | 恢复安全门禁持久化在数据库外；`requires_reconciliation` 增加新授权表；`ops_restore` 校验新表全部关键字段、consumed 与 job/owner/用户一致性、审计事件完整性，并在差异审计中覆盖授权批次新增/删除/状态/关键字段变化与事件变化 |
 
 ## 5. 修改文件清单
 
@@ -90,40 +95,34 @@
 - 新增 `scripts/mobile_authorize.py`
 - 新增 `tests/test_mobile_authorization_grants.py`
 - 新增 `docs/management/g4b-multi-batch-authorization/IMPLEMENTATION-AND-OPERATIONS.md`
-- 修改 `src/pocket48_summarizer/mobile/repository.py`（策略路由、消费/重放/范围校验）
-- 修改 `src/pocket48_summarizer/mobile/budget.py`（提交前 fail-closed 账本门禁、多批次单次任务预算上限预留/结算）
+- 修改 `src/pocket48_summarizer/mobile/repository.py`（策略路由、消费/重放/范围校验、v1 消费写入 grant）
+- 修改 `src/pocket48_summarizer/mobile/worker.py`（claim/恢复/真实付费前授权复核与 fail closed）
+- 修改 `src/pocket48_summarizer/mobile/budget.py`（提交前 fail-closed 账本门禁、多批次单次任务预算上限预留/结算统一门禁、v2 无授权 fail closed）
+- 修改 `src/pocket48_summarizer/mobile/analysis.py`、`summary.py`、`highlights/scan.py`（结算路径传入 settings 以执行统一授权预算校验）
 - 修改 `src/pocket48_summarizer/mobile/api.py`（注入 settings、重分析范围校验）
 - 修改 `src/pocket48_summarizer/mobile/safety_gate.py`（对账清单增加新授权表）
-- 修改 `src/pocket48_summarizer/config.py`（保持 `MOBILE_BUDGET_CNY` ¥5 硬上限、新增 `MOBILE_AUTHORIZATION_POLICY`）
-- 修改 `scripts/ops_restore.py`（新授权表备份校验与差异审计、阻塞判定）
-- 修改 `deploy/README.md`、`deploy/mobile-integration.env.example`、`.github/workflows/ci.yml`、`.github/ci/smoke-tests.txt`
+- 修改 `src/pocket48_summarizer/config.py`（保持 `MOBILE_BUDGET_CNY` ¥5 硬上限、新增授权策略常量）
+- 修改 `scripts/ops_restore.py`（新授权表全字段/审计事件备份校验、差异审计与阻塞判定）
+- 修改 `scripts/rollback_mobile_release.py`（Migration 046 不可回退提示与故障隔离指引）
+- 修改 `src/pocket48_summarizer/ops_monitor.py`（多批次策略下不把累计费用与单任务额度比值误报为累计预算告警）
+- 修改 `scripts/mobile_authorize.py`（只读预检 dry-run、稳定幂等有效期语义）
+- 修改 `deploy/README.md`、`deploy/mobile-integration.env.example`、`.github/workflows/ci.yml`、`.github/ci/smoke-tests.txt`、`.github/ci/g4b-authorization-tests.txt`
 - 修改迁移相关既有测试断言（迁移总数 45→46）：`tests/test_db.py`、`tests/test_test_isolation.py`、`tests/test_mobile_worker_cli.py`、`tests/test_rollback_ops.py`、`tests/test_backup_restore.py`
+- 修改/新增回归测试：`tests/test_mobile_authorization_grants.py`、`tests/test_review_fix_mobile_ops.py`
 
 ## 6. 自动化测试结果
 
 测试不发起任何真实外部付费调用（使用 Fake Store / Fake Adapter）。
 
-执行命令：
+执行命令（与 GitHub Actions 的 G4-B 回归步骤一致，文件清单见 `.github/ci/g4b-authorization-tests.txt`）：
 
 ```sh
-.venv/bin/python -m pytest -q -p no:warnings \
-  tests/test_mobile_authorization_grants.py \
-  tests/test_mobile_one_job_gate.py \
-  tests/test_mobile_budget.py \
-  tests/test_db.py \
-  tests/test_test_isolation.py \
-  tests/test_mobile.py \
-  tests/test_mobile_integration_profile.py \
-  tests/test_mobile_preflight_wal.py \
-  tests/test_review_fix_mobile_ops.py \
-  tests/test_mobile_worker_cli.py \
-  tests/test_review_fix_restore.py \
-  tests/test_rollback_ops.py \
-  tests/test_backup_restore.py \
-  tests/test_paid_call_safety.py
+bash -c 'mapfile -t tests < <(grep -v "^[[:space:]]*#" .github/ci/g4b-authorization-tests.txt | sed "/^[[:space:]]*$/d"); .venv/bin/python -m pytest -q "${tests[@]}"'
 ```
 
-结果：**281 passed, 1 skipped**（跳过项为需要 root 与真实 `pocket48` 系统账号的隔离恢复演练用例）。其中新增 `tests/test_mobile_authorization_grants.py` 为 **26 passed**，覆盖单次 ¥5 预算上限、历史累计支出不阻断已授权单次任务、超单次上限拒绝、账本异常/未知费用 fail closed。
+本地结果：**971 passed, 10 skipped**（约 3 分钟；跳过项为需要 root/系统账号的既有用例）。其中 `tests/test_mobile_authorization_grants.py` 为 **42 passed**，覆盖 FIX-01～FIX-06 全部新增场景：并发发放/创建、活跃任务与 lease 阻塞、未结算阻塞后结算续期、单任务累计 5 元、并发预留、重试/重启不重置、累计超 ¥5/¥20 仍可运行、Worker 授权缺失/篡改/越权/迁移缺失、授权过期后长期执行、CLI 只读预检与幂等冲突、迁移重复/中断恢复、v1 available→v2 切换、恢复审计字段/事件/账本差异与 pre-046 回滚拒绝。
+
+GitHub Actions 实际运行结果、commit SHA、Run ID、测试数量、warnings 与耗时以 PR #19 的 CI 运行记录及最终验收报告为准。
 
 覆盖矩阵：
 
@@ -171,11 +170,13 @@
 6. 启动 API 与 Worker，核验 `/healthz`、`worker_enabled=false`、独立 Worker 心跳/ready；再运行 `mobile_authorize.py status` 与只读账本检查。注意：`mobile_prod_preflight.py` 的付费门禁基线检查会因本次已授权开启 `MOBILE_ANALYSIS_ENABLED/MOBILE_HIGHLIGHTS_ENABLED` 而报告 `paid_gate_enabled:*`（这是该脚本面向关闭基线的预期结果）；本次授权窗口内以 `/healthz`、服务状态、Worker 心跳、账本核验与授权 `status` 作为放行证据，窗口结束必须恢复关闭。
 7. 发放本次授权批次（先 dry-run 再 `--confirm`，见第 10 节）。
 
-### 回滚
+### 回滚与故障恢复（FIX-04）
 
-- 未发生新的付费调用前：停止 API/Worker；调用 CLI 撤销未消费批次（或直接切换回 legacy 策略，旧表仍为 consumed，fail closed）；恢复旧环境变量与旧 Release（无需修改预算额度）。
-- 已发生新付费调用/结算后：不得清空或重置账本；若新 Release 已部署，优先保持新 Release、关闭 `MOBILE_ANALYSIS_ENABLED`/`MOBILE_HIGHLIGHTS_ENABLED`、撤销未消费批次并停止 Worker，等待对账后再决定是否回滚；旧 Release 的预算上限同为 ¥5，但仍需确认账本 `guard_state='ok'` 且无未知费用。
-- 已触发 `restore-safety-gate.json` 时：保持付费功能关闭，按既有 Runbook 完成外部对账后显式移除门禁；新授权表与事件已纳入对账清单与恢复差异审计。
+- **不可回退到 pre-046 Release**：当前生产 Release `e41617bbb94b277c51d46e14433be738d9025600` 不含 Migration 046。应用迁移 046 后，`rollback_mobile_release.py` 会因数据库存在目标 Release 不认识的迁移而拒绝回滚（错误信息明确提示 Migration 046 不可回退）；这是正确保护，禁止删除 `schema_migrations` 046 记录、删除授权表/事件或关闭迁移兼容检查。
+- **安全降级/故障隔离（首选）**：保持包含 Migration 046 的当前或前向修复 Release 运行，停止付费调用：关闭 `MOBILE_ANALYSIS_ENABLED=false`、`MOBILE_HIGHLIGHTS_ENABLED=false`（`MOBILE_HIGHLIGHT_REANALYSIS_ENABLED=false`），停止或排空 Worker；通过 `scripts/mobile_authorize.py revoke --confirm` 撤销未消费批次；保留数据库、授权表、审计事件与历史账本不动。该路径已在隔离测试中验证回滚脚本拒绝后数据库哈希、门禁文件、账本与迁移记录均不变。
+- **前向恢复**：修复问题后部署新的 046-compatible Release；如外部付费状态未知或已触发 `restore-safety-gate.json`，必须保持付费关闭并按既有 Runbook 完成对账后显式移除门禁，禁止自动清除、禁止用旧备份覆盖并忽略已发生费用。
+- **仅当存在 046-compatible 旧版本时**才可应用回滚；当前没有该 Release 时明确不能安全回退至原 Release。
+- **Ops Tools 兼容性**：`backup_sqlite` 为整库在线备份，无需结构变更；`ops_restore` 已升级以校验/审计新授权表，恢复含 046 的数据库前应使用升级后的 Ops Tools Release；`rollback_mobile_release` 保持严格迁移兼容检查并增加 046 指引；`ops_monitor` 在 `g4b-multi-grant-v2` 下不再以累计 `spent/limit` 触发单任务额度告警；`mobile_preflight`/`ops_preflight` 现有活跃任务与预算检查仍适用，无需重做 RELEASE-03 运维建设。
 
 ## 10. 本次单次 ¥5 授权生产配置操作手册（未执行）
 
@@ -184,7 +185,7 @@
 在完成第 9 节步骤 1–6 后，由授权操作者在生产主机执行（引用、操作人、幂等键必须使用真实审批记录，不得留空）：
 
 ```sh
-# 1) dry-run（不写库）
+# 1) 只读预检 dry-run（不写库；检查迁移/策略/安全门禁/活跃任务/可用授权/未结算调用/未知费用/预算/范围）
 python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env issue \
   --scope analysis,highlights \
   --max-budget-cny 5 \
@@ -214,3 +215,22 @@ python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env statu
 - 每个批次最多成功创建一个 AI 分析任务，单次任务预算上限 ¥5；任务创建后该批次保持 `consumed`，失败/完成/取消/unknown 均不恢复；第二次提交（同或不同幂等键）被拒绝。
 - 若出现 `unknown_micros>0` 或 `guard_state!=ok`：立即停止新授权与新任务提交，完成对账前不得发放新批次。
 - 窗口结束后：关闭 `MOBILE_ANALYSIS_ENABLED`/`MOBILE_HIGHLIGHTS_ENABLED`（保持 `MOBILE_HIGHLIGHT_REANALYSIS_ENABLED=false`、`MOBILE_SINGLE_JOB_GATE_ENABLED=true`），撤销未消费批次并执行只读核验。
+
+## 11. PR #19 集中整改及验收矩阵
+
+| 整改编号 | 原问题 | 修复方案 | 修改文件 | 测试证据 | 结论 |
+| --- | --- | --- | --- | --- | --- |
+| FIX-01 | 单作业门禁只限制同时 available 数量，活跃任务/lease/未结算调用期间仍可能发放批次或创建第二任务 | `issue_grant`/`consume_grant` 在 `BEGIN IMMEDIATE` 事务内统一检查活跃 job、slot/lease、`calling` 调用与 `reserved_micros`；未完成或未结算时拒绝；终态并结算后允许下一批次；保留幂等重放 | `mobile/authorization.py`、`mobile/repository.py`、`tests/test_mobile_authorization_grants.py` | 并发发放、活跃任务/lease 阻塞、未结算阻塞后结算续期、并发创建、幂等重放测试 | 已关闭 |
+| FIX-02 | Worker 与部分预算路径可能在授权缺失/异常时退回旧逻辑 | Worker claim/lease 重领/真实付费前校验授权存在、已消费、job/owner/策略/范围/预算合法且≤¥5、恢复门禁；预算 `reserve`/`settle_key` 统一按单任务授权 cap 汇总 settled/reserved/unknown，v2 无授权/异常 fail closed，不静默降级；历史 v1 仅显式匹配兼容；实际费用超预留/超限如实入账并 fail_closed | `mobile/worker.py`、`mobile/budget.py`、`mobile/authorization.py`、`mobile/analysis.py`、`mobile/summary.py`、`mobile/highlights/scan.py` | Worker 缺失/篡改/越权/迁移缺失拒绝、消费授权过期后长期执行、单任务累计 5 元、并发预留、重试/重启不重置、累计超 5/20 元仍正常、历史账本保留 | 已关闭 |
+| FIX-03 | 恢复校验/差异审计未完整覆盖授权字段与审计事件 | `verify_backup` 校验全部 grant 字段、generation 连续性、范围、consumed 与 job/owner/用户一致性、事件完整性与状态事件；差异审计覆盖 grant 全字段、新增/删除/状态/字段变化与事件新增/删除/变化并阻塞恢复；保持人工恢复安全门禁 | `scripts/ops_restore.py`、`mobile/safety_gate.py`、`tests/test_mobile_authorization_grants.py` | 授权篡改、事件缺失、owner 不一致、历史备份授权状态回退、费用账本差异均为阻塞并校验失败 | 已关闭 |
+| FIX-04 | Rollback 工具会拒绝含 046 的数据库回滚到旧版本，缺少明确生产方案 | 保持严格迁移兼容检查并给出 Migration 046 不可回退提示；文档明确不能安全回退到 pre-046 Release，提供付费关闭/撤销批次/隔离数据库/前向修复与恢复门禁方案；隔离测试验证拒绝后 DB/门禁/账本/迁移记录不变；评估并同步 ops_restore/ops_monitor/rollback/备份预检 | `scripts/rollback_mobile_release.py`、`src/pocket48_summarizer/ops_monitor.py`、本文档 | `tests/test_review_fix_mobile_ops.py` 中 pre-046 回滚拒绝与状态保留测试；升级迁移测试 | 已关闭 |
+| FIX-05 | dry-run 非真正预检；幂等摘要未包含有效期且动态时间易误冲突 | `preflight_issue` 只读检查数据库/迁移/策略/恢复门禁/活跃任务/可用授权/未结算调用/未知费用/范围/预算上限/账本并返回 blocking；正式执行写事务内重校验；幂等摘要包含稳定 `validity_ms`，同键同参数返回原授权且不延长有效期，不同有效期/范围/预算/依据明确冲突 | `scripts/mobile_authorize.py`、`mobile/authorization.py`、`tests/test_mobile_authorization_grants.py` | CLI 只读预检无副作用、恢复门禁/策略/范围阻塞、可用授权/活跃任务阻断、幂等同键与各字段冲突测试 | 已关闭 |
+| FIX-06 | v1 available 迁移后消费及切换 v2 可能缺少 grant；迁移重复/中断恢复未验证 | v1 消费时写入对应 v1 grant 与事件；统一重放/Worker/预算对 v1 grant 兼容；迁移回填按 job_id 幂等并分配下一 generation；保持 consumed 历史不被重激活；增加重复执行与中断回滚重试测试 | `migrations/046_mobile_authorization_grants.sql`、`mobile/authorization.py`、`mobile/repository.py`、`tests/test_mobile_authorization_grants.py` | v1 available 迁移→v1 消费→v2 切换/重放/新批次测试；consumed 升级保留；迁移重复执行与中断回滚测试 | 已关闭 |
+
+集中验收结论：
+
+- P0-01（累计 ¥20 预算硬门禁）按负责人口径撤销，系统不设全局累计预算上限；保留 `MAX_MOBILE_BUDGET_CNY=5.0` 与单任务 ¥5 上限。
+- 所有 P1（FIX-01～FIX-04）已关闭；P2（FIX-05、FIX-06）已在本轮解决。
+- PR #19 的 GitHub Actions 实际测试结果、commit SHA、Run ID 与日志链接以 PR 页面和最终验收报告为准（不将本地结果冒充 CI 实测结果）。
+- 尚未解决风险：当前不存在包含 Migration 046 的旧应用 Release，因此迁移后无法版本回退到生产基线 `e41617...`，只能通过付费关闭/撤销批次/前向修复隔离恢复；`mobile_prod_preflight.py` 的付费门禁关闭基线检查在授权窗口内会按设计报告 `paid_gate_enabled:*`。
+- 建议：在 GitHub Actions 完整相关回归与独立代码复审通过后合并；不自动合并、不自动部署、不自动发放生产授权。

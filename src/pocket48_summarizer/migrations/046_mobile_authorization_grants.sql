@@ -77,6 +77,8 @@ BEGIN SELECT RAISE(ABORT, 'mobile_authorization_events is append-only'); END;
 
 -- Backfill only a consumed legacy authorization: a fresh database's seeded
 -- 'available' row did not authorize any job and must not create a free grant.
+-- Idempotent for repeated/interrupted migration retries: never duplicate a
+-- grant for the same legacy job and allocate the next monotonic generation.
 INSERT INTO mobile_authorization_grants(
     grant_id, policy, generation, state, authorization_reference,
     authorized_scope_json, max_budget_micros, job_id, owner_id,
@@ -85,7 +87,7 @@ INSERT INTO mobile_authorization_grants(
 SELECT
     'legacy-g4b-one-job-v1-1',
     'g4b-one-job-v1',
-    1,
+    (SELECT COALESCE(MAX(generation),0)+1 FROM mobile_authorization_grants),
     'consumed',
     'migration:046:mobile_g4b_authorization#1',
     '{"analysis":true,"highlight_reanalysis":false,"highlights":true}',
@@ -99,7 +101,11 @@ SELECT
     'migration:046'
 FROM mobile_g4b_authorization
 WHERE id = 1 AND policy = 'g4b-one-job-v1' AND state = 'consumed'
-  AND NOT EXISTS (SELECT 1 FROM mobile_authorization_grants);
+  AND NOT EXISTS (
+      SELECT 1 FROM mobile_authorization_grants
+      WHERE grant_id = 'legacy-g4b-one-job-v1-1'
+         OR job_id = mobile_g4b_authorization.job_id
+  );
 
 INSERT INTO mobile_authorization_events(grant_id, event, actor, detail, created_ms)
 SELECT 'legacy-g4b-one-job-v1-1', 'consumed', 'migration:046',

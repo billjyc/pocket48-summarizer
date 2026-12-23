@@ -123,6 +123,26 @@ jobs:
             echo "Running ${#smoke_tests[@]} Backend smoke test selections"
             python -m pytest -q "${smoke_tests[@]}"
           fi
+
+      - name: Run G4-B authorization regression suite
+        if: steps.detect.outputs.docs_only != 'true' && steps.detect.outputs.mode != 'full'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t tests < <(grep -v '^[[:space:]]*#' .github/ci/g4b-authorization-tests.txt | sed '/^[[:space:]]*$/d')
+          if [[ ${#tests[@]} -eq 0 ]]; then
+            echo "::error::No G4-B authorization regression tests selected; refusing to pass." >&2
+            exit 1
+          fi
+          echo "g4b_commit_sha=${GITHUB_SHA} g4b_run_id=${GITHUB_RUN_ID} event=${GITHUB_EVENT_NAME}"
+          echo "g4b_command=python -m pytest -q -ra ${tests[*]}"
+          python -m pytest -q -ra "${tests[@]}"
+
+      - name: Compile checks
+        if: steps.detect.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
           python -m compileall -q src
           python scripts/ops_readiness_drill.py --output /tmp/release-03-drill.json >/dev/null
           node --check src/pocket48_summarizer/static/app.js

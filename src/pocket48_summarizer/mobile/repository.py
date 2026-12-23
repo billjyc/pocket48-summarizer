@@ -223,8 +223,14 @@ def _claim_one_job_gate(c, owner: str, jid: str, now: int) -> None:
               AND job_id IS NULL AND owner_id IS NULL AND claimed_ms IS NULL""",
             (jid, owner, now, now, ONE_JOB_GATE_POLICY),
         )
+        if updated.rowcount == 1:
+            authorization.record_legacy_consumption(
+                c, job_id=jid, owner=owner, at_ms=now
+            )
     except sqlite3.Error as exc:
         raise _gate_unavailable() from exc
+    except authorization.GrantRefused as exc:
+        raise Problem(exc.status, exc.code, exc.message, False) from exc
     if updated.rowcount != 1:
         raise _gate_unavailable()
 
