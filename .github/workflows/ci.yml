@@ -84,23 +84,21 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.lock
+          cache-dependency-path: |
+            requirements.lock
+            .github/ci/parallel-tests.lock
 
       - name: Install dependencies
         if: steps.detect.outputs.docs_only != 'true'
         shell: bash
+        env:
+          TEST_MODE: ${{ steps.detect.outputs.mode }}
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --allow-downgrades \
-            ffmpeg \
-            fontconfig \
-            fonts-lxgw-wenkai \
-            fonts-noto-cjk \
-            fonts-noto-color-emoji=2.042-1 \
-            sqlite3
-          python -m pip install --disable-pip-version-check -r requirements.lock
-          python -m pip install --disable-pip-version-check --no-deps .
+          if [[ "$TEST_MODE" == "full" ]]; then
+            bash .github/ci/install-dependencies.sh
+          else
+            bash .github/ci/install-dependencies.sh -r .github/ci/parallel-tests.lock
+          fi
 
       - name: Run checks
         if: steps.detect.outputs.docs_only != 'true'
@@ -135,8 +133,8 @@ jobs:
             exit 1
           fi
           echo "g4b_commit_sha=${GITHUB_SHA} g4b_run_id=${GITHUB_RUN_ID} event=${GITHUB_EVENT_NAME}"
-          echo "g4b_command=python -m pytest -q -ra ${tests[*]}"
-          python -m pytest -q -ra "${tests[@]}"
+          echo "g4b_command=python -m pytest -q -ra -n 2 --durations=10 ${tests[*]}"
+          python -m pytest -q -ra -n 2 --durations=10 "${tests[@]}"
 
       - name: Compile checks
         if: steps.detect.outputs.docs_only != 'true'
