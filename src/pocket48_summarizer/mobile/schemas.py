@@ -184,7 +184,12 @@ class Capabilities(Model):
     analysis_enabled: bool
     highlights_enabled: bool
     profiles: list[Profile]
-    features: list[str]
+    features: list[str] = Field(
+        description=(
+            "当前服务与授权策略实际开放的能力；highlight_reanalysis 仅在多批次 "
+            "Grant 策略且服务开启重分析时返回，Legacy v1 不返回该能力"
+        )
+    )
     max_json_bytes: int
     max_inline_items: int
 

@@ -23,7 +23,8 @@ from pocket48_summarizer.mobile import authorization, budget
 from pocket48_summarizer.mobile.api import MobileService
 from pocket48_summarizer.mobile.authorization import GrantScope, issue_grant
 from pocket48_summarizer.mobile.schemas import Provenance
-from pocket48_summarizer.mobile.worker import MobileWorker
+from pocket48_summarizer.mobile.worker import AuthorizationHold, MobileWorker
+from pocket48_summarizer.mobile.safety_gate import gate_path_for_data_dir
 from pocket48_summarizer.repository import JobRepository
 from pocket48_summarizer.services import ApplicationServices
 
@@ -298,9 +299,10 @@ async def test_legacy_v1_normal_analysis_allowed_but_reanalysis_rejected(tmp_pat
         status = (await client.get("analysis-jobs/" + job_id)).json()
         assert status["status"] == "completed", status
         assert status["result_version"] == 2
-        assert "highlight_reanalysis" in (
-            await client.get("capabilities")
-        ).json()["features"]
+        legacy_features = (await client.get("capabilities")).json()["features"]
+        assert "highlights" in legacy_features
+        assert "highlight_reanalysis" not in legacy_features
+        assert "highlight_review_budget" not in legacy_features
 
         owner = rows(
             database, "SELECT owner_id FROM mobile_jobs WHERE id=?", (job_id,)
@@ -328,6 +330,27 @@ async def test_legacy_v1_normal_analysis_allowed_but_reanalysis_rejected(tmp_pat
         assert (
             await client.get(f"analysis-jobs/by-live/{LIVE}")
         ).json()["status"] == "completed"
+
+        # Even if a residual grant row is mutated to widen scope, legacy policy
+        # still refuses reanalysis and never queues it.
+        with closing(database.connect()) as c, c:
+            c.execute("DROP TRIGGER mobile_authorization_grants_terminal_immutable")
+            c.execute(
+                "UPDATE mobile_authorization_grants SET authorized_scope_json=? "
+                "WHERE job_id=?",
+                ('{"analysis":true,"highlight_reanalysis":true,"highlights":true}', job_id),
+            )
+        widened = await client.post(
+            f"analysis-jobs/{job_id}/highlight-runs",
+            headers={"Idempotency-Key": "legacy-widened"},
+            json=reanalysis_body(2),
+        )
+        assert widened.status_code == 403, widened.text
+        assert widened.json()["error"]["code"] == "authorization_scope_mismatch"
+        assert snapshot_job_state(database, job_id) == (state_before, results_before)
+        assert count(database, "mobile_highlight_actions") == 0
+        assert count(database, "mobile_highlight_runs", "job_id=?", (job_id,)) == runs_before
+        assert adapter.calls == calls_before
 
         # API/Worker restart keeps the completed result intact.
         new_service = MobileService(settings, database, service.store, service.adapter)
@@ -416,7 +439,18 @@ async def test_legacy_v1_stuck_reanalysis_is_finalized_by_worker(tmp_path):
         assert lookup["job_status"] == "partial_failed"
         assert lookup["result_version"] == 2
         assert lookup["result"]["highlights"][0]["id"] == "h1"
-        # A restarted worker does not retry the refused job.
+        # Lease/slot is released and the refused job is terminal: a restarted
+        # worker does not pick it up again or call any provider.
+        with closing(database.connect()) as c:
+            slot = c.execute(
+                "SELECT job_id,lease_until_ms FROM mobile_slots WHERE id=1"
+            ).fetchone()
+            lease = c.execute(
+                "SELECT lease_owner,lease_until_ms FROM mobile_jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+        assert slot["job_id"] is None and slot["lease_until_ms"] is None
+        assert lease["lease_owner"] is None and lease["lease_until_ms"] is None
         assert not await MobileWorker(
             settings, service.repo, service.store, service.adapter
         ).run_one()
@@ -444,6 +478,9 @@ async def test_multi_grant_v2_valid_reanalysis_idempotent_and_restart_safe(tmp_p
         status = (await client.get("analysis-jobs/" + job_id)).json()
         assert status["status"] == "completed"
         assert status["result_version"] == 2
+        grant_features = (await client.get("capabilities")).json()["features"]
+        assert "highlight_reanalysis" in grant_features
+        assert "highlight_review_budget" in grant_features
         seed_plan_and_segment(database, job_id)
         _, results_before = snapshot_job_state(database, job_id)
         runs_before = count(database, "mobile_highlight_runs", "job_id=?", (job_id,))
@@ -624,3 +661,165 @@ async def test_expired_grant_is_rejected_without_creating_queued_job(tmp_path):
             ).fetchone()
         assert row["state"] == "available"
         assert adapter.calls == []
+
+
+async def test_worker_transient_safety_gate_defers_without_terminal_failure(tmp_path):
+    async with mobile_app(tmp_path / "hold", policy="g4b-multi-grant-v2") as (
+        client,
+        service,
+        settings,
+        database,
+        _,
+        adapter,
+    ):
+        issue(database, settings, key="issue-1", scope=GrantScope(True, True, True))
+        created, _ = await create_job(client, service)
+        assert created.status_code == 202, created.text
+        job_id = created.json()["job_id"]
+        claim = service.worker.claim()
+        assert claim is not None
+        jid, stage, _, _, _ = claim
+        assert jid == job_id and stage == "transcribing"
+        gate = gate_path_for_data_dir(settings.data_dir)
+        gate.write_text("{}", encoding="utf-8")
+        with pytest.raises(AuthorizationHold) as exc:
+            service.worker.verify_paid_execution(job_id, stage)
+        assert exc.value.code == "restore_safety_gate"
+        assert service.worker.safety_gate is True
+        service.worker.defer(claim, exc.value)
+        with closing(database.connect()) as c:
+            row = c.execute(
+                "SELECT state,modules_json,lease_owner,lease_until_ms FROM mobile_jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+            slot = c.execute(
+                "SELECT job_id,lease_until_ms FROM mobile_slots WHERE id=1"
+            ).fetchone()
+        assert row["state"] == "queued"
+        assert json.loads(row["modules_json"])["transcript"] == "pending"
+        assert row["lease_owner"] is None and row["lease_until_ms"] is None
+        assert slot["job_id"] is None and slot["lease_until_ms"] is None
+        assert adapter.calls == []
+        gate.unlink()
+        restarted = MobileWorker(settings, service.repo, service.store, service.adapter)
+        while await restarted.run_one():
+            pass
+        completed = (await client.get("analysis-jobs/" + job_id)).json()
+        assert completed["status"] == "completed", completed
+        assert completed["result_version"] == 2
+        assert adapter.calls.count("transcribing") == 1
+        assert adapter.calls.count("highlighting") == 1
+
+
+async def test_worker_transient_gate_unavailable_keeps_job_queued_for_retry(tmp_path):
+    async with mobile_app(tmp_path / "transient", policy="g4b-multi-grant-v2") as (
+        client,
+        service,
+        settings,
+        database,
+        _,
+        adapter,
+    ):
+        issue(database, settings, key="issue-1", scope=GrantScope(True, True, True))
+        created, _ = await create_job(client, service)
+        assert created.status_code == 202, created.text
+        job_id = created.json()["job_id"]
+        with sqlite3.connect(settings.database_path) as c:
+            c.execute("DROP TRIGGER mobile_authorization_grants_terminal_immutable")
+            c.execute(
+                "UPDATE mobile_authorization_grants SET authorized_scope_json=? WHERE job_id=?",
+                ('{"analysis":true}', job_id),
+            )
+            c.commit()
+        assert await service.worker.run_one() is False
+        with closing(database.connect()) as c:
+            row = c.execute(
+                "SELECT state,error_json,lease_owner,lease_until_ms FROM mobile_jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+            slot = c.execute(
+                "SELECT job_id,lease_until_ms FROM mobile_slots WHERE id=1"
+            ).fetchone()
+        assert row["state"] == "queued"
+        assert row["error_json"] is None
+        assert row["lease_owner"] is None and row["lease_until_ms"] is None
+        assert slot["job_id"] is None and slot["lease_until_ms"] is None
+        assert adapter.calls == []
+        with sqlite3.connect(settings.database_path) as c:
+            c.execute(
+                "UPDATE mobile_authorization_grants SET authorized_scope_json=? WHERE job_id=?",
+                ('{"analysis":true,"highlight_reanalysis":true,"highlights":true}', job_id),
+            )
+            c.commit()
+        while await service.worker.run_one():
+            pass
+        completed = (await client.get("analysis-jobs/" + job_id)).json()
+        assert completed["status"] == "completed", completed
+        assert completed["result_version"] == 2
+        assert adapter.calls.count("transcribing") == 1
+
+
+async def test_grant_v2_stuck_scope_mismatch_is_finalized_without_retry(tmp_path):
+    async with mobile_app(tmp_path / "grant-stuck", policy="g4b-multi-grant-v2") as (
+        client,
+        service,
+        settings,
+        database,
+        _,
+        adapter,
+    ):
+        issue(database, settings, key="issue-1", scope=GrantScope(True, True, True))
+        created, _ = await create_job(client, service)
+        assert created.status_code == 202, created.text
+        job_id = created.json()["job_id"]
+        await drain(service)
+        assert (await client.get("analysis-jobs/" + job_id)).json()["status"] == "completed"
+        seed_plan_and_segment(database, job_id)
+        _, results_before = snapshot_job_state(database, job_id)
+        now = service.repo.clock()
+        with sqlite3.connect(settings.database_path) as c:
+            c.execute("DROP TRIGGER mobile_authorization_grants_terminal_immutable")
+            c.execute(
+                "UPDATE mobile_authorization_grants SET authorized_scope_json=? WHERE job_id=?",
+                ('{"analysis":true,"highlight_reanalysis":false,"highlights":true}', job_id),
+            )
+            # Simulate a historical reanalysis run (base_version > 0) that was
+            # somehow queued despite the consumed grant lacking reanalysis scope.
+            c.execute(
+                "UPDATE mobile_highlight_runs SET base_version=2,published_version=2 WHERE job_id=?",
+                (job_id,),
+            )
+            c.execute(
+                """UPDATE mobile_jobs SET state='queued',modules_json=?,
+                result_version=2,updated_ms=?,next_run_ms=? WHERE id=?""",
+                (
+                    json.dumps(
+                        {
+                            "transcript": "completed",
+                            "summary": "completed",
+                            "highlights": "pending",
+                        }
+                    ),
+                    now,
+                    now,
+                    job_id,
+                ),
+            )
+            c.commit()
+        calls_before = list(adapter.calls)
+        assert await service.worker.run_one() is False
+        assert adapter.calls == calls_before
+        status = (await client.get("analysis-jobs/" + job_id)).json()
+        assert status["status"] == "partial_failed"
+        assert status["error"]["code"] == "authorization_scope_mismatch"
+        assert status["error"]["retryable"] is False
+        assert status["result_version"] == 2
+        _, results_after = snapshot_job_state(database, job_id)
+        assert results_after == results_before
+        lookup = (await client.get(f"analysis-jobs/by-live/{LIVE}")).json()
+        assert lookup["status"] == "partial_failed"
+        assert lookup["result_version"] == 2
+        assert lookup["result"]["highlights"][0]["id"] == "h1"
+        assert not await MobileWorker(
+            settings, service.repo, service.store, service.adapter
+        ).run_one()

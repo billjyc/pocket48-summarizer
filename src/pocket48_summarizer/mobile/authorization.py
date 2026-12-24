@@ -41,6 +41,20 @@ GRANT_MIGRATION = "046_mobile_authorization_grants.sql"
 MAX_GRANT_BUDGET_MICROS = int(MAX_MOBILE_BUDGET_CNY * 1_000_000)
 MAX_GRANT_TTL_MS = 366 * 24 * 3_600_000
 SCOPE_KEYS = ("analysis", "highlight_reanalysis", "highlights")
+# Errors that can never succeed by retrying the same job/grant. Transient gate
+# and storage failures are deliberately excluded so the worker does not turn
+# every authorization hiccup into a terminal failure.
+PERMANENT_REFUSAL_CODES = frozenset(
+    {
+        "authorization_scope_mismatch",
+        "authorization_expired",
+        "authorization_revoked",
+    }
+)
+
+
+def is_permanent_refusal(code: str | None) -> bool:
+    return code in PERMANENT_REFUSAL_CODES
 GRANT_COLUMNS = {
     "grant_id",
     "policy",
@@ -440,6 +454,14 @@ def verify_job_authorization(
         ):
             raise _gate_unavailable("授权批次与任务不匹配")
         feature = _job_stage_feature(c, job_id, stage)
+        if (
+            feature == "highlight_reanalysis"
+            and settings.mobile_single_job_gate_enabled
+            and settings.mobile_authorization_policy != GRANT_POLICY
+        ):
+            raise GrantRefused(
+                403, "authorization_scope_mismatch", "历史 v1 授权不包含该能力"
+            )
         if feature != "analysis" and getattr(scope, feature) is not True:
             raise GrantRefused(
                 403, "authorization_scope_mismatch", "当前授权范围不包含请求能力"
@@ -1160,12 +1182,13 @@ def require_legacy_feature(
         if row["state"] != "consumed" or row["owner_id"] != owner:
             raise _gate_unavailable("授权批次与任务不匹配")
         scope = GrantScope.parse(row["authorized_scope_json"])
-        if row["policy"] == LEGACY_POLICY:
-            scope = GrantScope(
-                analysis=scope.analysis,
-                highlights=scope.highlights,
-                highlight_reanalysis=False,
-            )
+        # Legacy policy never grants highlight_reanalysis, even if a residual
+        # grant row from another policy carried a wider scope.
+        scope = GrantScope(
+            analysis=scope.analysis,
+            highlights=scope.highlights,
+            highlight_reanalysis=False,
+        )
     else:
         try:
             legacy = c.execute(

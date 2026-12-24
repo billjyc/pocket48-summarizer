@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ..auth import AuthService
-from ..config import Settings
+from ..config import MOBILE_GRANT_POLICY, Settings
 from ..db import Database
 from .highlights.models import Reanalysis
 from .highlights.storage import queue
@@ -240,7 +240,14 @@ class MobileService:
         features = ["inline_danmaku"] if analysis else []
         if highlights:
             features.append("highlights")
-            if self.settings.mobile_highlight_reanalysis_enabled:
+            legacy_policy_blocks_reanalysis = (
+                self.settings.mobile_single_job_gate_enabled
+                and self.settings.mobile_authorization_policy != MOBILE_GRANT_POLICY
+            )
+            if (
+                self.settings.mobile_highlight_reanalysis_enabled
+                and not legacy_policy_blocks_reanalysis
+            ):
                 features.extend(["highlight_reanalysis", "highlight_review_budget"])
         return Capabilities(
             schema_version=1,
@@ -414,6 +421,7 @@ def mobile_app(service: MobileService, auth: AuthService):
         response: Response,
         user: str = Depends(owner),
     ):
+        """高光重新分析：Legacy v1 或授权范围缺少 highlight_reanalysis 时在入队前返回 403 authorization_scope_mismatch；不会创建 queued 任务。"""
         service.require_analysis()
         if (
             not service.adapter.highlights

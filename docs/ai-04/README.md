@@ -173,3 +173,9 @@ Authorization: Bearer <access_token>
    - 旧数据若 `source_id` 等于直播 ID 或 `replay:<liveId>`，可通过兼容回退查询；
    - ASR 逐句转写和中间证据不进入结果快照且 30 天后清理；
    - 任务与结果 90 天后清理；逐条人工审核状态已在 AI-04 Review Fix 01 中随任务生命周期持久化到云端（任务清理时级联删除）。
+
+## 9. AI-04-FIX-02 补充（Legacy 授权与 Worker 状态机）
+
+- Legacy `g4b-one-job-v1` 永不包含 `highlight_reanalysis`：`capabilities` 不再宣告该能力，`POST /analysis-jobs/{id}/highlight-runs` 在入队前返回 `403 authorization_scope_mismatch`，不创建 queued 任务、不占用预算/供应商调用、不改写已有结果。
+- Worker 将永久授权错误（`authorization_scope_mismatch` / `authorization_expired` / `authorization_revoked`）写入明确失败终态并释放 lease/slot，保留已发布 `result_version`；临时安全门禁/授权门禁错误保持/回退 queued 并可恢复，不产生供应商调用。
+- 历史 queued 异常任务无需数据库迁移或批量改写，由 Worker 按任务授权校验逐条安全终结；详见 `docs/ai-04-fix-02/README.md`。

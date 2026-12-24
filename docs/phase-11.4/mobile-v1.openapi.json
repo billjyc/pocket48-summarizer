@@ -300,6 +300,7 @@
     "/analysis-jobs/{id}/highlight-runs": {
       "post": {
         "summary": "Reanalyze",
+        "description": "高光重新分析：Legacy v1 或授权范围缺少 highlight_reanalysis 时在入队前返回 403 authorization_scope_mismatch；不会创建 queued 任务。",
         "operationId": "reanalyze_analysis_jobs__id__highlight_runs_post",
         "security": [
           {
@@ -810,7 +811,8 @@
               "type": "string"
             },
             "type": "array",
-            "title": "Features"
+            "title": "Features",
+            "description": "当前服务与授权策略实际开放的能力；highlight_reanalysis 仅在多批次 Grant 策略且服务开启重分析时返回，Legacy v1 不返回该能力"
           },
           "max_json_bytes": {
             "type": "integer",

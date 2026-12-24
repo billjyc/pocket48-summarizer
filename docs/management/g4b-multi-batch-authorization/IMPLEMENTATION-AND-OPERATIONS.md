@@ -245,3 +245,11 @@ python scripts/mobile_authorize.py --env-file /etc/pocket48-mobile/app.env statu
 - PR #19 的 GitHub Actions 实际测试结果、commit SHA、Run ID 与日志链接以 PR 页面和最终验收报告为准（不将本地结果冒充 CI 实测结果）。
 - 尚未解决风险：当前不存在包含 Migration 046 的旧应用 Release，因此迁移后无法版本回退到生产基线 `e41617...`，只能通过付费关闭/撤销批次/前向修复隔离恢复；`mobile_prod_preflight.py` 的付费门禁关闭基线检查在授权窗口内会按设计报告 `paid_gate_enabled:*`。
 - 建议：在 GitHub Actions 完整相关回归与独立代码复审通过后合并；不自动合并、不自动部署、不自动发放生产授权。
+
+## 12. AI-04-FIX-02：Legacy 与 Grant 重新分析能力边界（2026-12-24）
+
+- **能力边界**：`g4b-one-job-v1` 仅覆盖 `analysis` 与 `highlights`，永不包含 `highlight_reanalysis`；`g4b-multi-grant-v2` 由每个已消费批次 `authorized_scope_json` 决定，只有包含 `highlight_reanalysis` 才允许高光重分析。
+- **能力宣告**：`GET /api/mobile/v1/capabilities` 在 `MOBILE_SINGLE_JOB_GATE_ENABLED=true` 且策略为 Legacy 时不再返回 `highlight_reanalysis` / `highlight_review_budget`；Grant v2 仍按服务开关宣告。旧客户端或未知能力按未开放处理。
+- **API 前置拒绝**：`POST /api/mobile/v1/analysis-jobs/{id}/highlight-runs` 在入队前依次校验服务可用/安全门禁、任务归属、策略、已消费授权范围与任务条件；Legacy 或范围不足返回 `403 authorization_scope_mismatch`，不写 `mobile_highlight_actions`/`mobile_highlight_runs`、不路由为 queued、不产生预算或供应商调用；即使残留授权行被改写为更宽 scope，Legacy 策略仍强制拒绝。
+- **Worker 终态**：`mobile/worker.py` 将授权拒绝分两类处理。永久性错误（`authorization_scope_mismatch`、`authorization_expired`、`authorization_revoked`）在 claim 阶段即写入明确失败终态（有已发布结果为 `partial_failed`，否则 `failed`）、安全错误码/消息、`retryable=false`，释放 lease 与 `mobile_slots`，保留既有 `result_version`/`mobile_results`、预算账本与审核数据；临时门禁/存储错误（`restore_safety_gate`、`authorization_gate_unavailable`）不终结任务，回退为 queued 并等待恢复，不执行供应商调用。
+- **历史异常任务**：不需要数据库迁移或批量改写历史数据。Worker 下次领取到历史 queued 的不可执行任务时按上述规则逐条终结；不删除历史任务、不改写 AI 结果、不篡改费用账本、不触发供应商调用。详见 `docs/ai-04-fix-02/README.md`。
