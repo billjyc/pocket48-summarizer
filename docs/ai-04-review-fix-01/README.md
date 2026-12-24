@@ -1,4 +1,4 @@
-# AI-04 Review Fix 01：云端审核持久化与 Legacy 授权修复（进度记录）
+# AI-04 Review Fix 01：云端审核持久化与 Legacy 授权修复（交付记录）
 
 - 分支：`fix/ai-04-review-fix-01`（基于 `feat/ai-04-cloud-analysis-persistence` / `ad185a3`）
 - 日期：2026-12-24
@@ -79,13 +79,15 @@
 - 新增后端测试：
   - `tests/test_mobile_highlight_reviews.py`：审核读写/幂等/两设备乐观并发/账号隔离/参数校验/结果版本迁移与冲突/级联生命周期/迁移 048 前向升级。
   - `tests/test_mobile_reanalysis_authorization.py`：legacy v1 正常分析与高光权限保留但重新分析 403、legacy 卡死任务 Worker 明确终态且原结果保留/`by-live` 不遮蔽、grant v2 合法重分析（幂等、重启、旧版本完整、零额外 Provider 调用、预算/审计不变）、v2 无 scope/无授权拒绝、过期授权拒绝且不创建任务。
-- 执行记录：
-  - `.venv/bin/python -m pytest -q tests/test_mobile_highlight_reviews.py tests/test_mobile_reanalysis_authorization.py`：**13 passed**。
-  - `.venv/bin/python -m pytest -q`：**1029 passed, 10 skipped**（跳过项为当前非 root macOS 环境下的既有 Linux 权限测试）。
+- 执行记录（本轮实际执行）：
+  - `.venv/bin/python -m pytest -q tests/test_mobile_highlight_reviews.py tests/test_mobile_reanalysis_authorization.py tests/test_mobile_history.py`：**29 passed**。
+  - `.venv/bin/python -m pytest -q`：**1026 passed, 13 skipped**（跳过项为当前非 root macOS 环境下的既有 Linux 权限测试）。
   - OpenAPI 快照 `docs/phase-11.1/mobile-v1.openapi.json`、`docs/phase-11.4/mobile-v1.openapi.json` 已重新生成并通过契约测试。
+  - 联合真机 E2E：在 Android 仓库 `docs/management/ai-04-e2e/scripts/run_e2e.py` 重新执行（真机 OPPO PGFM10 / Android 16 / API 36 + 真实隔离 API/Worker + 独立 SQLite + Fake OSS + Mock ASR/LLM），退出码 0；D1 卸载重装审核恢复、两设备冲突、结果版本迁移，以及 D2 legacy v1 403 拒绝、grant v2 重分析、API/Worker 重启、旧版本完整性全部通过，详见 Android 仓库 `docs/management/ai-04-e2e/ACCEPTANCE.md` 与 `evidence/e2e-report.json`。真实付费供应商调用 0 次。
 - 未验证/待执行：
   - 生产数据库副本迁移演练与生产部署（本轮禁止）。
   - 真实 OSS / ASR / LLM 调用（按要求不调用真实付费供应商）。
+  - 真实后端下的 Android UI 手工逐屏冒烟；本轮仅单台 OPPO Android 16 设备，未覆盖 API 28–35 与其他品牌。
 
 ## 5. D3 历史兼容与保留策略报告
 
@@ -115,8 +117,10 @@
 - 风险：90 天后用户无法再按直播 ID 恢复历史结果与人工审核；即使保留审核记录，其依赖的任务与结果也已删除；30 天后重新分析因 `evidence_expired` 被拒。
 - 结论：90 天策略可满足短期成本控制，但不一定满足长期“云端作品/审核恢复”产品需求；需产品决策是否延长或分层保留（例如长期保留结果摘要/人工审核、仅清理音频与中间证据、或提供归档）。本轮不修改生产 TTL。
 
-## 6. 已知风险与待办
+## 6. 已知风险、未验证事项与结论
 
-1. 联合真机 E2E（真实 `adb uninstall`/重装、云端审核恢复、两设备冲突、legacy 拒绝、grant v2 重分析、API/Worker 重启、结果版本完整性）脚本与设备用例已更新并编译通过，但**本轮尚未完成执行**（执行被中断），因此最终结论暂不能宣布 PASS；需重新运行并产出新证据。
-2. Android 端真实设备 UI 手工冒烟仍待完成。
-3. 仅单台 HUAWEI Android 12 / API 31 设备可用，兼容性矩阵未扩大。
+1. 联合真机 E2E 已重新执行并通过（Android 仓库 `docs/management/ai-04-e2e/ACCEPTANCE.md`、`evidence/e2e-report.json`）：D1 云端审核持久化/跨安装恢复/两设备冲突/结果版本迁移与 D2 legacy 拒绝/grant v2 重分析/API 与 Worker 重启/旧结果完整性全部 PASS，原 AI-04 核心恢复用例保持 PASS，真实付费调用 0 次。
+2. Android 端真实设备 UI 手工逐屏冒烟仍待完成；本轮 UI 状态流转由 JVM ViewModel 测试与 Compose 设备测试覆盖。
+3. 仅单台 OPPO Android 16 / API 36 设备可用，API 28–35 及其他品牌兼容性矩阵未扩大。
+4. 重新分析复用既有扫描调用，未产生额外 Provider 调用与预算支出；若产品要求重新分析必须重新调用 LLM，需要另行确认语义与实现。
+5. 结论：**D1 PASS，D2 PASS，原 AI-04 核心恢复测试保持 PASS，无重复 AI 费用，无账号数据泄露**；未执行生产迁移、生产配置变更、生产部署与自动合并。
