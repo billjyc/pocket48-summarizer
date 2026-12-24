@@ -30,6 +30,7 @@ from .schemas import (
     Failure,
     Grant,
     HighlightReview,
+    HighlightReviewBatch,
     HighlightReviews,
     HighlightReviewUpdate,
     Login,
@@ -96,7 +97,7 @@ async def check_body(request):
     review_update = (
         request.method == "PUT"
         and "/analysis-jobs/" in path
-        and "/highlight-reviews/" in path
+        and "/highlight-reviews" in path
     )
     expects_json = review_update or (
         request.method == "POST"
@@ -466,6 +467,20 @@ def mobile_app(service: MobileService, auth: AuthService):
     )
     def highlight_reviews(id: str, user: str = Depends(owner)):
         return repo.highlight_reviews(user, id)
+
+    @app.put(
+        "/analysis-jobs/{id}/highlight-reviews",
+        response_model=HighlightReviews,
+        response_model_exclude_none=True,
+    )
+    def update_highlight_reviews(
+        id: str,
+        data: HighlightReviewBatch,
+        key: Key,
+        user: str = Depends(owner),
+    ):
+        """批量提交人工审核状态：原子事务、逐条乐观并发与幂等键；任一冲突/非法范围整批拒绝。"""
+        return repo.update_highlight_reviews(user, id, key, data)
 
     @app.put(
         "/analysis-jobs/{id}/highlight-reviews/{highlight_id}",

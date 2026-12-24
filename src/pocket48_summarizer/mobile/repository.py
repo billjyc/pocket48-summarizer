@@ -18,6 +18,7 @@ from .highlights.recovery import can_resume
 from .schemas import (
     Create,
     Declare,
+    HighlightReviewBatch,
     HighlightReviewUpdate,
     Inline,
     Profile,
@@ -743,21 +744,24 @@ class MobileRepository:
         self._migrate_reviews(c, job["id"], version, payload)
         return version, payload
 
+    def _reviews_snapshot(self, c, owner, jid, version, payload):
+        rows = c.execute(
+            """SELECT * FROM mobile_highlight_reviews
+            WHERE job_id=? AND owner_id=? ORDER BY highlight_id""",
+            (jid, owner),
+        ).fetchall()
+        return {
+            "schema_version": 1,
+            "job_id": jid,
+            "result_version": version,
+            "reviews": [self._review_dict(row, payload) for row in rows],
+        }
+
     def highlight_reviews(self, owner, jid):
         with self.transaction() as c:
             job = self.job(c, owner, jid)
             version, payload = self._review_payload(c, job)
-            rows = c.execute(
-                """SELECT * FROM mobile_highlight_reviews
-                WHERE job_id=? AND owner_id=? ORDER BY highlight_id""",
-                (jid, owner),
-            ).fetchall()
-            return {
-                "schema_version": 1,
-                "job_id": jid,
-                "result_version": version,
-                "reviews": [self._review_dict(row, payload) for row in rows],
-            }
+            return self._reviews_snapshot(c, owner, jid, version, payload)
 
     def update_highlight_review(
         self,
@@ -812,8 +816,8 @@ class MobileRepository:
                 c.execute(
                     """INSERT INTO mobile_highlight_reviews(job_id,highlight_id,owner_id,
                     status,edited_start_ms,edited_end_ms,base_result_version,result_version,
-                    review_version,updated_at_ms,last_request_id,last_request_digest)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    review_version,created_ms,updated_at_ms,last_request_id,last_request_digest)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         jid,
                         highlight_id,
@@ -824,6 +828,7 @@ class MobileRepository:
                         data.base_result_version,
                         version,
                         review_version,
+                        now,
                         now,
                         key,
                         request_digest,
@@ -859,6 +864,138 @@ class MobileRepository:
                     )
             row = self._current_review(c, owner, jid, highlight_id)
             return self._review_dict(row, payload)
+
+    def update_highlight_reviews(
+        self,
+        owner: str,
+        jid: str,
+        key: str,
+        data: HighlightReviewBatch,
+    ):
+        """Atomic incremental batch update with per-item optimistic versions.
+
+        Either every review is written (or replayed idempotently) or the whole
+        transaction rolls back; no partial writes can be observed by clients.
+        """
+        with self.transaction() as c:
+            now = self.clock()
+            job = self.job(c, owner, jid)
+            version, payload = self._review_payload(c, job)
+            if data.base_result_version != version:
+                raise Problem(
+                    409,
+                    "result_version_conflict",
+                    "分析结果已更新，请刷新后再审核",
+                    False,
+                )
+            highlights = {item["id"]: item for item in payload["highlights"]}
+            prepared = []
+            replayed = 0
+            for item in data.reviews:
+                existing = self._current_review(c, owner, jid, item.highlight_id)
+                item_key = "batch:" + digest(
+                    {
+                        "key": key,
+                        "job_id": jid,
+                        "highlight_id": item.highlight_id,
+                    }
+                )
+                request_digest = digest(
+                    {
+                        "op": "batch",
+                        "job_id": jid,
+                        "highlight_id": item.highlight_id,
+                        "body": item.model_dump(),
+                    }
+                )
+                if existing is not None and existing["last_request_id"] == item_key:
+                    if existing["last_request_digest"] != request_digest:
+                        raise Problem(409, "idempotency_conflict", "请求内容已改变")
+                    replayed += 1
+                    prepared.append(
+                        (item, existing, item_key, request_digest, True)
+                    )
+                    continue
+                if item.highlight_id not in highlights:
+                    raise Problem(
+                        409, "highlight_not_found", "当前结果中不存在该高光", False
+                    )
+                if item.edited_start_ms is not None and not (
+                    0
+                    <= item.edited_start_ms
+                    < item.edited_end_ms
+                    <= payload["duration_ms"]
+                ):
+                    raise Problem(422, "invalid_range", "时间范围无效")
+                expected = existing["review_version"] if existing is not None else 0
+                if item.expected_review_version != expected:
+                    raise Problem(
+                        409,
+                        "review_conflict",
+                        "审核记录已在其他设备更新，请刷新后重试",
+                        False,
+                    )
+                prepared.append(
+                    (item, existing, item_key, request_digest, False)
+                )
+            if replayed and replayed != len(prepared):
+                raise Problem(409, "idempotency_conflict", "请求内容已改变")
+            if replayed == len(prepared):
+                return self._reviews_snapshot(c, owner, jid, version, payload)
+            for item, existing, item_key, request_digest, _ in prepared:
+                expected = existing["review_version"] if existing is not None else 0
+                review_version = expected + 1
+                if existing is None:
+                    c.execute(
+                        """INSERT INTO mobile_highlight_reviews(job_id,highlight_id,owner_id,
+                        status,edited_start_ms,edited_end_ms,base_result_version,result_version,
+                        review_version,created_ms,updated_at_ms,last_request_id,last_request_digest)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            jid,
+                            item.highlight_id,
+                            owner,
+                            item.status,
+                            item.edited_start_ms,
+                            item.edited_end_ms,
+                            data.base_result_version,
+                            version,
+                            review_version,
+                            now,
+                            now,
+                            item_key,
+                            request_digest,
+                        ),
+                    )
+                else:
+                    updated = c.execute(
+                        """UPDATE mobile_highlight_reviews SET status=?,edited_start_ms=?,
+                        edited_end_ms=?,base_result_version=?,result_version=?,
+                        review_version=?,updated_at_ms=?,last_request_id=?,last_request_digest=?
+                        WHERE job_id=? AND highlight_id=? AND review_version=?""",
+                        (
+                            item.status,
+                            item.edited_start_ms,
+                            item.edited_end_ms,
+                            data.base_result_version,
+                            version,
+                            review_version,
+                            now,
+                            item_key,
+                            request_digest,
+                            jid,
+                            item.highlight_id,
+                            expected,
+                        ),
+                    )
+                    if updated.rowcount != 1:
+                        raise Problem(
+                            409,
+                            "review_conflict",
+                            "审核记录已在其他设备更新，请刷新后重试",
+                            False,
+                        )
+            return self._reviews_snapshot(c, owner, jid, version, payload)
 
     def _result_snapshot(self, c, row):
         if row["result_version"] <= 0:

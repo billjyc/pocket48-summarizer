@@ -179,3 +179,67 @@ Authorization: Bearer <access_token>
 - Legacy `g4b-one-job-v1` 永不包含 `highlight_reanalysis`：`capabilities` 不再宣告该能力，`POST /analysis-jobs/{id}/highlight-runs` 在入队前返回 `403 authorization_scope_mismatch`，不创建 queued 任务、不占用预算/供应商调用、不改写已有结果。
 - Worker 将永久授权错误（`authorization_scope_mismatch` / `authorization_expired` / `authorization_revoked`）写入明确失败终态并释放 lease/slot，保留已发布 `result_version`；临时安全门禁/授权门禁错误保持/回退 queued 并可恢复，不产生供应商调用。
 - 历史 queued 异常任务无需数据库迁移或批量改写，由 Worker 按任务授权校验逐条安全终结；详见 `docs/ai-04-fix-02/README.md`。
+
+## 10. AI-04-FIX-01 补充：云端人工审核状态持久化与卸载重装恢复
+
+本节记录 2026-12-24 对真实 Android 卸载重装 E2E 发现的“人工审核仅保存在本地”阻断问题的补齐实现；不删除历史 AI 结果、历史版本或预算账本，不修改生产服务器。
+
+### 10.1 数据模型与隔离
+
+审核数据继续使用独立表 `mobile_highlight_reviews`（迁移 048），与 `mobile_results` 的 AI 原始结果快照完全分离，不重复保存高光标题、原因、原始区间等可从 `mobile_results` 派生的数据：
+
+| 字段 | 说明 |
+|---|---|
+| `job_id` / `highlight_id` | 联合主键；`job_id` 外键 `mobile_jobs(id) ON DELETE CASCADE` |
+| `owner_id` | 认证上下文账号；读写均校验任务归属，不能由请求参数伪造 |
+| `status` | `pending` / `adopted` / `rejected` |
+| `edited_start_ms` / `edited_end_ms` | 用户修改后的起止毫秒；可空，必须成对且 `0 <= start < end <= duration_ms` |
+| `base_result_version` | 用户提交审核时基于的结果版本（审计） |
+| `result_version` | 审核记录当前绑定的结果版本；AI 重分析产生新版本时由服务端迁移 |
+| `review_version` | 乐观并发版本，从 1 递增 |
+| `created_ms` | 审核记录初次创建时间（迁移 049 新增；旧行以 `updated_at_ms` 回填） |
+| `updated_at_ms` | 最近一次审核写入时间 |
+| `last_request_id` / `last_request_digest` | 单条/批量逐条的幂等键与请求摘要 |
+
+- 隔离：按 `owner_id + job_id` 访问；不同账号访问返回 404，不同 job 互不影响；不同 `result_version` 通过 `base_result_version`/`result_version` 与迁移规则隔离并保留历史。
+- 迁移 049：`049_mobile_highlight_reviews_created_ms.sql` 仅对 `mobile_highlight_reviews` 增加非空 `created_ms` 并回填，不修改任务、结果、预算和授权表；前向幂等可重放，回滚可保留该表与新列（旧代码不读取），不得删除 `mobile_jobs`、`mobile_results`、预算账本或历史审核。
+
+### 10.2 API 契约（认证保护）
+
+所有接口均从 Bearer 认证上下文取得 `owner_id`，请求体不接受 `owner_id`；非法/跨账号任务返回 404；非法时间范围返回 422 `invalid_range`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/mobile/v1/analysis-jobs/{id}/highlight-reviews` | 返回 `schema_version`、`job_id`、`result_version`、`reviews[]`（服务端确认的完整审核状态及版本） |
+| PUT | `/api/mobile/v1/analysis-jobs/{id}/highlight-reviews/{highlight_id}` | 单条增量更新；`Idempotency-Key` 必填；请求体 `expected_review_version`、`base_result_version`、`status`、可选 `edited_start_ms/edited_end_ms`；返回单条记录 |
+| PUT | `/api/mobile/v1/analysis-jobs/{id}/highlight-reviews` | 批量/增量提交；`Idempotency-Key` 必填；请求体 `base_result_version` + `reviews[]`（1–100 条，`highlight_id` 不可重复），每项含 `expected_review_version`、`status`、可选编辑区间；整批原子事务，返回服务端确认的完整 `HighlightReviews` |
+
+错误语义：`409 review_conflict`（逐条乐观版本不匹配）、`409 result_version_conflict`（`base_result_version` 过期）、`409 idempotency_conflict`（同幂等键不同请求内容）、`409 highlight_not_found`、`422 invalid_range`、`409 result_not_ready`。批量接口会先校验全部条目，任一冲突/非法范围整批拒绝且不产生部分写入；同幂等键同内容重复提交按幂等重放返回当前完整审核状态，不递增版本；批次内混有重放项与新写入项时拒绝 `idempotency_conflict`。
+
+完整 OpenAPI 契约已同步生成到 `docs/phase-11.1/mobile-v1.openapi.json` 与 `docs/phase-11.4/mobile-v1.openapi.json`，并由既有 OpenAPI 契约/快照测试校验。
+
+### 10.3 一致性处理
+
+- 请求超时但服务端已成功写入：客户端保留稳定 `Idempotency-Key` 重试，服务端按 `last_request_id + last_request_digest` 识别重放，不重复递增 `review_version`。
+- 同一审核重复提交：单条与批量均幂等；批量使用按 `job_id/highlight_id/key` 派生的逐条键。
+- 多设备并发修改：`expected_review_version` 乐观并发；旧版本写入返回 `409 review_conflict`，较新版本保留，客户端刷新后重新编辑。
+- AI 重新分析产生新 `result_version`：读取/写入时服务端将审核记录迁移到新结果版本并递增 `review_version`，保留 `base_result_version`、用户编辑区间与状态；被拒绝审核不重新赋予区间；新结果缺失对应高光或区间非法时不静默覆盖，返回 `conflict` 保留原记录。
+- 部分写入失败与重试：批量事务保证要么全部成功/重放，要么全部回滚；客户端按相同幂等键重试。
+- 备份/恢复：`scripts/ops_restore.py` 的 `verify_backup` 与一致性比对已纳入 `mobile_highlight_reviews`（校验 owner 与任务一致、状态、版本、时间戳与编辑区间），损坏审核记录会使校验失败。
+
+### 10.4 云端与本地数据边界（与 Android 约定）
+
+| 数据 | 云端后端 | Android 本地 |
+|---|---|---|
+| AI 原始结果（总结/高光/版本） | `mobile_results`（权威） | `AiSnapshotStore`（离线缓存） |
+| 逐条人工审核状态、编辑区间、审核版本 | `mobile_highlight_reviews`（卸载重装恢复来源，权威） | `FileAiHighlightReviewStore`（离线缓存与待同步队列，按账号/任务隔离） |
+| 上传/任务幂等与预算 | SQLite 账本（权威） | 仅任务状态缓存，不保存长期密钥 |
+
+冲突合并规则由 Android 实现：云端最新结果 > 较新云端审核 > 本地待同步且版本不低于云端的审核 > AI 原始推荐；较新云端版本不被旧本地缓存覆盖，冲突后刷新云端并按云端最新审核展示。
+
+### 10.5 测试与真机证据（2026-12-24）
+
+- 后端新增/扩展 `tests/test_mobile_highlight_reviews.py`（创建/更新/查询、接受/拒绝/编辑区间、跨账号/跨 job/resultVersion 隔离、批量原子与幂等、重复提交、并发冲突、非法范围、结果版本迁移、迁移 048/049 前向升级与 `created_ms` 回填、备份验校），`tests/test_backup_restore.py` 等迁移计数断言同步更新。
+- 实际执行：`.venv/bin/python -m pytest -q tests/test_mobile_highlight_reviews.py`：**11 passed**；全量 `.venv/bin/python -m pytest -q`：**1032 passed, 13 skipped**（跳过项为当前 macOS 非 root 环境既有 Linux 权限测试）。
+- 真实 Android 卸载重装 E2E（见 Android 仓库 `docs/management/ai-04-e2e/ACCEPTANCE.md` 与 `evidence/e2e-report.json`，运行时间 `2026-12-24T11:01:51+0800` → `11:04:06+0800`）：接受 1 条高光并修改为 `1500–4500ms`、拒绝 1 条高光，批量写入云端；`adb uninstall` 后重装并仅凭账号 + `liveId` 恢复 `jobId=job_8e9d6c7d39c48b68f49d1f3b78171a76`、`resultVersion=2`、两条审核状态与区间；恢复阶段 `UploadGrant=0`、`CreateJob=0`、ASR/LLM 调用增量 `0`、预算 `spent=3520 micros` 不变。
+- 未执行/待验证：生产数据库实际迁移与部署、真实 OSS/ASR/LLM 调用、API 28–35 及其他品牌真机矩阵、真实后端 UI 手工逐屏冒烟。

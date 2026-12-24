@@ -338,8 +338,8 @@ class FakeProviderTransport(httpx.AsyncBaseTransport):
                                     "text": "第一段直播内容，主播聊了最近的日常生活。",
                                 },
                                 {
-                                    "begin_time": 12000,
-                                    "end_time": 17000,
+                                    "begin_time": 3500,
+                                    "end_time": 6500,
                                     "text": "第二段直播内容，主播回答了观众的提问。",
                                 },
                             ],

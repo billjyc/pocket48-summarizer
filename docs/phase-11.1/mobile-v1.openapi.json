@@ -474,6 +474,71 @@
             }
           }
         }
+      },
+      "put": {
+        "summary": "Update Highlight Reviews",
+        "description": "批量提交人工审核状态：原子事务、逐条乐观并发与幂等键；任一冲突/非法范围整批拒绝。",
+        "operationId": "update_highlight_reviews_analysis_jobs__id__highlight_reviews_put",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HighlightReviewBatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HighlightReviews"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/analysis-jobs/{id}/highlight-reviews/{highlight_id}": {
@@ -1246,6 +1311,91 @@
           "updated_at_ms"
         ],
         "title": "HighlightReview"
+      },
+      "HighlightReviewBatch": {
+        "properties": {
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/components/schemas/HighlightReviewBatchItem"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Reviews"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "base_result_version",
+          "reviews"
+        ],
+        "title": "HighlightReviewBatch"
+      },
+      "HighlightReviewBatchItem": {
+        "properties": {
+          "highlight_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Highlight Id"
+          },
+          "expected_review_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Expected Review Version"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "adopted",
+              "rejected"
+            ],
+            "title": "Status"
+          },
+          "edited_start_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited Start Ms"
+          },
+          "edited_end_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited End Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "highlight_id",
+          "expected_review_version",
+          "status"
+        ],
+        "title": "HighlightReviewBatchItem"
       },
       "HighlightReviewUpdate": {
         "properties": {

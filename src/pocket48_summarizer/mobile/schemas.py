@@ -342,6 +342,37 @@ class HighlightReviewUpdate(Model):
         return self
 
 
+class HighlightReviewBatchItem(Model):
+    highlight_id: Id
+    expected_review_version: int = Field(ge=0, le=2**63 - 1)
+    status: ReviewStatus
+    edited_start_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    edited_end_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+
+    @model_validator(mode="after")
+    def validate_edited_range(self):
+        if (self.edited_start_ms is None) != (self.edited_end_ms is None):
+            raise ValueError("edited range incomplete")
+        if (
+            self.edited_start_ms is not None
+            and self.edited_end_ms <= self.edited_start_ms
+        ):
+            raise ValueError("invalid edited range")
+        return self
+
+
+class HighlightReviewBatch(Model):
+    base_result_version: int = Field(gt=0, le=2**63 - 1)
+    reviews: list[HighlightReviewBatchItem] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def unique_highlights(self):
+        ids = [item.highlight_id for item in self.reviews]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate highlight_id")
+        return self
+
+
 class LiveLookup(Model):
     schema_version: Literal[1]
     live_id: LiveId

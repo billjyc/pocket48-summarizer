@@ -168,6 +168,7 @@ def _seed_job(
     result_version=2,
     live_id=LIVE,
     created_ms=None,
+    highlights=None,
 ):
     now = _next_ms(service) if created_ms is None else created_ms
     uid = f"up_{jid}"
@@ -225,7 +226,14 @@ def _seed_job(
                 (
                     jid,
                     version,
-                    json.dumps(_snapshot(jid, version, source_id=jid)),
+                    json.dumps(
+                        _snapshot(
+                            jid,
+                            version,
+                            source_id=jid,
+                            highlights=highlights,
+                        )
+                    ),
                     now,
                 ),
             )
@@ -237,6 +245,43 @@ async def _put(client, job_id, highlight_id, key, body):
         headers={"Idempotency-Key": key},
         json=body,
     )
+
+
+async def _put_batch(client, job_id, key, body):
+    return await client.put(
+        f"analysis-jobs/{job_id}/highlight-reviews",
+        headers={"Idempotency-Key": key},
+        json=body,
+    )
+
+
+def _two_highlights():
+    return [
+        {
+            "id": "h1",
+            "start_ms": 11000,
+            "end_ms": 15000,
+            "title": "开场",
+            "category": "interaction",
+            "score": 80,
+            "reason": "回应留言",
+            "evidence_segment_ids": ["s1"],
+            "evidence_danmaku_ids": [],
+            "needs_review": True,
+        },
+        {
+            "id": "h2",
+            "start_ms": 20000,
+            "end_ms": 24000,
+            "title": "分享",
+            "category": "emotion",
+            "score": 70,
+            "reason": "日常分享",
+            "evidence_segment_ids": ["s1"],
+            "evidence_danmaku_ids": [],
+            "needs_review": True,
+        },
+    ]
 
 
 def _body(**overrides):
@@ -781,6 +826,7 @@ def test_migration_048_applies_forward_and_preserves_existing_data(tmp_path):
     with closing(database.connect()) as c:
         versions = {row[0] for row in c.execute("SELECT version FROM schema_migrations")}
         assert "048_mobile_highlight_reviews.sql" in versions
+        assert "049_mobile_highlight_reviews_created_ms.sql" in versions
         columns = {
             row[1] for row in c.execute("PRAGMA table_info(mobile_highlight_reviews)")
         }
@@ -794,6 +840,7 @@ def test_migration_048_applies_forward_and_preserves_existing_data(tmp_path):
             "base_result_version",
             "result_version",
             "review_version",
+            "created_ms",
             "updated_at_ms",
             "last_request_id",
             "last_request_digest",
@@ -807,3 +854,344 @@ def test_migration_048_applies_forward_and_preserves_existing_data(tmp_path):
             "SELECT COUNT(*) FROM mobile_results WHERE job_id='legacy_job'"
         ).fetchone()[0] == 1
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_migration_049_backfills_created_ms_preserving_existing_reviews(tmp_path):
+    database_path = tmp_path / "pre-049.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        "CREATE TABLE schema_migrations(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    for migration in sorted(MIGRATIONS.glob("*.sql")):
+        if migration.name >= "049":
+            break
+        connection.executescript(migration.read_text(encoding="utf-8"))
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES(?,datetime('now'))",
+            (migration.name,),
+        )
+        connection.commit()
+    connection.execute(
+        """INSERT INTO users(id,username,username_normalized,password_hash,created_at)
+        VALUES('alice','alice','alice','test',datetime('now'))"""
+    )
+    connection.execute(
+        """INSERT INTO mobile_uploads(id,owner_id,object_key,declaration_json,size_bytes,
+        actual_bytes,state,created_ms,grant_until_ms,reserve_until_ms,verified_ms)
+        VALUES('up_1','alice','mobile/v1/audio/s/1','{}',1,1,'bound',1,900000,7200000,1)"""
+    )
+    connection.execute(
+        """INSERT INTO mobile_jobs(id,owner_id,upload_id,source_json,audio_json,
+        options_json,state,modules_json,warnings_json,created_ms,updated_ms,
+        next_run_ms,result_version,live_id)
+        VALUES('legacy_job','alice','up_1','{}','{}','{}','completed','{}','[]',10,10,10,2,?)""",
+        (LIVE,),
+    )
+    connection.execute(
+        """INSERT INTO mobile_highlight_reviews(job_id,highlight_id,owner_id,status,
+        edited_start_ms,edited_end_ms,base_result_version,result_version,review_version,
+        updated_at_ms,last_request_id,last_request_digest)
+        VALUES('legacy_job','h1','alice','adopted',12000,14000,2,2,3,555,'key','digest')"""
+    )
+    connection.commit()
+    connection.close()
+
+    database = Database(database_path)
+    database.initialize()
+    with closing(database.connect()) as c:
+        row = c.execute(
+            """SELECT created_ms,updated_at_ms,review_version,edited_start_ms,edited_end_ms
+            FROM mobile_highlight_reviews WHERE job_id='legacy_job' AND highlight_id='h1'"""
+        ).fetchone()
+        assert dict(row) == {
+            "created_ms": 555,
+            "updated_at_ms": 555,
+            "review_version": 3,
+            "edited_start_ms": 12000,
+            "edited_end_ms": 14000,
+        }
+
+
+async def test_batch_review_updates_are_atomic_idempotent_and_validated(mobile):
+    client, service = mobile
+    owner = service.repo.authenticate(client.headers["Authorization"].split()[1])
+    _seed_job(
+        service,
+        owner,
+        jid="job_batch",
+        highlights=_two_highlights(),
+    )
+    body = {
+        "base_result_version": 2,
+        "reviews": [
+            {
+                "highlight_id": "h1",
+                "expected_review_version": 0,
+                "status": "adopted",
+                "edited_start_ms": 12000,
+                "edited_end_ms": 14000,
+            },
+            {
+                "highlight_id": "h2",
+                "expected_review_version": 0,
+                "status": "rejected",
+            },
+        ],
+    }
+    created = await _put_batch(client, "job_batch", "batch-1", body)
+    assert created.status_code == 200, created.text
+    snapshot = created.json()
+    assert snapshot["result_version"] == 2
+    by_id = {item["highlight_id"]: item for item in snapshot["reviews"]}
+    assert set(by_id) == {"h1", "h2"}
+    assert by_id["h1"]["status"] == "adopted"
+    assert by_id["h1"]["edited_start_ms"] == 12000
+    assert by_id["h1"]["edited_end_ms"] == 14000
+    assert by_id["h1"]["review_version"] == 1
+    assert by_id["h2"]["status"] == "rejected"
+    assert "edited_start_ms" not in by_id["h2"]
+    assert by_id["h2"]["review_version"] == 1
+    with closing(service.repo.db.connect()) as c:
+        first_created = c.execute(
+            """SELECT created_ms,updated_at_ms FROM mobile_highlight_reviews
+            WHERE job_id='job_batch' AND highlight_id='h1'"""
+        ).fetchone()
+    assert first_created["created_ms"] > 0
+
+    # Timeout retry: same key + same body is idempotent and does not bump versions.
+    replay = await _put_batch(client, "job_batch", "batch-1", body)
+    assert replay.status_code == 200, replay.text
+    assert {
+        item["highlight_id"]: item["review_version"]
+        for item in replay.json()["reviews"]
+    } == {"h1": 1, "h2": 1}
+
+    conflict_key = await _put_batch(
+        client,
+        "job_batch",
+        "batch-1",
+        {
+            **body,
+            "reviews": [
+                {**body["reviews"][0], "status": "pending"},
+                body["reviews"][1],
+            ],
+        },
+    )
+    assert conflict_key.status_code == 409
+    assert conflict_key.json()["error"]["code"] == "idempotency_conflict"
+
+    # Single item incremental update keeps the other review and created_ms intact.
+    updated = await _put_batch(
+        client,
+        "job_batch",
+        "batch-2",
+        {
+            "base_result_version": 2,
+            "reviews": [
+                {
+                    "highlight_id": "h1",
+                    "expected_review_version": 1,
+                    "status": "adopted",
+                    "edited_start_ms": 12500,
+                    "edited_end_ms": 14500,
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    by_id = {item["highlight_id"]: item for item in updated.json()["reviews"]}
+    assert by_id["h1"]["review_version"] == 2
+    assert by_id["h1"]["edited_start_ms"] == 12500
+    assert by_id["h2"]["review_version"] == 1
+    assert by_id["h2"]["status"] == "rejected"
+    with closing(service.repo.db.connect()) as c:
+        row = c.execute(
+            """SELECT created_ms,updated_at_ms FROM mobile_highlight_reviews
+            WHERE job_id='job_batch' AND highlight_id='h1'"""
+        ).fetchone()
+        assert row["created_ms"] == first_created["created_ms"]
+        assert row["updated_at_ms"] >= first_created["updated_at_ms"]
+
+    # Atomic partial failure: second item invalid => first item is not written.
+    atomic_fail = await _put_batch(
+        client,
+        "job_batch",
+        "batch-3",
+        {
+            "base_result_version": 2,
+            "reviews": [
+                {
+                    "highlight_id": "h1",
+                    "expected_review_version": 2,
+                    "status": "rejected",
+                },
+                {
+                    "highlight_id": "h2",
+                    "expected_review_version": 1,
+                    "status": "adopted",
+                    "edited_start_ms": 5000,
+                    "edited_end_ms": 4000,
+                },
+            ],
+        },
+    )
+    assert atomic_fail.status_code == 422
+    after_fail = await client.get("analysis-jobs/job_batch/highlight-reviews")
+    by_id = {item["highlight_id"]: item for item in after_fail.json()["reviews"]}
+    assert by_id["h1"]["review_version"] == 2
+    assert by_id["h1"]["status"] == "adopted"
+    assert by_id["h2"]["review_version"] == 1
+
+    # Stale expected version conflicts without partial writes.
+    stale = await _put_batch(
+        client,
+        "job_batch",
+        "batch-4",
+        {
+            "base_result_version": 2,
+            "reviews": [
+                {
+                    "highlight_id": "h1",
+                    "expected_review_version": 1,
+                    "status": "pending",
+                },
+                {
+                    "highlight_id": "h2",
+                    "expected_review_version": 1,
+                    "status": "adopted",
+                },
+            ],
+        },
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "review_conflict"
+    after_stale = await client.get("analysis-jobs/job_batch/highlight-reviews")
+    by_id = {item["highlight_id"]: item for item in after_stale.json()["reviews"]}
+    assert by_id["h1"]["review_version"] == 2
+    assert by_id["h2"]["review_version"] == 1
+    assert by_id["h2"]["status"] == "rejected"
+
+    # Result version mismatch, unknown highlight, duplicate highlight and bad range.
+    wrong_version = await _put_batch(
+        client,
+        "job_batch",
+        "batch-5",
+        {**body, "base_result_version": 1},
+    )
+    assert wrong_version.status_code == 409
+    assert wrong_version.json()["error"]["code"] == "result_version_conflict"
+    missing = await _put_batch(
+        client,
+        "job_batch",
+        "batch-6",
+        {
+            "base_result_version": 2,
+            "reviews": [
+                {
+                    "highlight_id": "missing",
+                    "expected_review_version": 0,
+                    "status": "adopted",
+                }
+            ],
+        },
+    )
+    assert missing.status_code == 409
+    assert missing.json()["error"]["code"] == "highlight_not_found"
+    duplicate = await _put_batch(
+        client,
+        "job_batch",
+        "batch-7",
+        {
+            "base_result_version": 2,
+            "reviews": [
+                {
+                    "highlight_id": "h1",
+                    "expected_review_version": 2,
+                    "status": "pending",
+                },
+                {
+                    "highlight_id": "h1",
+                    "expected_review_version": 2,
+                    "status": "rejected",
+                },
+            ],
+        },
+    )
+    assert duplicate.status_code == 422
+    bad_range = await _put_batch(
+        client,
+        "job_batch",
+        "batch-8",
+        {
+            "base_result_version": 2,
+            "reviews": [
+                {
+                    "highlight_id": "h1",
+                    "expected_review_version": 2,
+                    "status": "adopted",
+                    "edited_start_ms": 899000,
+                    "edited_end_ms": 950000,
+                }
+            ],
+        },
+    )
+    assert bad_range.status_code == 422
+    assert bad_range.json()["error"]["code"] == "invalid_range"
+
+    # Cross-account access is rejected without leaking job existence.
+    await login(client, "bob")
+    bob_get = await client.get("analysis-jobs/job_batch/highlight-reviews")
+    assert bob_get.status_code == 404
+    bob_put = await _put_batch(client, "job_batch", "batch-bob", body)
+    assert bob_put.status_code == 404
+
+
+def test_backup_restore_covers_highlight_reviews(tmp_path):
+    import shutil
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+    import ops_restore
+
+    database_path = tmp_path / "reviews.sqlite3"
+    Database(database_path).initialize()
+    with closing(sqlite3.connect(database_path)) as c:
+        c.execute(
+            """INSERT INTO users(id,username,username_normalized,password_hash,created_at)
+            VALUES('alice','alice','alice','test',datetime('now')),
+                  ('bob','bob','bob','test',datetime('now'))"""
+        )
+        c.execute(
+            """INSERT INTO mobile_uploads(id,owner_id,object_key,declaration_json,size_bytes,
+            actual_bytes,state,created_ms,grant_until_ms,reserve_until_ms,verified_ms)
+            VALUES('up_1','alice','mobile/v1/audio/s/1','{}',1,1,'bound',1,900000,7200000,1)"""
+        )
+        c.execute(
+            """INSERT INTO mobile_jobs(id,owner_id,upload_id,source_json,audio_json,
+            options_json,state,modules_json,warnings_json,created_ms,updated_ms,
+            next_run_ms,result_version,live_id)
+            VALUES('job1','alice','up_1','{}','{}','{}','completed','{}','[]',10,10,10,2,?)""",
+            (LIVE,),
+        )
+        c.execute(
+            """INSERT INTO mobile_highlight_reviews(job_id,highlight_id,owner_id,status,
+            edited_start_ms,edited_end_ms,base_result_version,result_version,review_version,
+            created_ms,updated_at_ms)
+            VALUES('job1','h1','alice','adopted',12000,14000,2,2,1,100,200)"""
+        )
+        c.commit()
+    summary = ops_restore.verify_backup(database_path, MIGRATIONS)
+    assert summary["highlight_reviews"] == {"count": 1}
+    backup_dir = tmp_path / "preserve"
+    backup_dir.mkdir()
+    backup = backup_dir / "restored.sqlite3"
+    shutil.copy2(database_path, backup)
+    ops_restore.verify_backup(backup, MIGRATIONS)
+    with closing(sqlite3.connect(backup)) as c:
+        c.execute(
+            "UPDATE mobile_highlight_reviews SET owner_id='bob' WHERE job_id='job1'"
+        )
+        c.commit()
+    with pytest.raises(ops_restore.VerifyError):
+        ops_restore.verify_backup(backup, MIGRATIONS)

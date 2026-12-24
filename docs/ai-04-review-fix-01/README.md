@@ -124,3 +124,14 @@
 3. 仅单台 OPPO Android 16 / API 36 设备可用，API 28–35 及其他品牌兼容性矩阵未扩大。
 4. 重新分析复用既有扫描调用，未产生额外 Provider 调用与预算支出；若产品要求重新分析必须重新调用 LLM，需要另行确认语义与实现。
 5. 结论：**D1 PASS，D2 PASS，原 AI-04 核心恢复测试保持 PASS，无重复 AI 费用，无账号数据泄露**；未执行生产迁移、生产配置变更、生产部署与自动合并。
+
+## 7. AI-04-FIX-01 增补（批量审核、created_ms、备份校验与双高光 E2E）
+
+在 2026-12-24 真实卸载重装 E2E 发现“人工审核仅本地保存”后，本分支补充：
+
+- 迁移 `049_mobile_highlight_reviews_created_ms.sql`：为 `mobile_highlight_reviews` 增加并回填 `created_ms`；单条与批量写入均显式维护创建/更新时间，更新不清空创建时间。
+- 新增批量增量接口 `PUT /api/mobile/v1/analysis-jobs/{id}/highlight-reviews`：原子事务、逐条 `expected_review_version` 乐观并发、逐条幂等摘要（`batch:` 派生键）、整批非法范围/冲突回滚、返回服务端确认的完整 `HighlightReviews`；单条 PUT 与 GET 契约保持不变。
+- `scripts/ops_restore.py`：备份校验与一致性 diff 覆盖 `mobile_highlight_reviews`（owner、状态、版本、时间戳、编辑区间）。
+- OpenAPI 快照 `docs/phase-11.1/mobile-v1.openapi.json`、`docs/phase-11.4/mobile-v1.openapi.json` 已重新生成。
+- 测试：`tests/test_mobile_highlight_reviews.py` 扩至 11 项（批量原子/幂等/冲突/非法范围/跨账号/迁移 049/备份恢复），迁移计数断言更新；实际执行 `pytest -q` 全量 **1032 passed, 13 skipped**。
+- E2E：Mock ASR 调整出两条有效高光，真机场景接受 1 条并编辑为 `1500–4500ms`、拒绝 1 条，真实 `adb uninstall` 重装后两条审核与区间完整恢复；详细契约、数据边界与证据见 `docs/ai-04/README.md` 第 10 节及 Android 仓库 `docs/management/ai-04-e2e/ACCEPTANCE.md`。
