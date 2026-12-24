@@ -414,6 +414,31 @@ def verify_backup(backup: Path, migrations_dir: Path) -> dict[str, Any]:
             ).fetchone()[0]
             if invalid_leases:
                 raise VerifyError("backup has inconsistent mobile job leases")
+        review_summary: dict[str, Any] | None = None
+        if _has_table(connection, "mobile_highlight_reviews"):
+            review_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM mobile_highlight_reviews"
+                ).fetchone()[0]
+            )
+            created_column = "r.created_ms" if "created_ms" in _columns(
+                connection, "mobile_highlight_reviews"
+            ) else "r.updated_at_ms"
+            invalid_reviews = connection.execute(
+                f"""SELECT COUNT(*) FROM mobile_highlight_reviews r
+                JOIN mobile_jobs j ON j.id = r.job_id
+                WHERE r.owner_id != j.owner_id
+                   OR r.status NOT IN ('pending','adopted','rejected')
+                   OR r.base_result_version <= 0 OR r.result_version <= 0
+                   OR r.review_version <= 0 OR r.updated_at_ms < 0
+                   OR {created_column} < 0
+                   OR ((r.edited_start_ms IS NULL) != (r.edited_end_ms IS NULL))
+                   OR (r.edited_start_ms IS NOT NULL AND
+                       (r.edited_start_ms < 0 OR r.edited_end_ms <= r.edited_start_ms))"""
+            ).fetchone()[0]
+            if int(invalid_reviews) > 0:
+                raise VerifyError("backup has invalid mobile highlight reviews")
+            review_summary = {"count": review_count}
         budget_summary: dict[str, Any] | None = None
         if _has_table(connection, "mobile_budget"):
             ledger = connection.execute(
@@ -512,6 +537,7 @@ def verify_backup(backup: Path, migrations_dir: Path) -> dict[str, Any]:
             "migration_names": sorted(migrations),
             "tasks": task_counts,
             "budget": budget_summary,
+            "highlight_reviews": review_summary,
         }
     except sqlite3.Error as exc:
         raise VerifyError(f"backup unreadable or corrupt: {exc}") from exc
@@ -840,6 +866,28 @@ def audit_restore_diff(current_db: Path, backup_db: Path) -> dict[str, Any]:
             result_expr,
         )
         categories["results"] = _diff_counts(results_current, results_backup)
+        reviews_expr = (
+            "owner_id, status, edited_start_ms, edited_end_ms, "
+            "base_result_version, result_version, review_version, updated_at_ms"
+            if _has_table(current, "mobile_highlight_reviews")
+            and _has_table(backup, "mobile_highlight_reviews")
+            else "1"
+        )
+        reviews_current = _map_rows(
+            current,
+            "mobile_highlight_reviews",
+            ("job_id", "highlight_id"),
+            reviews_expr,
+        )
+        reviews_backup = _map_rows(
+            backup,
+            "mobile_highlight_reviews",
+            ("job_id", "highlight_id"),
+            reviews_expr,
+        )
+        categories["highlight_reviews"] = _diff_counts(
+            reviews_current, reviews_backup
+        )
 
         reconciliations_current = (
             int(
@@ -936,6 +984,7 @@ def audit_restore_diff(current_db: Path, backup_db: Path) -> dict[str, Any]:
             "summary_nodes",
             "highlight_calls",
             "results",
+            "highlight_reviews",
         ):
             value = categories.get(key) or {}
             if any(

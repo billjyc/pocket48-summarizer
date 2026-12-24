@@ -45,6 +45,15 @@ class StageFailure(Exception):
         self.safe_to_repeat = safe_to_repeat
 
 
+class AuthorizationHold(Exception):
+    """A transient authorization/safety hold: keep the job queued for retry."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class AnalysisAdapter(Protocol):
     # execute must resume the same operation after lease loss, never blindly resubmit.
     provenance: Provenance
@@ -336,7 +345,15 @@ class MobileWorker:
                     c, self.settings, jid, stage=stage
                 )
             except authorization.GrantRefused as exc:
-                raise StageFailure(False, code=exc.code) from exc
+                if authorization.is_permanent_refusal(exc.code):
+                    self.refuse(c, row, stage, exc, now)
+                    return None
+                if exc.code == "restore_safety_gate":
+                    self.safety_gate = True
+                    return None
+                # Transient gate/storage refusal: roll back this claim and leave
+                # the queued job for a later retry instead of failing it.
+                raise StageFailure(True, code=exc.code) from exc
             epoch = slot["epoch"] + 1
             modules = json.loads(row["modules_json"])
             modules[MODULE[stage]] = "running"
@@ -384,6 +401,57 @@ class MobileWorker:
                     ),
                 )
             return jid, stage, epoch, attempt, op
+
+    def refuse(self, c, row, stage, exc, now):
+        """Persist an explicit terminal state when the worker refuses authorization.
+
+        A queued reanalysis that the grant scope cannot execute must never stay
+        queued forever: keep any published result_version intact and mark the
+        job failed/partial_failed so by-live queries fall back to visible history.
+        """
+        jid = row["id"]
+        modules = json.loads(row["modules_json"])
+        if stage in MODULE:
+            modules[MODULE[stage]] = "failed"
+        state = (
+            "partial_failed"
+            if row["result_version"] > 0 or stage == "summarizing"
+            else "failed"
+        )
+        error = {
+            "code": exc.code or "authorization_refused",
+            "message": exc.message or "当前授权范围不包含请求能力",
+            "retryable": False,
+            "request_id": secrets.token_hex(16),
+        }
+        c.execute(
+            """UPDATE mobile_jobs SET state=?,modules_json=?,error_json=?,failed_stage=?,
+            revision=revision+1,updated_ms=?,next_run_ms=?,lease_owner=NULL,
+            lease_until_ms=NULL WHERE id=?""",
+            (
+                state,
+                encode(modules),
+                encode(error),
+                stage,
+                now,
+                now,
+                jid,
+            ),
+        )
+        c.execute(
+            """UPDATE mobile_stages SET submit_state='failed',ended_ms=?
+            WHERE job_id=? AND stage=? AND submit_state='pending'""",
+            (now, jid, stage),
+        )
+        slot = c.execute("SELECT job_id FROM mobile_slots WHERE id=1").fetchone()
+        if slot is not None and slot["job_id"] == jid:
+            self.release(c)
+        log.warning(
+            "Mobile claim refused: job=%s stage=%s code=%s",
+            jid,
+            stage,
+            error["code"],
+        )
 
     def inputs(self, jid, stage):
         with closing(self.repo.db.connect()) as c:
@@ -655,14 +723,43 @@ class MobileWorker:
     def verify_paid_execution(self, jid: str, stage: str) -> None:
         if self.safety_gate or restore_gate_active(self.settings):
             self.safety_gate = True
-            raise StageFailure(False, code="restore_safety_gate")
+            raise AuthorizationHold("restore_safety_gate", "恢复安全门禁生效：付费分析已暂停")
         with closing(self.repo.db.connect()) as c:
             try:
                 authorization.verify_job_authorization(
                     c, self.settings, jid, stage=stage
                 )
             except authorization.GrantRefused as exc:
-                raise StageFailure(False, code=exc.code) from exc
+                if authorization.is_permanent_refusal(exc.code):
+                    raise StageFailure(False, code=exc.code) from exc
+                if exc.code == "restore_safety_gate":
+                    self.safety_gate = True
+                raise AuthorizationHold(exc.code, exc.message) from exc
+
+    def defer(self, claim, hold: AuthorizationHold):
+        """Roll a claimed stage back to queued without executing or failing it."""
+        jid, stage, epoch, _, _ = claim
+        with self.repo.transaction() as c:
+            now = self.repo.clock()
+            row = self.owned(c, jid, epoch, now)
+            if not row:
+                return
+            modules = json.loads(row["modules_json"])
+            if stage in MODULE and modules.get(MODULE[stage]) == "running":
+                modules[MODULE[stage]] = "pending"
+            c.execute(
+                """UPDATE mobile_jobs SET state='queued',modules_json=?,
+                revision=revision+1,updated_ms=?,next_run_ms=?,
+                lease_owner=NULL,lease_until_ms=NULL WHERE id=?""",
+                (encode(modules), now, now, jid),
+            )
+            self.release(c)
+            log.warning(
+                "Mobile stage deferred for authorization: job=%s stage=%s code=%s",
+                jid,
+                stage,
+                hold.code,
+            )
 
     async def run_one(self):
         if not self.adapter:
@@ -683,6 +780,9 @@ class MobileWorker:
         if await asyncio.to_thread(self.renew, jid, epoch):
             try:
                 await asyncio.to_thread(self.verify_paid_execution, jid, stage)
+            except AuthorizationHold as hold:
+                await asyncio.to_thread(self.defer, claim, hold)
+                return False
             except StageFailure as exc:
                 failure = exc
             if failure is None:

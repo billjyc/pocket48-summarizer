@@ -145,7 +145,7 @@ def test_backup_includes_committed_wal_frames_and_verifies(
         assert states == {"job1": "queued", "wal-job": "queued"}
         assert connection.execute(
             "SELECT COUNT(*) FROM schema_migrations"
-        ).fetchone()[0] == 46
+        ).fetchone()[0] == 49
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         connection.close()

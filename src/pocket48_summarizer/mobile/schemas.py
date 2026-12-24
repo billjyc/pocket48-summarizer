@@ -17,6 +17,9 @@ MAX_BYTES = 256 * 1024 * 1024
 MAX_BODY = 256 * 1024
 MAX_ITEMS = 2000
 Id = Annotated[str, Field(min_length=1, max_length=128)]
+LiveId = Annotated[
+    str, Field(min_length=1, max_length=128, pattern=r"^[0-9A-Za-z_-]+$")
+]
 Duration = Annotated[int, Field(gt=0, le=MAX_MS)]
 Offset = Annotated[int, Field(ge=-MAX_MS, le=MAX_MS)]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -56,6 +59,10 @@ class Source(Model):
     duration_ms: Duration
 
 
+class CreateSource(Source):
+    live_id: LiveId | None = None
+
+
 class Audio(Model):
     audio_sha256: Digest
     duration_ms: Duration
@@ -88,7 +95,7 @@ class Options(Model):
 class Create(Model):
     schema_version: Literal[1]
     upload_id: Id
-    source: Source
+    source: CreateSource
     audio: Audio
     danmaku: Inline | NoDanmaku = Field(discriminator="mode")
     options: Options
@@ -177,7 +184,12 @@ class Capabilities(Model):
     analysis_enabled: bool
     highlights_enabled: bool
     profiles: list[Profile]
-    features: list[str]
+    features: list[str] = Field(
+        description=(
+            "当前服务与授权策略实际开放的能力；highlight_reanalysis 仅在多批次 "
+            "Grant 策略且服务开启重分析时返回，Legacy v1 不返回该能力"
+        )
+    )
     max_json_bytes: int
     max_inline_items: int
 
@@ -253,3 +265,123 @@ class Result(Source):
     modules: Modules
     warnings: list[str]
     provenance: Provenance
+
+
+LookupState = Literal[
+    "not_found",
+    "pending",
+    "completed",
+    "partial_failed",
+    "failed",
+    "cancelled",
+]
+JobState = Literal[
+    "queued",
+    "transcribing",
+    "normalizing",
+    "summarizing",
+    "highlighting",
+    "completed",
+    "failed",
+    "partial_failed",
+    "cancelling",
+    "cancelled",
+]
+
+
+ReviewStatus = Literal["pending", "adopted", "rejected"]
+ReviewConflict = Literal["highlight_missing", "range_invalid"]
+
+
+class HighlightReview(Model):
+    highlight_id: Id
+    status: ReviewStatus
+    edited_start_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    edited_end_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+    base_result_version: int = Field(gt=0, le=2**63 - 1)
+    result_version: int = Field(gt=0, le=2**63 - 1)
+    review_version: int = Field(gt=0, le=2**63 - 1)
+    updated_at_ms: int = Field(ge=0, le=2**63 - 1)
+    conflict: ReviewConflict | None = None
+
+    @model_validator(mode="after")
+    def validate_edited_range(self):
+        if (self.edited_start_ms is None) != (self.edited_end_ms is None):
+            raise ValueError("edited range incomplete")
+        if (
+            self.edited_start_ms is not None
+            and self.edited_end_ms <= self.edited_start_ms
+        ):
+            raise ValueError("invalid edited range")
+        return self
+
+
+class HighlightReviews(Model):
+    schema_version: Literal[1]
+    job_id: Id
+    result_version: int = Field(ge=0, le=2**63 - 1)
+    reviews: list[HighlightReview] = Field(max_length=100)
+
+
+class HighlightReviewUpdate(Model):
+    expected_review_version: int = Field(ge=0, le=2**63 - 1)
+    base_result_version: int = Field(gt=0, le=2**63 - 1)
+    status: ReviewStatus
+    edited_start_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    edited_end_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+
+    @model_validator(mode="after")
+    def validate_edited_range(self):
+        if (self.edited_start_ms is None) != (self.edited_end_ms is None):
+            raise ValueError("edited range incomplete")
+        if (
+            self.edited_start_ms is not None
+            and self.edited_end_ms <= self.edited_start_ms
+        ):
+            raise ValueError("invalid edited range")
+        return self
+
+
+class HighlightReviewBatchItem(Model):
+    highlight_id: Id
+    expected_review_version: int = Field(ge=0, le=2**63 - 1)
+    status: ReviewStatus
+    edited_start_ms: int | None = Field(default=None, ge=0, le=MAX_MS)
+    edited_end_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+
+    @model_validator(mode="after")
+    def validate_edited_range(self):
+        if (self.edited_start_ms is None) != (self.edited_end_ms is None):
+            raise ValueError("edited range incomplete")
+        if (
+            self.edited_start_ms is not None
+            and self.edited_end_ms <= self.edited_start_ms
+        ):
+            raise ValueError("invalid edited range")
+        return self
+
+
+class HighlightReviewBatch(Model):
+    base_result_version: int = Field(gt=0, le=2**63 - 1)
+    reviews: list[HighlightReviewBatchItem] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def unique_highlights(self):
+        ids = [item.highlight_id for item in self.reviews]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate highlight_id")
+        return self
+
+
+class LiveLookup(Model):
+    schema_version: Literal[1]
+    live_id: LiveId
+    status: LookupState
+    job_id: Id | None = None
+    job_status: JobState | None = None
+    revision: int | None = None
+    result_version: int | None = None
+    modules: Modules | None = None
+    warnings: list[str] | None = None
+    error: Error | None = None
+    result: Result | None = None

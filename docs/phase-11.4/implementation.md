@@ -5,7 +5,7 @@
 | 环境变量 | 默认值 | 用途 |
 |---|---|---|
 | MOBILE_HIGHLIGHTS_ENABLED | false | 开放首次分析的 options.highlights |
-| MOBILE_HIGHLIGHT_REANALYSIS_ENABLED | false | 依赖前项，额外开放 highlight_reanalysis |
+| MOBILE_HIGHLIGHT_REANALYSIS_ENABLED | false | 依赖前项，仅在 Grant 策略（或未启用单任务门禁）时宣告并开放 highlight_reanalysis；Legacy v1 不宣告该能力，且 API 在入队前拒绝重分析（403 authorization_scope_mismatch） |
 | MOBILE_HIGHLIGHT_TIMEOUT_SECONDS | 180 | 高光单次总超时，取此值与 LLM_TIMEOUT_SECONDS 的较小值，最大 600 秒 |
 | MOBILE_HIGHLIGHT_WINDOW_MS | 10000 | 统计窗口，范围 1000–60000 |
 | MOBILE_HIGHLIGHT_LAG_MS | 3000 | 反应滞后，范围 0–30000 |
@@ -16,7 +16,7 @@
 
 1. GET /api/mobile/v1/capabilities 检查 highlights_enabled 与 features。使用原创建接口并提供 options.highlights=true。只对用户同意上传的消息使用 inline。首次会调用付费模型。无有效消息走纯语义。静音直接跳过高光。
 2. 读任务状态，按 result_version 刷新 /result。结果中的模块状态只反映该快照。高光失败仍可查看总结。空结果先看模块和 warnings，no_semantic_events 表示模型没有提名，below_threshold 包括区间或评分未通过的提名。证据摘录来自锚点原文，可能有转录错误。候选都要人工审核。
-3. 能力包含 highlight_reanalysis 时，用户可主动 POST /api/mobile/v1/analysis-jobs/{id}/highlight-runs。沿用 Bearer、JSON 及 Idempotency-Key。请求见 [examples.json 的 reanalysis](examples.json)，base_result_version 换成手机当前快照版本。reuse 继承该快照关联弹幕，none 不参加排名，inline 完整替换。保留原始输入。prefer 和 avoid 不可重复或交叉。
+3. 能力包含 highlight_reanalysis 时，用户可主动 POST /api/mobile/v1/analysis-jobs/{id}/highlight-runs。沿用 Bearer、JSON 及 Idempotency-Key。请求见 [examples.json 的 reanalysis](examples.json)，base_result_version 换成手机当前快照版本。reuse 继承该快照关联弹幕，none 不参加排名，inline 完整替换。保留原始输入。prefer 和 avoid 不可重复或交叉。Legacy v1（g4b-one-job-v1）不具备该 scope：capabilities 不返回 highlight_reanalysis，API 入队前返回 403 authorization_scope_mismatch，不创建 queued 任务、不消耗预算、不调用供应商、不修改已有结果；客户端旧版/未知能力按关闭处理。Grant v2（g4b-multi-grant-v2）仅在任务关联已消费批次范围包含 highlight_reanalysis 时允许，Worker 对不可恢复授权错误写入明确失败终态，不再永久 queued。
 4. 202 表示已入队，200 表示重复请求或排名配置未改变。轮次运行、失败或取消时旧快照不被覆盖。409 version_conflict 先刷新状态；paid_scan_required 先明确授权，再以新键提交 allow_paid_scan=true。410 evidence_expired 不自动重传。相同用户每滚动 24 小时最多 2 次扫描轮次、20 次缓存重排。任务累计上限 64 次、1200000 预留 tokens；每个逻辑调用键最多 1 次且不自动重试。未决请求不可用新键绕过。
 5. 服务端仅向模型发送主块和上下文的局部引用、转写文本及主块标记。偏好和弹幕仅在本机参与排名。调整本地审核状态、模板、导出范围不应触发任何分析请求。
 

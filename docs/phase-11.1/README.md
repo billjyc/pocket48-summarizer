@@ -5,7 +5,7 @@
 | 交付物 | 使用方式 |
 |---|---|
 | [后端源码基线 OpenAPI](baseline.openapi.json) | 本地隔离目录从 FastAPI 0.141.1 的 app.openapi() 导出，65 条路径，未访问生产环境 |
-| [FastAPI 实际导出的移动端 OpenAPI](mobile-v1.openapi.json) | 相对服务器路径 /api/mobile/v1，共 11 条路径，供 11.2 Mock 联调 |
+| [FastAPI 实际导出的移动端 OpenAPI](mobile-v1.openapi.json) | 相对服务器路径 /api/mobile/v1，共 12 条路径（含 AI-04 按直播 ID 查询），供 11.2 Mock 联调 |
 | [一组关联 JSON](examples.json) | 按 schema 名取值。虚构签名、摘要和格式，仅演示请求及高光失败时如何取回总结 |
 
 ### 当前实现与启用条件
@@ -125,7 +125,8 @@ sequenceDiagram
 |---|---|
 | 正常执行 | queued → transcribing → normalizing → summarizing → highlighting → completed。未选高光标 skipped，总结后直接完成。无候选以 completed、空数组及原因告警返回 |
 | 远程提交 | 先写 submitting 与稳定调用标识，再发送。收到 remote_id 立即持久化。重启有 ID 则继续轮询。无 ID 且可能已发送时标 remote_outcome_unknown，禁止盲目重发，保留依赖和并发预算直至核对或确认远端截止 |
-| 阶段失败 | 无可用结果为 failed，有已完成总结为 partial_failed。仅对安全可重放的超时、429、5xx 最多自动重试 2 次，退避 5/30 s 加抖动并尊重 Retry-After。参数错误不重试 |
+| 阶段失败 | 无可用结果为 failed，有已完成总结为 partial_failed。仅对安全可重放的超时、429、5xx 最多自动重试 2 次，退避 5/30 s 加抖动并尊重 Retry-After。参数错误不重试。永久性授权范围错误（authorization_scope_mismatch / authorization_expired / authorization_revoked）直接进入明确失败终态（保留已发布 result_version），不重试、不留在 queued |
+| 临时授权/安全门禁 | restore_safety_gate 或临时授权门禁不可用：不标记失败，Worker 保持/回退任务为 queued 并释放 lease，门禁恢复或状态修复后从原阶段继续；不产生供应商调用 |
 | 手动 retry | 仅允许 retryable 的 failed 或 partial_failed。记录新 attempt、清除当前错误，回 queued 后按检查点直达失败阶段。规范化读原 ASR，总结读规范片段，高光读已完成总结，不重新计费 ASR |
 | 排队取消 | 未有远端依赖时 queued → cancelled，冻结未完成模块并释放对象引用 |
 | 运行取消 | 条件改为 cancelling，阻止下一阶段和成功写入。当前持有者或恢复者按取消分支收尾，转 cancelled。远程无法撤销时返回 remote_may_bill，保留独立远端追踪和槽位直到确认结束。迟到响应仅更新清理依据 |

@@ -297,6 +297,53 @@
         }
       }
     },
+    "/analysis-jobs/by-live/{live_id}": {
+      "get": {
+        "summary": "By Live",
+        "operationId": "by_live_analysis_jobs_by_live__live_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "live_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[0-9A-Za-z_-]+$",
+              "title": "Live Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveLookup"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/analysis-jobs/{id}": {
       "get": {
         "summary": "Status",
@@ -368,6 +415,192 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Result"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/highlight-reviews": {
+      "get": {
+        "summary": "Highlight Reviews",
+        "operationId": "highlight_reviews_analysis_jobs__id__highlight_reviews_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HighlightReviews"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Update Highlight Reviews",
+        "description": "批量提交人工审核状态：原子事务、逐条乐观并发与幂等键；任一冲突/非法范围整批拒绝。",
+        "operationId": "update_highlight_reviews_analysis_jobs__id__highlight_reviews_put",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HighlightReviewBatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HighlightReviews"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "移动 API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/analysis-jobs/{id}/highlight-reviews/{highlight_id}": {
+      "put": {
+        "summary": "Update Highlight Review",
+        "operationId": "update_highlight_review_analysis_jobs__id__highlight_reviews__highlight_id__put",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "highlight_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "title": "Highlight Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[!-~]+$",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HighlightReviewUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HighlightReview"
                 }
               }
             }
@@ -566,7 +799,8 @@
               "type": "string"
             },
             "type": "array",
-            "title": "Features"
+            "title": "Features",
+            "description": "当前服务与授权策略实际开放的能力；highlight_reanalysis 仅在多批次 Grant 策略且服务开启重分析时返回，Legacy v1 不返回该能力"
           },
           "max_json_bytes": {
             "type": "integer",
@@ -641,7 +875,7 @@
             "title": "Upload Id"
           },
           "source": {
-            "$ref": "#/components/schemas/Source"
+            "$ref": "#/components/schemas/CreateSource"
           },
           "audio": {
             "$ref": "#/components/schemas/Audio"
@@ -679,6 +913,50 @@
           "options"
         ],
         "title": "Create"
+      },
+      "CreateSource": {
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Id"
+          },
+          "source_fingerprint": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Source Fingerprint"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "maximum": 18000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Duration Ms"
+          },
+          "live_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[0-9A-Za-z_-]+$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_id",
+          "source_fingerprint",
+          "duration_ms"
+        ],
+        "title": "CreateSource"
       },
       "Declare": {
         "properties": {
@@ -939,6 +1217,283 @@
         ],
         "title": "Highlight"
       },
+      "HighlightReview": {
+        "properties": {
+          "highlight_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Highlight Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "adopted",
+              "rejected"
+            ],
+            "title": "Status"
+          },
+          "edited_start_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited Start Ms"
+          },
+          "edited_end_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited End Ms"
+          },
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Result Version"
+          },
+          "review_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Review Version"
+          },
+          "updated_at_ms": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Updated At Ms"
+          },
+          "conflict": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "highlight_missing",
+                  "range_invalid"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "highlight_id",
+          "status",
+          "base_result_version",
+          "result_version",
+          "review_version",
+          "updated_at_ms"
+        ],
+        "title": "HighlightReview"
+      },
+      "HighlightReviewBatch": {
+        "properties": {
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/components/schemas/HighlightReviewBatchItem"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Reviews"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "base_result_version",
+          "reviews"
+        ],
+        "title": "HighlightReviewBatch"
+      },
+      "HighlightReviewBatchItem": {
+        "properties": {
+          "highlight_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Highlight Id"
+          },
+          "expected_review_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Expected Review Version"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "adopted",
+              "rejected"
+            ],
+            "title": "Status"
+          },
+          "edited_start_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited Start Ms"
+          },
+          "edited_end_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited End Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "highlight_id",
+          "expected_review_version",
+          "status"
+        ],
+        "title": "HighlightReviewBatchItem"
+      },
+      "HighlightReviewUpdate": {
+        "properties": {
+          "expected_review_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Expected Review Version"
+          },
+          "base_result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Base Result Version"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "adopted",
+              "rejected"
+            ],
+            "title": "Status"
+          },
+          "edited_start_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited Start Ms"
+          },
+          "edited_end_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 18000000.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edited End Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected_review_version",
+          "base_result_version",
+          "status"
+        ],
+        "title": "HighlightReviewUpdate"
+      },
+      "HighlightReviews": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "job_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Job Id"
+          },
+          "result_version": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Result Version"
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/components/schemas/HighlightReview"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Reviews"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "job_id",
+          "result_version",
+          "reviews"
+        ],
+        "title": "HighlightReviews"
+      },
       "Inline": {
         "properties": {
           "mode": {
@@ -1005,6 +1560,144 @@
           "text"
         ],
         "title": "Item"
+      },
+      "LiveLookup": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "live_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[0-9A-Za-z_-]+$",
+            "title": "Live Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "not_found",
+              "pending",
+              "completed",
+              "partial_failed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "job_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "queued",
+                  "transcribing",
+                  "normalizing",
+                  "summarizing",
+                  "highlighting",
+                  "completed",
+                  "failed",
+                  "partial_failed",
+                  "cancelling",
+                  "cancelled"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Status"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "result_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Version"
+          },
+          "modules": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Modules"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warnings": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warnings"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Result"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "live_id",
+          "status"
+        ],
+        "title": "LiveLookup"
       },
       "Login": {
         "properties": {
@@ -1280,36 +1973,6 @@
           "provenance"
         ],
         "title": "Result"
-      },
-      "Source": {
-        "properties": {
-          "source_id": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Source Id"
-          },
-          "source_fingerprint": {
-            "type": "string",
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Source Fingerprint"
-          },
-          "duration_ms": {
-            "type": "integer",
-            "maximum": 18000000.0,
-            "exclusiveMinimum": 0.0,
-            "title": "Duration Ms"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "source_id",
-          "source_fingerprint",
-          "duration_ms"
-        ],
-        "title": "Source"
       },
       "Status": {
         "properties": {

@@ -7,13 +7,13 @@ import secrets
 import sqlite3
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, Request, Response
+from fastapi import Depends, FastAPI, Header, Path, Request, Response
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ..auth import AuthService
-from ..config import Settings
+from ..config import MOBILE_GRANT_POLICY, Settings
 from ..db import Database
 from .highlights.models import Reanalysis
 from .highlights.storage import queue
@@ -29,7 +29,12 @@ from .schemas import (
     Declare,
     Failure,
     Grant,
+    HighlightReview,
+    HighlightReviewBatch,
+    HighlightReviews,
+    HighlightReviewUpdate,
     Login,
+    LiveLookup,
     Profile,
     Result,
     Status,
@@ -89,8 +94,16 @@ async def check_body(request):
     ):
         raise Problem(422, "invalid_request", "请求头重复")
     path = request.url.path
-    expects_json = request.method == "POST" and path.endswith(
-        ("/auth/login", "/uploads/audio", "/analysis-jobs", "/highlight-runs")
+    review_update = (
+        request.method == "PUT"
+        and "/analysis-jobs/" in path
+        and "/highlight-reviews" in path
+    )
+    expects_json = review_update or (
+        request.method == "POST"
+        and path.endswith(
+            ("/auth/login", "/uploads/audio", "/analysis-jobs", "/highlight-runs")
+        )
     )
     limit = (4096 if path.endswith("/auth/login") else MAX_BODY) if expects_json else 0
     if request.headers.get("content-encoding", "identity") != "identity" or (
@@ -228,7 +241,14 @@ class MobileService:
         features = ["inline_danmaku"] if analysis else []
         if highlights:
             features.append("highlights")
-            if self.settings.mobile_highlight_reanalysis_enabled:
+            legacy_policy_blocks_reanalysis = (
+                self.settings.mobile_single_job_gate_enabled
+                and self.settings.mobile_authorization_policy != MOBILE_GRANT_POLICY
+            )
+            if (
+                self.settings.mobile_highlight_reanalysis_enabled
+                and not legacy_policy_blocks_reanalysis
+            ):
                 features.extend(["highlight_reanalysis", "highlight_review_budget"])
         return Capabilities(
             schema_version=1,
@@ -402,6 +422,7 @@ def mobile_app(service: MobileService, auth: AuthService):
         response: Response,
         user: str = Depends(owner),
     ):
+        """高光重新分析：Legacy v1 或授权范围缺少 highlight_reanalysis 时在入队前返回 403 authorization_scope_mismatch；不会创建 queued 任务。"""
         service.require_analysis()
         if (
             not service.adapter.highlights
@@ -414,6 +435,19 @@ def mobile_app(service: MobileService, auth: AuthService):
         )
         return result
 
+    @app.get(
+        "/analysis-jobs/by-live/{live_id}",
+        response_model=LiveLookup,
+        response_model_exclude_none=True,
+    )
+    def by_live(
+        live_id: Annotated[
+            str, Path(min_length=1, max_length=128, pattern=r"^[0-9A-Za-z_-]+$")
+        ],
+        user: str = Depends(owner),
+    ):
+        return repo.live_lookup(user, live_id)
+
     @app.get("/analysis-jobs/{id}", response_model=Status)
     def status(id: str, user: str = Depends(owner)):
         return repo.get(user, id)
@@ -425,6 +459,42 @@ def mobile_app(service: MobileService, auth: AuthService):
     )
     def result(id: str, user: str = Depends(owner)):
         return repo.get(user, id, result=True)
+
+    @app.get(
+        "/analysis-jobs/{id}/highlight-reviews",
+        response_model=HighlightReviews,
+        response_model_exclude_none=True,
+    )
+    def highlight_reviews(id: str, user: str = Depends(owner)):
+        return repo.highlight_reviews(user, id)
+
+    @app.put(
+        "/analysis-jobs/{id}/highlight-reviews",
+        response_model=HighlightReviews,
+        response_model_exclude_none=True,
+    )
+    def update_highlight_reviews(
+        id: str,
+        data: HighlightReviewBatch,
+        key: Key,
+        user: str = Depends(owner),
+    ):
+        """批量提交人工审核状态：原子事务、逐条乐观并发与幂等键；任一冲突/非法范围整批拒绝。"""
+        return repo.update_highlight_reviews(user, id, key, data)
+
+    @app.put(
+        "/analysis-jobs/{id}/highlight-reviews/{highlight_id}",
+        response_model=HighlightReview,
+        response_model_exclude_none=True,
+    )
+    def update_highlight_review(
+        id: str,
+        highlight_id: Annotated[str, Path(min_length=1, max_length=128)],
+        data: HighlightReviewUpdate,
+        key: Key,
+        user: str = Depends(owner),
+    ):
+        return repo.update_highlight_review(user, id, highlight_id, key, data)
 
     @app.post("/analysis-jobs/{id}/retry", response_model=Status, status_code=202)
     def retry(id: str, key: Key, user: str = Depends(owner)):

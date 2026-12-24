@@ -41,6 +41,20 @@ GRANT_MIGRATION = "046_mobile_authorization_grants.sql"
 MAX_GRANT_BUDGET_MICROS = int(MAX_MOBILE_BUDGET_CNY * 1_000_000)
 MAX_GRANT_TTL_MS = 366 * 24 * 3_600_000
 SCOPE_KEYS = ("analysis", "highlight_reanalysis", "highlights")
+# Errors that can never succeed by retrying the same job/grant. Transient gate
+# and storage failures are deliberately excluded so the worker does not turn
+# every authorization hiccup into a terminal failure.
+PERMANENT_REFUSAL_CODES = frozenset(
+    {
+        "authorization_scope_mismatch",
+        "authorization_expired",
+        "authorization_revoked",
+    }
+)
+
+
+def is_permanent_refusal(code: str | None) -> bool:
+    return code in PERMANENT_REFUSAL_CODES
 GRANT_COLUMNS = {
     "grant_id",
     "policy",
@@ -440,6 +454,14 @@ def verify_job_authorization(
         ):
             raise _gate_unavailable("授权批次与任务不匹配")
         feature = _job_stage_feature(c, job_id, stage)
+        if (
+            feature == "highlight_reanalysis"
+            and settings.mobile_single_job_gate_enabled
+            and settings.mobile_authorization_policy != GRANT_POLICY
+        ):
+            raise GrantRefused(
+                403, "authorization_scope_mismatch", "历史 v1 授权不包含该能力"
+            )
         if feature != "analysis" and getattr(scope, feature) is not True:
             raise GrantRefused(
                 403, "authorization_scope_mismatch", "当前授权范围不包含请求能力"
@@ -1129,6 +1151,64 @@ def require_job_feature(
         raise _gate_unavailable() from exc
     if job is None or job["owner_id"] != owner:
         raise _gate_unavailable()
+
+
+def require_legacy_feature(
+    c: sqlite3.Connection, owner: str, job_id: str, feature: str
+) -> None:
+    """Legacy v1 (g4b-one-job-v1) API-side scope check.
+
+    Legacy grants only cover analysis/highlights and never include
+    highlight_reanalysis, so reanalysis is rejected before it can be queued.
+    """
+    if feature not in SCOPE_KEYS:
+        raise GrantRefused(422, "invalid_scope", "未知授权范围能力")
+    try:
+        job = c.execute(
+            "SELECT owner_id FROM mobile_jobs WHERE id=?", (job_id,)
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise _gate_unavailable() from exc
+    if job is None or job["owner_id"] != owner:
+        raise _gate_unavailable("任务不存在或归属不一致")
+    try:
+        row = c.execute(
+            "SELECT * FROM mobile_authorization_grants WHERE job_id=?", (job_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is not None:
+        _check_row(row)
+        if row["state"] != "consumed" or row["owner_id"] != owner:
+            raise _gate_unavailable("授权批次与任务不匹配")
+        scope = GrantScope.parse(row["authorized_scope_json"])
+        # Legacy policy never grants highlight_reanalysis, even if a residual
+        # grant row from another policy carried a wider scope.
+        scope = GrantScope(
+            analysis=scope.analysis,
+            highlights=scope.highlights,
+            highlight_reanalysis=False,
+        )
+    else:
+        try:
+            legacy = c.execute(
+                "SELECT * FROM mobile_g4b_authorization WHERE id=1"
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise _gate_unavailable() from exc
+        if (
+            legacy is None
+            or legacy["policy"] != LEGACY_POLICY
+            or legacy["state"] != "consumed"
+            or legacy["job_id"] != job_id
+            or legacy["owner_id"] != owner
+        ):
+            raise _gate_unavailable("任务授权记录缺失或状态不一致")
+        scope = GrantScope(True, True, False)
+    if getattr(scope, feature) is not True:
+        raise GrantRefused(
+            403, "authorization_scope_mismatch", "当前授权范围不包含请求能力"
+        )
 
 
 def grant_status(database: Database, at_ms: int | None = None) -> dict:

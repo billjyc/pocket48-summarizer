@@ -71,6 +71,9 @@ def test_concurrent_database_initialization_is_serialized(tmp_path):
         "044_mobile_g4b_one_job_gate.sql",
         "045_mobile_upload_cleanup_recheck.sql",
         "046_mobile_authorization_grants.sql",
+        "047_mobile_jobs_live_id.sql",
+        "048_mobile_highlight_reviews.sql",
+        "049_mobile_highlight_reviews_created_ms.sql",
     ]
 
 
