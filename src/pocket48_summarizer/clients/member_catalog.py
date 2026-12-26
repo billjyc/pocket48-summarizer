@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from urllib.parse import parse_qs, urlsplit
+from time import time_ns
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..config import Settings
+from ..config import MEMBER_CATALOG_URL, Settings
 from ..errors import AppError
 from ..models import MemberCatalogEntry
 from ..security import (
@@ -26,7 +26,8 @@ DIGITS_RE = re.compile(r"^\d+$")
 
 
 class OfficialMemberPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # The full feed also includes personal profile fields. Only retain catalog data.
+    model_config = ConfigDict(extra="ignore")
 
     sid: str = Field(min_length=1, max_length=20)
     status: str = Field(min_length=1, max_length=10)
@@ -59,12 +60,7 @@ class MemberCatalogClient:
             code="member_catalog_url_invalid",
             label="官方成员目录",
         )
-        parsed_url = urlsplit(self.url)
-        if (
-            parsed_url.path
-            != "/resource/jsonp/allmembers_simple.php"
-            or parse_qs(parsed_url.query) != {"gid": ["00"]}
-        ):
+        if self.url != MEMBER_CATALOG_URL:
             raise AppError(
                 "member_catalog_url_invalid",
                 "官方成员目录地址不是受支持的固定端点",
@@ -105,7 +101,12 @@ class MemberCatalogClient:
 
     async def _fetch_once(self) -> list[MemberCatalogEntry]:
         try:
-            async with self.client.stream("GET", self.url) as response:
+            # The CDN can serve an older roster without the site's cache buster.
+            timestamp_ms = time_ns() // 1_000_000
+            url = httpx.URL(self.url).copy_add_param("_", str(timestamp_ms))
+            async with self.client.stream(
+                "GET", url, follow_redirects=False
+            ) as response:
                 if response.status_code != 200:
                     retryable = (
                         response.status_code == 429

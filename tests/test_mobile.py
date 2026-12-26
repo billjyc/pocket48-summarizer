@@ -1969,7 +1969,9 @@ async def test_caption_track_owned_paged_and_vocabulary(mobile, settings, reposi
 
     def remote(request):
         path = request.url.path
-        if path.endswith("allmembers_simple.php"):
+        if path == "/resource/json/allmembers_0.jsonp":
+            assert request.url.params["callback"] == "get_members_success"
+            assert request.url.params["_"].isdigit()
             assert "authorization" not in request.headers
             return httpx.Response(
                 200,

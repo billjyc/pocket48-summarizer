@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from pocket48_summarizer.clients.member_catalog import MemberCatalogClient
+from pocket48_summarizer.config import Settings
 from pocket48_summarizer.errors import AppError
 from pocket48_summarizer.glossary import MemberCatalogService
 from pocket48_summarizer.models import MemberCatalogEntry
@@ -32,6 +33,70 @@ def member_row(
         "gname": "SNH",
         "tname": team_name,
     }
+
+
+CATALOG_URL = (
+    "https://h5.48.cn/resource/json/allmembers_0.jsonp"
+    "?callback=get_members_success"
+)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "https://h5.48.cn/resource/jsonp/allmembers_simple.php?gid=00",
+        CATALOG_URL.split("?")[0],
+        CATALOG_URL + "&_=1798264467379",
+    ],
+)
+async def test_full_catalog_uses_fresh_timestamp_and_stable_source(
+    configured, monkeypatch, repository
+):
+    monkeypatch.setenv("MEMBER_CATALOG_URL", configured)
+    settings = Settings()
+    times = iter([1798264900000, 1798264901000])
+    monkeypatch.setattr(
+        "pocket48_summarizer.clients.member_catalog.time_ns",
+        lambda: next(times) * 1_000_000,
+    )
+    requests = []
+
+    def respond(request):
+        requests.append(str(request.url))
+        row = dict(member_row(), nickname="甜甜", pocket_id="123", hobby="唱歌")
+        body = json.dumps(catalog_payload([row]))
+        return httpx.Response(200, text=f"get_members_success({body})")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        service = MemberCatalogService(
+            settings, repository, MemberCatalogClient(settings, http)
+        )
+        first = await service.sync_if_due(force=True)
+        second = await service.sync_if_due(force=True)
+    assert requests == [
+        CATALOG_URL + "&_=1798264900000",
+        CATALOG_URL + "&_=1798264901000",
+    ]
+    assert first.source_url == second.source_url == CATALOG_URL
+    assert first.source_hash == second.source_hash
+    assert second.active_member_count == 1
+    assert repository.get_member_catalog("10337").canonical_name == "曹可甜"
+    assert not repository.list_glossary_aliases()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        CATALOG_URL + "&callback=other",
+        CATALOG_URL + "&_=wrong",
+        CATALOG_URL.replace("h5.48.cn", "example.com"),
+        CATALOG_URL.replace("allmembers_0", "allmembers_1"),
+    ],
+)
+def test_catalog_endpoint_is_fixed(settings, url):
+    with pytest.raises(AppError) as error:
+        MemberCatalogClient(settings.model_copy(update={"member_catalog_url": url}))
+    assert error.value.code == "member_catalog_url_invalid"
 
 
 @pytest.mark.asyncio

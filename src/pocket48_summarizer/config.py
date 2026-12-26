@@ -19,6 +19,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import ConfigurationError
 
+MEMBER_CATALOG_URL = (
+    "https://h5.48.cn/resource/json/allmembers_0.jsonp"
+    "?callback=get_members_success"
+)
 VOICE_MONITOR_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # Hard ceiling for the single-task mobile CNY budget (never above ¥5).
 MAX_MOBILE_BUDGET_CNY = 5.0
@@ -245,10 +249,7 @@ class Settings(BaseSettings):
         le=1024 * 1024 * 1024 * 1024,
     )
     pocket48_voice_allow_public_stream_hosts: bool = False
-    member_catalog_url: str = (
-        "https://h5.48.cn/resource/jsonp/"
-        "allmembers_simple.php?gid=00"
-    )
+    member_catalog_url: str = MEMBER_CATALOG_URL
     member_catalog_sync_interval_seconds: int = Field(
         default=86400, ge=300
     )
@@ -392,6 +393,17 @@ class Settings(BaseSettings):
     flip_report_max_transcriptions: int = Field(default=400, ge=1, le=5000)
     # More flips than this need an admin, who generates without the limits.
     flip_report_max_flips: int = Field(default=200, ge=1, le=5000)
+
+    @field_validator("member_catalog_url")
+    @classmethod
+    def normalize_member_catalog_url(cls, value: str) -> str:
+        # Migrate existing .env files and strip the browser's per-request timestamp.
+        if value in (
+            "https://h5.48.cn/resource/jsonp/allmembers_simple.php?gid=00",
+            MEMBER_CATALOG_URL.split("?")[0],
+        ) or re.fullmatch(re.escape(MEMBER_CATALOG_URL) + r"&_=[0-9]+", value):
+            return MEMBER_CATALOG_URL
+        return value
 
     @field_validator("trusted_proxy_ips")
     @classmethod

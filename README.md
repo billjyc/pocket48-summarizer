@@ -205,8 +205,8 @@ ECS 用低配跑处理管线（HLS、ASR、总结、翻译、成员目录），�
 ## 官方成员目录与管理员词库
 
 官方成员资料来自
-[`https://h5.48.cn/resource/jsonp/allmembers_simple.php?gid=00`](https://h5.48.cn/resource/jsonp/allmembers_simple.php?gid=00)。
-应用只允许访问这个固定 HTTPS 端点，限制响应大小并严格校验字段。同步成功后会保存目录版本；
+[`https://h5.48.cn/resource/json/allmembers_0.jsonp?callback=get_members_success`](https://h5.48.cn/resource/json/allmembers_0.jsonp?callback=get_members_success)。
+每次请求都会追加毫秒时间戳参数 `_`，避免命中旧缓存。旧配置中的 `allmembers_simple.php?gid=00` 会自动切换到新地址。应用只访问固定的 HTTPS 端点，限制响应大小，校验并保留成员目录所需字段。同步成功后会保存目录版本；
 同步失败会保留最后一次成功快照。官方接口中 `status=99` 作为当前状态成员，
 其他状态（例如 `44`）仍会保留，但不会作为当前成员使用；从后续快照消失的成员只会标记为失活，不会删除。
 
