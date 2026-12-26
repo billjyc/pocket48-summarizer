@@ -215,3 +215,28 @@ async def test_vocabulary_obeys_term_count_and_text_limits(
     assert dashscope.created[0]["vocabulary"] == [
         {"text": "有效名字", "weight": 4, "lang": "zh"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_mobile_catalog_unavailable_and_opt_out(settings, repository):
+    import httpx
+
+    from pocket48_summarizer.clients.dashscope import DashScopeClient
+    from pocket48_summarizer.mobile.analysis import MobileAnalysis
+
+    requests = []
+
+    def offline(request):
+        requests.append(request.url.host)
+        return httpx.Response(404)
+
+    adapter = MobileAnalysis(settings, object(), glossary=repository)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as http:
+        client = DashScopeClient(settings, http)
+        assert await adapter._vocabulary_id(client) is None
+        assert requests == ["h5.48.cn"]
+        repository.activate_vocabulary("prior-ready", "a" * 64)
+        assert await adapter._vocabulary_id(client) == "prior-ready"
+        settings.dashscope_vocabulary_enabled = False
+        assert await adapter._vocabulary_id(client) is None
+        assert requests == ["h5.48.cn"]

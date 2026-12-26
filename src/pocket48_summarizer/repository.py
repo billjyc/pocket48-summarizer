@@ -14,8 +14,8 @@ from .errors import AppError
 from .models import (
     AICoverAssetRecord,
     AICoverGenerationRecord,
-    ClipRange,
     ClipBoundarySuggestionRecord,
+    ClipRange,
     DanmakuEntry,
     DanmakuPeak,
     GlossaryAliasRecord,
@@ -27,8 +27,8 @@ from .models import (
     JobStatus,
     MemberCatalogEntry,
     MemberCatalogGroupRecord,
-    MemberCatalogTeamRecord,
     MemberCatalogRecord,
+    MemberCatalogTeamRecord,
     MemberJobFilterRecord,
     ReplayMetadata,
     RoomVoiceProcessingRecord,
@@ -40,6 +40,7 @@ from .models import (
     VideoClipExportRecord,
     VideoClipRecord,
 )
+from .parsing.captions import CaptionSegmenter
 from .security import strip_control_chars
 
 GLOSSARY_TERM_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
@@ -3633,6 +3634,15 @@ class JobRepository:
             return [
                 TranscriptSegment.model_validate(dict(row)) for row in rows
             ]
+
+    def caption_track(
+        self, job: JobRecord, original: list[TranscriptSegment]
+    ) -> list[TranscriptSegment]:
+        if not job.asr_raw_json or not original:
+            return original
+        return CaptionSegmenter(self.list_active_vocabulary_texts()).web_track(
+            original, job.asr_raw_json
+        )
 
     def count_transcript(self, job_id: str) -> int:
         with self.database.connect() as connection:

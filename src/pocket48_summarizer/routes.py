@@ -116,6 +116,7 @@ class ClipBoundarySuggestionRequest(BaseModel):
     timeline_index: int = Field(ge=0)
     boundary: Literal["start", "end"]
     target_ms: int = Field(ge=0)
+    use_captions: bool = False
 
 
 class CreateClipExportRequest(BaseModel):
@@ -529,9 +530,12 @@ def validate_clip_subtitles(
     if subtitle_mode == "off":
         return
     repository = request.app.state.services.repository
+    transcript = repository.get_all_transcript(job_id)
+    if subtitle_mode == "zh" and (job := repository.get_job(job_id)):
+        transcript = repository.caption_track(job, transcript)
     selected = [
         segment
-        for segment in repository.get_all_transcript(job_id)
+        for segment in transcript
         if any(
             segment.end_ms > clip_range.start_ms
             and segment.start_ms < clip_range.end_ms
@@ -1617,13 +1621,23 @@ async def danmaku_page(
 
 
 @router.get("/api/jobs/{job_id}/playback-track")
-async def playback_track(request: Request, job_id: str) -> dict:
-    require_readable_job(request, job_id)
+def playback_track(request: Request, job_id: str) -> dict:
+    _, job = require_readable_job(request, job_id)
     repository = request.app.state.services.repository
     translation = repository.get_subtitle_translation_request(job_id, "en")
     translations = repository.get_transcript_translations(job_id, "en")
+    original = repository.get_all_transcript(job_id)
     return {
         "translation": translation_payload(translation),
+        "captions": [
+            {
+                "sequence": cue.sequence,
+                "start_ms": cue.start_ms,
+                "end_ms": cue.end_ms,
+                "zh": cue.text,
+            }
+            for cue in repository.caption_track(job, original)
+        ],
         "subtitles": [
             {
                 "sequence": segment.sequence,
@@ -1632,7 +1646,7 @@ async def playback_track(request: Request, job_id: str) -> dict:
                 "zh": segment.text,
                 "en": translations.get(segment.sequence),
             }
-            for segment in repository.get_all_transcript(job_id)
+            for segment in original
         ],
         "danmaku": [
             {
@@ -1982,6 +1996,7 @@ async def suggest_clip_boundary(
             duration_ms=job.duration_ms,
             boundary=payload.boundary,
             target_ms=payload.target_ms,
+            use_captions=payload.use_captions,
             minimum_ms=lower_bound,
             maximum_ms=upper_bound,
         )
@@ -2341,10 +2356,12 @@ async def download_timeline_clip(
 
 
 @router.get("/jobs/{job_id}/transcript.srt")
-async def download_srt(request: Request, job_id: str) -> Response:
+def download_srt(request: Request, job_id: str, original: bool = False) -> Response:
     repository = request.app.state.services.repository
     _, job = require_readable_job(request, job_id)
     segments = repository.get_all_transcript(job_id)
+    if not original:
+        segments = repository.caption_track(job, segments)
     if not segments:
         raise AppError("transcript_not_ready", "字幕尚未生成", True)
     return Response(

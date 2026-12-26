@@ -441,6 +441,12 @@ const clipSelectedDuration = document.querySelector("#clip-selected-duration");
 const clipSnapEnabled = document.querySelector("#clip-snap-enabled");
 const clipResetRange = document.querySelector("#clip-reset-range");
 const clipSubtitleMode = document.querySelector("#clip-subtitle-mode");
+const displayTrack = (mode) => (
+  mode === "zh" && playbackTrack?.captions?.length
+    ? playbackTrack.captions
+    : playbackTrack?.subtitles || []
+);
+const clipTrack = () => displayTrack(clipSubtitleMode?.value || "zh");
 const clipDanmakuEnabled = document.querySelector("#clip-danmaku-enabled");
 const clipPreviewStage = document.querySelector("#clip-preview-stage");
 const clipPreviewPlayer = document.querySelector("#clip-preview-player");
@@ -1791,7 +1797,7 @@ const nearestClipSentence = (
   targetMs,
   thresholdMs = clipEditorState?.snapThresholdMs
 ) => {
-  const subtitles = playbackTrack?.subtitles || [];
+  const subtitles = clipTrack();
   if (!subtitles.length || !clipEditorState) return null;
   const field = boundary === "start" ? "start_ms" : "end_ms";
   const insertion = lowerBoundByTime(subtitles, targetMs, field);
@@ -1888,7 +1894,8 @@ const refineClipBoundary = async (boundary, anchorMs) => {
         body: JSON.stringify({
           timeline_index: state.timelineIndex,
           boundary,
-          target_ms: anchorMs
+          target_ms: anchorMs,
+          use_captions: (clipSubtitleMode?.value || "zh") === "zh"
         })
       }
     );
@@ -1925,7 +1932,7 @@ const refineClipBoundary = async (boundary, anchorMs) => {
 const renderClipTimelineCues = () => {
   if (!clipTimelineCues || !clipEditorState) return;
   const fragment = document.createDocumentFragment();
-  for (const subtitle of playbackTrack?.subtitles || []) {
+  for (const subtitle of clipTrack()) {
     if (
       subtitle.end_ms <= clipEditorState.minMs
       || subtitle.start_ms >= clipEditorState.maxMs
@@ -2391,7 +2398,7 @@ const finishClipDrag = (event, canceled = false) => {
 };
 
 const clipSubtitleAt = (milliseconds) => {
-  const subtitles = playbackTrack?.subtitles || [];
+  const subtitles = clipTrack();
   const insertion = lowerBoundByTime(subtitles, milliseconds + 1, "start_ms");
   const subtitle = subtitles[insertion - 1];
   return subtitle
@@ -2402,7 +2409,7 @@ const clipSubtitleAt = (milliseconds) => {
 };
 
 const clipSubtitleContextAt = (milliseconds) => {
-  const subtitles = playbackTrack?.subtitles || [];
+  const subtitles = clipTrack();
   if (!subtitles.length) return null;
   const insertion = lowerBoundByTime(
     subtitles,
@@ -2475,7 +2482,7 @@ const renderClipLyricPreview = (
   let nextText = "";
   let nextTwoText = "";
   if (context?.current) {
-    sequence = `${mode}:${context.current.sequence}`;
+    sequence = `${mode}:${context.current.sequence}:${context.current.start_ms}`;
     previousTwoText = clipLyricText(context.previousTwo);
     previousText = clipLyricText(context.previous);
     currentText = clipLyricText(context.current)
@@ -3058,6 +3065,7 @@ clipSplitAtMarker?.addEventListener("click", splitClipAtMarkedTime);
 clipToggleSegment?.addEventListener("click", toggleSelectedClipSegment);
 
 clipSubtitleMode?.addEventListener("change", () => {
+  renderClipTimelineCues();
   if (clipEditorState) clipEditorState.requestId = null;
   updateClipRangeUI({ renderPreview: true });
   if (clipLyricHoverMs !== null) {
@@ -3544,7 +3552,7 @@ const lowerBoundByTime = (items, milliseconds, field) => {
 };
 
 const activeSubtitleAt = (milliseconds) => {
-  const subtitles = playbackTrack?.subtitles || [];
+  const subtitles = displayTrack(subtitleMode?.value);
   const insertion = lowerBoundByTime(subtitles, milliseconds + 1, "start_ms");
   const index = insertion - 1;
   if (
@@ -3562,7 +3570,7 @@ const renderSubtitle = (milliseconds) => {
   const mode = subtitleMode.value;
   const subtitle = mode === "off" ? null : activeSubtitleAt(milliseconds);
   const key = subtitle
-    ? `${mode}:${subtitle.sequence}:${subtitle.en || ""}`
+    ? `${mode}:${subtitle.sequence}:${subtitle.start_ms}:${subtitle.en || ""}`
     : `${mode}:none`;
   if (key === activeSubtitleKey) return;
   activeSubtitleKey = key;

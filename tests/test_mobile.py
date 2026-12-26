@@ -1953,3 +1953,95 @@ async def test_reconcile_refuses_stage_with_remote_task_id(mobile, settings):
             service.repo.db, jid.split("/")[-1], "transcribing", 1,
             Evidence("req", 403, "AccessDenied", "n", "op"), 1,
         )
+
+
+async def test_caption_track_owned_paged_and_vocabulary(mobile, settings, repository):
+    client, service = mobile
+    calls = []
+    primary = _asr_remote(
+        httpx.Response(
+            200, json={"output": {"task_id": "remote2", "task_status": "PENDING"}}
+        ),
+        calls,
+        settings.mobile_result_host,
+    )
+    sent = []
+
+    def remote(request):
+        path = request.url.path
+        if path.endswith("allmembers_simple.php"):
+            assert "authorization" not in request.headers
+            return httpx.Response(
+                200,
+                json={
+                    "total": 1,
+                    "rows": [{"sid": "101", "status": "99", "sname": "小晴"}],
+                },
+            )
+        if path.endswith("/customization"):
+            data = json.loads(request.content)["input"]
+            if data["action"] == "create_vocabulary":
+                assert "小晴" in {v["text"] for v in data["vocabulary"]}
+                return httpx.Response(
+                    200, json={"output": {"vocabulary_id": "vocab-test"}}
+                )
+            return httpx.Response(
+                200, json={"output": {"status": "OK", "target_model": "paraformer-v2"}}
+            )
+        if path.endswith("/transcription"):
+            sent.append(json.loads(request.content)["parameters"])
+        if path == "/result":
+            rows = [
+                {
+                    "begin_time": 1000 + i * 6800,
+                    "end_time": 7100 + i * 6800,
+                    "text": "我们今天来看看，大家在做什么？",
+                    "words": [
+                        {
+                            "begin_time": 1000 + i * 6800,
+                            "end_time": 4000 + i * 6800,
+                            "text": "我们今天来看看",
+                            "punctuation": "，",
+                        },
+                        {
+                            "begin_time": 4000 + i * 6800,
+                            "end_time": 7100 + i * 6800,
+                            "text": "大家在做什么",
+                            "punctuation": "？",
+                        },
+                    ],
+                }
+                for i in range(129)
+            ]
+            return httpx.Response(
+                200, json={"transcripts": [{"channel_id": 0, "sentences": rows}]}
+            )
+        return primary(request)
+
+    adapter = _real_adapter(service, settings, remote)
+    adapter.glossary = repository
+    jid = await _queued_job(client, service, "captions")
+    path = f"analysis-jobs/{jid}/captions"
+    assert (await client.get(path)).status_code == 409
+    await _drain(service, 30)
+    assert len(sent) == 1 and sent[0]["vocabulary_id"] == "vocab-test"
+    response = await client.get(path)
+    assert response.status_code == 200, response.text
+    first = response.json()
+    assert first["job_id"] == jid and first["next_after"] == 127
+    assert len(first["cues"]) == 256
+    assert first["cues"][0] == {
+        "start_ms": 2000,
+        "end_ms": 5000,
+        "text": "我们今天来看看，",
+    }
+    last = (await client.get(path, params={"after": 127})).json()
+    assert last["next_after"] == -1 and len(last["cues"]) == 2
+    assert first["version"] == last["version"]
+    assert (await client.get(path, params={"after": -2})).status_code == 422
+    await login(client, "bob")
+    assert (await client.get(path)).status_code == 404
+    await login(client)
+    with service.repo.transaction() as db:
+        db.execute("DELETE FROM mobile_segments WHERE job_id=?", (jid,))
+    assert (await client.get(path)).status_code == 404

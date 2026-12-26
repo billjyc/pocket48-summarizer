@@ -232,6 +232,19 @@ class Modules(Model):
     highlights: Phase
 
 
+class Caption(Model):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    text: str
+
+
+class CaptionPage(Model):
+    job_id: Id
+    version: int
+    next_after: int
+    cues: list[Caption]
+
+
 class Status(Model):
     schema_version: Literal[1]
     job_id: Id

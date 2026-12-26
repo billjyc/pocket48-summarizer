@@ -53,6 +53,7 @@ class ClipBoundaryService:
         target_ms: int,
         minimum_ms: int = 0,
         maximum_ms: int | None = None,
+        use_captions: bool = False,
     ) -> BoundarySuggestion:
         upper_bound = duration_ms if maximum_ms is None else maximum_ms
         if (
@@ -67,8 +68,11 @@ class ClipBoundaryService:
                 "剪辑边界超出回放时长",
                 False,
             )
+        transcript = self.repository.get_all_transcript(job_id)
+        if use_captions and (job := self.repository.get_job(job_id)):
+            transcript = self.repository.caption_track(job, transcript)
         nearest = self._nearest_segment_boundary(
-            self.repository.get_all_transcript(job_id),
+            transcript,
             boundary,
             target_ms,
             minimum_ms=minimum_ms,

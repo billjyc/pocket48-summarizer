@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import tempfile
 from contextlib import contextmanager
@@ -10,7 +11,11 @@ import httpx
 import ijson
 
 from ..clients.dashscope import DashScopeClient
+from ..clients.member_catalog import MemberCatalogClient
 from ..errors import AppError
+from ..glossary import MemberCatalogService
+from ..repository import JobRepository
+from ..vocabulary import VocabularyManager
 from . import budget
 from .asr_refusals import definite_rejection
 from .repository import HOUR, digest, encode
@@ -66,7 +71,9 @@ class MobileAnalysis:
     highlights = False
     transport = None
 
-    def __init__(self, settings, store):
+    def __init__(self, settings, store, *, glossary: JobRepository | None = None):
+        self.glossary = glossary
+        self._vocabulary_lock = asyncio.Lock()
         if not (
             store
             and settings.dashscope_api_key
@@ -86,6 +93,28 @@ class MobileAnalysis:
             llm_model=settings.llm_model,
             prompt_version="mobile-summary-v1",
         )
+
+    async def _vocabulary_id(self, client: DashScopeClient) -> str | None:
+        if not self.settings.dashscope_vocabulary_enabled or self.glossary is None:
+            return None
+        async with self._vocabulary_lock:
+            # A mobile-only worker has no legacy catalogue refresh loop.
+            log = logging.getLogger(__name__)
+            try:
+                catalog = MemberCatalogClient(self.settings, client.client)
+                await MemberCatalogService(
+                    self.settings, self.glossary, catalog
+                ).sync_if_due()
+            except AppError as exc:
+                log.warning("Member refresh unavailable (%s), using saved terms", exc.code)
+            try:
+                active = await VocabularyManager(
+                    self.settings, self.glossary, client
+                ).ensure_current()
+                return active.vocabulary_id if active else None
+            except AppError as exc:
+                log.warning("Mobile glossary unavailable (%s), using last active ID", exc.code)
+                return self.glossary.get_glossary_sync_state().active_vocabulary_id
 
     def prepare(self, run, c):
         config = {
@@ -281,6 +310,7 @@ class MobileAnalysis:
                     )
                 ):
                     raise StageFailure(False, code="object_changed")
+                vocabulary_id = await self._vocabulary_id(client)
                 deadline = run.repo.clock() + settings.dashscope_timeout_seconds * 1000
 
                 def intent(c):
@@ -305,7 +335,7 @@ class MobileAnalysis:
 
                 await run.db(intent)
                 try:
-                    remote, _ = await client.submit(url)
+                    remote, _ = await client.submit(url, vocabulary_id=vocabulary_id)
                     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote):
                         raise ValueError("invalid task id")
                 except (AppError, ValueError, AttributeError, TypeError) as exc:

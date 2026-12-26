@@ -25,6 +25,7 @@ from .schemas import (
     MAX_ITEMS,
     MAX_MS,
     Capabilities,
+    CaptionPage,
     Create,
     Declare,
     Failure,
@@ -33,8 +34,8 @@ from .schemas import (
     HighlightReviewBatch,
     HighlightReviews,
     HighlightReviewUpdate,
-    Login,
     LiveLookup,
+    Login,
     Profile,
     Result,
     Status,
@@ -193,9 +194,10 @@ class MobileService:
             and adapter is None
             and not self.safety_gate_active
         ):
+            from ..repository import JobRepository
             from .analysis import MobileAnalysis
 
-            adapter = MobileAnalysis(settings, self.store)
+            adapter = MobileAnalysis(settings, self.store, glossary=JobRepository(db))
         if self.safety_gate_active:
             adapter = None
         self.adapter = adapter
@@ -447,6 +449,12 @@ def mobile_app(service: MobileService, auth: AuthService):
         user: str = Depends(owner),
     ):
         return repo.live_lookup(user, live_id)
+
+    @app.get("/analysis-jobs/{id}/captions", response_model=CaptionPage)
+    def captions(id: str, after: int = -1, user: str = Depends(owner)):
+        if not -1 <= after < 100000:
+            raise Problem(422, "invalid_request", "字幕游标无效")
+        return repo.captions(user, id, after)
 
     @app.get("/analysis-jobs/{id}", response_model=Status)
     def status(id: str, user: str = Depends(owner)):

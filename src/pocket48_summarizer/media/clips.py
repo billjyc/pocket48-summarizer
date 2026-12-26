@@ -316,6 +316,7 @@ class VideoClipService:
         target_ms: int,
         minimum_ms: int = 0,
         maximum_ms: int | None = None,
+        use_captions: bool = False,
     ) -> BoundarySuggestion:
         return await self.boundaries.suggest(
             job_id=job_id,
@@ -325,6 +326,7 @@ class VideoClipService:
             target_ms=target_ms,
             minimum_ms=minimum_ms,
             maximum_ms=maximum_ms,
+            use_captions=use_captions,
         )
 
     def get_export(
@@ -553,6 +555,8 @@ class VideoClipService:
                                     record.job_id
                                 )
                                 job = self.repository.get_job(record.job_id)
+                                if job and record.subtitle_mode == "zh":
+                                    transcript = self.repository.caption_track(job, transcript)
                                 for clip_range in record.kept_ranges:
                                     overlay_documents.append(
                                         build_clip_overlay(

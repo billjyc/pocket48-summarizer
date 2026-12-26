@@ -13,6 +13,9 @@ from pydantic import ValidationError
 from ..auth import token_digest
 from ..db import Database
 from ..errors import AppError
+from ..models import TranscriptSegment
+from ..parsing.captions import CaptionSegmenter
+from ..repository import JobRepository
 from . import authorization
 from .highlights.recovery import can_resume
 from .schemas import (
@@ -625,6 +628,51 @@ class MobileRepository:
                 ),
             )
             return status(self.job(c, owner, jid))
+
+    def captions(self, owner: str, jid: str, after: int) -> dict:
+        # Page by the source ordinal, never split a source sentence across pages.
+        with closing(self.db.connect()) as c:
+            c.execute("BEGIN")
+            job = self.job(c, owner, jid)
+            plan = c.execute(
+                "SELECT transcript_version FROM mobile_analysis_plans WHERE job_id=?",
+                (jid,),
+            ).fetchone()
+            if (
+                job["state"] not in ("completed", "partial_failed")
+                or not plan
+                or plan[0] is None
+            ):
+                raise Problem(409, "result_not_ready", "字幕尚未发布", True)
+            rows = c.execute(
+                """SELECT ordinal,start_ms,end_ms,text,words_json FROM mobile_segments
+                WHERE job_id=? AND version=? AND channel_id=0 AND ordinal>?
+                ORDER BY ordinal LIMIT 129""",
+                (jid, plan[0], after),
+            ).fetchall()
+        if not rows:
+            raise Problem(404, "captions_unavailable", "暂无可用字幕或字幕已清理")
+        segmenter = CaptionSegmenter(
+            JobRepository(self.db).list_active_vocabulary_texts()
+        )
+        cues = []
+        for row in rows[:128]:
+            source = TranscriptSegment(
+                sequence=row["ordinal"],
+                start_ms=row["start_ms"],
+                end_ms=row["end_ms"],
+                text=row["text"],
+            )
+            for cue in segmenter.split(source, json.loads(row["words_json"] or "[]")):
+                cues.append(
+                    {"start_ms": cue.start_ms, "end_ms": cue.end_ms, "text": cue.text}
+                )
+        return {
+            "job_id": jid,
+            "version": plan[0],
+            "cues": cues,
+            "next_after": rows[127]["ordinal"] if len(rows) > 128 else -1,
+        }
 
     def get(self, owner, jid, result=False):
         with closing(self.db.connect()) as c:
